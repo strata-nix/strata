@@ -18,7 +18,6 @@ rustPlatform.buildRustPackage {
       ../src
       ../crates/oci-transport
       ../include
-      ../vendor/oci-client
     ];
   };
   nativeBuildInputs = [ pkg-config ];
@@ -28,7 +27,10 @@ rustPlatform.buildRustPackage {
     xz
   ];
   env.ZSTD_SYS_USE_PKG_CONFIG = "1";
-  cargoLock.lockFile = ../Cargo.lock;
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    outputHashes."oci-client-0.19.0" = "sha256-P6vMCmeoxidrZIdY5xDL9tJdFhytOWdr9RwTRNZX/kw=";
+  };
   postInstall = ''
     install -Dm644 target/${stdenv.hostPlatform.rust.rustcTarget}/release/libstrata.a $out/lib/libstrata.a
     install -Dm644 include/strata.h $out/include/strata.h

@@ -14,5 +14,7 @@ by its public interface.
 
 This crate does not resolve credentials, configure Nix transport policy,
 interpret Strata artifact schemas, compress NARs, or implement Nix cache
-admission. Strata retains those responsibilities. The vendored OCI client is
-still required; this is a reusable wrapper, not a replacement registry client.
+admission. Strata retains those responsibilities. The pinned OCI client fork
+retains upstream authentication and adds the
+generic metadata/error fixes. This is a wrapper, not a replacement registry
+client. The standard reqwest transport enforces the application TLS policy.

@@ -1,6 +1,7 @@
 //! Ordinary OCI Distribution manifest/blob transfers with file-backed streaming.
 //! Registry authentication and TLS are delegated to the existing OCI client;
 //! callers supply their own reference, credentials and client configuration.
+mod http_transport;
 mod identity;
 mod streaming;
 use anyhow::{Result, ensure};
@@ -31,8 +32,9 @@ pub struct Transport {
 
 impl Transport {
     pub fn new(config: ClientConfig) -> Result<Self> {
-        // Client::new falls back to defaults on error; policy must fail closed.
-        let client = Client::try_from(config)?;
+        // Configure the standard HTTP client before constructing OCI's transport.
+        // Configuration errors are returned rather than falling back to defaults.
+        let client = http_transport::new(config)?;
         Ok(Self { client })
     }
 
