@@ -4,10 +4,7 @@ use std::{
     fs::{File, Metadata},
     io::{Read, Write},
     ops::Range,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -388,47 +385,65 @@ impl Editor {
         // The descriptor anchors creation and rename to the verified private
         // directory, even if an ancestor is renamed while the command runs.
         validate_parent(&self.parent.metadata()?, self.uid)?;
-        let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.parent.as_raw_fd()));
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".strata-netrc-")
-            .tempfile_in(anchored)
-            .context("unable to create private netrc temporary file")?;
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .context("unable to set private netrc temporary file mode")?;
-        temporary
-            .write_all(text.as_bytes())
-            .context("unable to write private netrc temporary file")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("unable to synchronize netrc temporary file")?;
-        validate_file(&temporary.as_file().metadata()?, self.uid)?;
-        let current = self
-            .open_target()?
-            .map(|file| file.metadata())
-            .transpose()?;
-        let unchanged = match (&self.original, current) {
-            (None, None) => true,
-            (Some(original), Some(current)) => same_file(original, &current),
-            _ => false,
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+        let (temporary_name, mut temporary) = loop {
+            let name = format!(
+                ".strata-netrc-{}-{}",
+                std::process::id(),
+                NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+            );
+            match openat(
+                &self.parent,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => break (name, File::from(fd)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => {
+                    return Err(error).context("unable to create private netrc temporary file");
+                }
+            }
         };
-        ensure!(
-            unchanged,
-            "selected netrc changed; retry the credential edit"
-        );
-        validate_parent(&self.parent.metadata()?, self.uid)?;
-        let temporary_name = temporary
-            .path()
-            .file_name()
-            .context("invalid netrc temporary filename")?;
-        rustix::fs::renameat(&self.parent, temporary_name, &self.parent, &self.name)
+        let result = (|| -> Result<()> {
+            temporary
+                .write_all(text.as_bytes())
+                .context("unable to write private netrc temporary file")?;
+            temporary
+                .sync_all()
+                .context("unable to synchronize netrc temporary file")?;
+            validate_file(&temporary.metadata()?, self.uid)?;
+            let current = self
+                .open_target()?
+                .map(|file| file.metadata())
+                .transpose()?;
+            let unchanged = match (&self.original, current) {
+                (None, None) => true,
+                (Some(original), Some(current)) => same_file(original, &current),
+                _ => false,
+            };
+            ensure!(
+                unchanged,
+                "selected netrc changed; retry the credential edit"
+            );
+            validate_parent(&self.parent.metadata()?, self.uid)?;
+            rustix::fs::renameat(
+                &self.parent,
+                temporary_name.as_str(),
+                &self.parent,
+                &self.name,
+            )
             .context("unable to atomically replace selected netrc")?;
-        self.parent
-            .sync_all()
-            .context("unable to synchronize netrc parent directory")?;
-        Ok(())
+            self.parent
+                .sync_all()
+                .context("unable to synchronize netrc parent directory")?;
+            Ok(())
+        })();
+        // Creation, replacement and cleanup all use the same directory handle.
+        let _ = unlinkat(&self.parent, temporary_name.as_str(), AtFlags::empty());
+        result
     }
 }
 
@@ -567,7 +582,7 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let file = dir.path().join("registry.netrc");
+        let file = dir.path().canonicalize().unwrap().join("registry.netrc");
         (dir, file)
     }
     fn nonroot() -> bool {

@@ -34,6 +34,10 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "OCI transport and publisher for native Nix";
     mainProgram = "strata";
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+      "aarch64-darwin"
+    ];
   };
 }

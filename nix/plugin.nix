@@ -26,13 +26,17 @@ stdenv.mkDerivation {
   dontConfigure = true;
   buildPhase = ''
     runHook preBuild
-    $CXX -shared -fPIC -O2 -Wall -Wextra \
+    $CXX ${
+      if stdenv.hostPlatform.isDarwin then "-dynamiclib -undefined dynamic_lookup" else "-shared"
+    } -fPIC -O2 -Wall -Wextra \
       ${lib.optionalString (variant == "determinate") "-DSTRATA_DETERMINATE"} \
       -DSTRATA_NIX_VERSION='"${if variant == "determinate" then "2.35.6" else nix.version}"' \
       $(pkg-config --cflags nix-store nix-fetchers) -I${transport}/include \
       plugin/strata.cc ${transport}/lib/libstrata.a \
       ${lib.optionalString (variant == "upstream") "$(pkg-config --libs aws-lc)"} \
-      $(pkg-config --libs libzstd liblzma) -ldl -lpthread -lm \
+      $(pkg-config --libs libzstd liblzma) -lpthread -lm \
+      ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
+      ${lib.optionalString stdenv.hostPlatform.isDarwin "-framework Security -framework CoreFoundation -framework SystemConfiguration"} \
       -o libstrata-nix.so
     runHook postBuild
   '';
@@ -52,6 +56,10 @@ stdenv.mkDerivation {
   passthru = { inherit nix transport; };
   meta = {
     description = "Strata plugin for ${variant} ${nix.version}";
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+      "aarch64-darwin"
+    ];
   };
 }
