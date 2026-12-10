@@ -22,22 +22,8 @@ else
   # One flake resolution builds every selected output and its JSON manifest.
   # String contexts in writeText retain the package/source dependencies.
   input_manifest=$(nix build --impure --no-link --no-update-lock-file --print-out-paths \
-    --argstr repo "$repo" --argstr variant "$variant" --argstr package "$package" --expr '
-      { repo, variant, package }:
-      let
-        flake = builtins.getFlake ("git+file://" + repo);
-        packages = flake.packages.x86_64-linux;
-        pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
-      in pkgs.writeText "strata-benchmark-inputs.json" (builtins.toJSON {
-        inherit variant package;
-        plugin = (builtins.getAttr ("plugin-" + variant) packages).outPath;
-        runtime = (builtins.getAttr ("nix-" + variant) packages).outPath;
-        strata = packages.strata.outPath;
-        tools = packages.test-tools.outPath;
-        source = flake.inputs.nixpkgs.outPath;
-        output = (builtins.getAttr package pkgs).outPath;
-        pin = flake.inputs.nixpkgs.sourceInfo;
-      })')
+    --file "$script_dir/benchmark-inputs.nix" --argstr repo "$repo" \
+    --argstr variant "$variant" --argstr package "$package" manifest)
 fi
 cp "$input_manifest" "$root/work/inputs.json"
 # Reading the materialized map does not resolve or snapshot the checkout again.

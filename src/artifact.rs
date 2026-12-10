@@ -46,6 +46,19 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+pub(crate) fn validate_descriptor(d: &OciDescriptor, unknown_size: bool) -> Result<()> {
+    let hex = d.digest.strip_prefix("sha256:").unwrap_or("");
+    ensure!(
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && (d.size >= 0 || (unknown_size && d.size == -1)),
+        "unsupported OCI blob descriptor"
+    );
+    Ok(())
+}
+
 pub(crate) fn decode_manifest(
     bytes: &[u8],
     claimed: &str,
@@ -71,6 +84,8 @@ pub(crate) fn decode_manifest(
         "unexpected Strata artifact type"
     );
     ensure!(m.layers.len() == 1, "expected one native NAR layer");
+    validate_descriptor(&m.config, false)?;
+    validate_descriptor(&m.layers[0], false)?;
     Compression::from_media_type(&m.layers[0].media_type)?;
     Ok((m, actual))
 }
@@ -106,6 +121,17 @@ pub(crate) fn encode_manifest(
 mod tests {
     use super::*;
 
+    #[test]
+    fn remote_descriptors_require_canonical_sha256_and_known_size() {
+        let mut descriptor = config_descriptor(NAR, b"ordinary bytes").unwrap();
+        validate_descriptor(&descriptor, false).unwrap();
+        descriptor.size = -1;
+        assert!(validate_descriptor(&descriptor, false).is_err());
+        validate_descriptor(&descriptor, true).unwrap();
+        descriptor.size = 1;
+        descriptor.digest = "sha512:unsupported".into();
+        assert!(validate_descriptor(&descriptor, false).is_err());
+    }
     #[test]
     fn source_and_cache_manifest_roundtrip() {
         for (kind, config_type) in [(SOURCE, SOURCE_CONFIG_V2), (CACHE, NARINFO)] {

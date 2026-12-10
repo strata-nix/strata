@@ -75,11 +75,7 @@ compares each synchronization event's previous head with its new head. An opened
 PR compares base to head; missing previous commits and reopened events skip the
 heavy job safely and request deliberate manual dispatch. Thus unrelated pushes
 do not repeat a fixed benchmark merely because the PR's cumulative diff still
-contains its workflow. Ordinary CI skips heavy jobs only for verified same-repo
-forward event deltas containing benchmark controls; the initial routing change
-has an exact previous-commit exception. Unknown history and other changes run
-full CI. This is resource routing and supplies no product, merge or security
-qualification.
+contains its workflow. Ordinary CI runs its full product matrix on each PR update.
 A gated stdlib meter regression test runs on the hosted runner before Nix
 installation. Runner measurements use disk-backed loopback replay and the same
 HTTP/1.1 keepalive meter in both phases. Connection IDs/counts describe observed

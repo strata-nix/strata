@@ -136,6 +136,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expected_size_writer_bounds_forwarded_bytes() {
+        use tokio::io::AsyncWriteExt;
+        crate::runtime().unwrap().block_on(async {
+            let mut writer = ExpectedSizeWriter::new(Vec::new(), Some(3));
+            writer.write_all(b"abc").await.unwrap();
+            assert!(writer.write_all(b"d").await.is_err());
+            assert_eq!(writer.into_inner(), b"abc");
+            let mut writer = ExpectedSizeWriter::new(Vec::new(), None);
+            writer.write_all(b"unknown native size").await.unwrap();
+            assert_eq!(writer.into_inner(), b"unknown native size");
+        });
+    }
+    #[test]
     fn file_spools_are_rewound_for_streaming() {
         let bytes = vec![13u8; 131_073];
         let mut file = spool(&mut bytes.as_slice()).unwrap();
@@ -146,5 +159,61 @@ mod tests {
         let mut received = Vec::new();
         file.read_to_end(&mut received).unwrap();
         assert_eq!(received, bytes);
+    }
+}
+
+/// Refuse excess encoded bytes before forwarding any of them to the spool.
+/// Unknown native NAR sizes use no arbitrary payload cap.
+pub(crate) struct ExpectedSizeWriter<W> {
+    inner: W,
+    remaining: Option<u64>,
+}
+impl<W> ExpectedSizeWriter<W> {
+    pub(crate) fn new(inner: W, size: Option<u64>) -> Self {
+        Self {
+            inner,
+            remaining: size,
+        }
+    }
+    pub(crate) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ExpectedSizeWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self
+            .remaining
+            .is_some_and(|remaining| bytes.len() as u64 > remaining)
+        {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "blob exceeds declared descriptor size",
+            )));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes) {
+            std::task::Poll::Ready(Ok(count)) => {
+                if let Some(remaining) = &mut self.remaining {
+                    *remaining -= count as u64;
+                }
+                std::task::Poll::Ready(Ok(count))
+            }
+            other => other,
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

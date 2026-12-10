@@ -27,6 +27,16 @@ using namespace nix::fetchers;
 
 using RustString = std::unique_ptr<char, decltype(&strata_free)>;
 
+// Keep the backing strings alive for the complete synchronous Rust call.
+struct NativeTransportSettings {
+    std::string netrc = fileTransferSettings.netrcFile.get().string();
+    std::string ca = fileTransferSettings.caFile.get()
+        ? fileTransferSettings.caFile.get()->string() : "";
+    strata_transport_settings value{
+        netrc.c_str(), ca.c_str(), fileTransferSettings.connectTimeout.get(),
+        fileTransferSettings.stalledDownloadTimeout.get()};
+};
+
 // C++ exceptions must never cross the Rust callback boundary.
 struct Transfer {
     Sink & sink;
@@ -211,8 +221,9 @@ struct OCIInputScheme final : InputScheme {
         Transfer transfer{sink, {}};
         char * digestRaw = nullptr;
         char * errorRaw = nullptr;
+        NativeTransportSettings transport;
         auto result = strata_source_get(
-            transportURL(validateURL(reference)).c_str(), fileTransferSettings.netrcFile.get().string().c_str(),
+            transportURL(validateURL(reference)).c_str(), &transport.value,
             Transfer::write, &transfer, &digestRaw, &errorRaw);
         RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
         transfer.check(result, error.get());
@@ -308,9 +319,10 @@ struct OCIStore final : virtual BinaryCacheStore {
             throw Error("Strata OCI cache does not support writing '%s'", path);
         Upload upload{source, {}};
         char * errorRaw = nullptr;
+        NativeTransportSettings transport;
         auto result = strata_cache_put(
             transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(),
+            &transport.value, path.c_str(),
             Upload::read, &upload, sizeHint, &errorRaw);
         RustString error(errorRaw, strata_free);
         if (upload.error)
@@ -323,9 +335,10 @@ struct OCIStore final : virtual BinaryCacheStore {
         if (path == "nix-cache-info")
             return true;
         char * errorRaw = nullptr;
+        NativeTransportSettings transport;
         auto result = strata_cache_has(
             transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(), &errorRaw);
+            &transport.value, path.c_str(), &errorRaw);
         RustString error(errorRaw, strata_free);
         if (result == 0 || result == 1)
             return result == 0;
@@ -351,9 +364,10 @@ struct OCIStore final : virtual BinaryCacheStore {
         }
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
+        NativeTransportSettings transport;
         auto result = strata_cache_get(
             transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(),
+            &transport.value, path.c_str(),
             Transfer::write, &transfer, &errorRaw);
         RustString error(errorRaw, strata_free);
         if (transfer.error)

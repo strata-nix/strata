@@ -1,0 +1,77 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -330,7 +330,10 @@
+
+     fn try_from(config: ClientConfig) -> std::result::Result<Self, Self::Error> {
+         #[allow(unused_mut)]
+-        let mut client_builder = reqwest::Client::builder();
++        // Enforce the selected protocol on every request, including bearer token
++        // realms and redirect targets handled by the same reqwest client.
++        let mut client_builder = reqwest::Client::builder()
++            .https_only(matches!(config.protocol, ClientProtocol::Https));
+         #[cfg(not(target_arch = "wasm32"))]
+         let mut client_builder =
+             client_builder.danger_accept_invalid_certs(config.accept_invalid_certificates);
+@@ -1173,7 +1176,7 @@
+             .await?;
+         let status = res.status();
+         let headers = res.headers().clone();
+-        let body = res.bytes().await?;
++        let body = bounded_response_body(res).await?;
+
+         validate_registry_response(status, &body, &url)?;
+
+@@ -1360,7 +1363,7 @@
+         let status = response.status();
+         let url = response.url().to_string();
+         if !status.is_success() {
+-            let body = response.bytes().await?;
++            let body = bounded_response_body(response).await?;
+             return validate_registry_response(status, &body, &url);
+         }
+         let mut stream = response.bytes_stream();
+@@ -2208,6 +2211,22 @@
+     }
+ }
+
++// Bound metadata/error buffering before appending, including chunked bodies.
++// Successful blob responses remain streamed to the caller's size-limited sink.
++async fn bounded_response_body(mut response: Response) -> Result<bytes::Bytes> {
++    const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
++    let mut body = Vec::new();
++    while let Some(chunk) = response.chunk().await? {
++        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
++            return Err(OciDistributionError::GenericError(Some(
++                "OCI metadata/error response exceeds 16 MiB".into(),
++            )));
++        }
++        body.extend_from_slice(&chunk);
++    }
++    Ok(bytes::Bytes::from(body))
++}
++
+ /// The OCI spec technically does not allow any codes but 200, 500, 401, and 404.
+ /// Obviously, HTTP servers are going to send other codes. This tries to catch the
+ /// obvious ones (200, 4XX, 5XX). Anything else is just treated as an error.
+@@ -2226,6 +2245,7 @@
+             match serde_json::from_slice::<OciEnvelope>(body) {
+                 // According to the OCI spec, we should see an error in the message body.
+                 Ok(envelope) => Err(OciDistributionError::RegistryError {
++                    code: s.as_u16(),
+                     envelope,
+                     url: url.to_string(),
+                 }),
+--- a/src/errors.rs
++++ b/src/errors.rs
+@@ -53,8 +53,10 @@
+     #[error("No layers to pull")]
+     PullNoLayersError,
+     /// OCI registry error
+-    #[error("Registry error: url {url}, envelope: {envelope}")]
++    #[error("Registry error: url {url}, code: {code}, envelope: {envelope}")]
+     RegistryError {
++        /// HTTP status code
++        code: u16,
+         /// List of errors returned the by the OCI registry
+         envelope: OciEnvelope,
+         /// Request URL

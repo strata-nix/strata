@@ -125,6 +125,26 @@ auth:
     before = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", producer, output))[output]
     assert before["ca"] is None and before["signatures"], "signed fixture must be input-addressed"
     receipts.append({"signed_fixture": {"path": output, "ca": before["ca"], "signatures": before["signatures"]}})
+    # A native file cache may omit encoded metadata and the empty reference set.
+    assert before["references"] == []
+    local_cache = root / "file-cache"
+    run("nix", "copy", "--from", producer, "--to", local_cache.as_uri() + "?compression=xz", output)
+    info_file, = local_cache.glob("*.narinfo")
+    info_lines = info_file.read_text().splitlines()
+    info_file.write_text("".join(line + "\n" for line in info_lines
+                                 if not line.startswith(("FileSize:", "FileHash:", "References:"))))
+    payload, = (local_cache / "nar").glob("*.xz")
+    backing = local_cache / "encoded.nar.xz"
+    payload.rename(backing)
+    payload.symlink_to(Path("..") / backing.name)
+    import_uri = endpoint + "/file-cache"
+    run("strata", "cache", "import", "--to", import_uri, str(local_cache))
+    imported = run("strata", "cache", "get", import_uri, info_file.name).splitlines()
+    assert all(not line.startswith(("FileSize:", "FileHash:", "References:")) for line in imported)
+    assert [line for line in imported if line.startswith("Sig:")] == [
+        line for line in info_lines if line.startswith("Sig:")]
+    run("nix", "copy", "--from", import_uri, "--to", store("import"), output)
+    run("nix", "store", "verify", "--store", store("import"), "--sigs-needed", "1", output)
     for codec in ("zstd", "none", "xz"):
         repository = endpoint + "/cache-" + codec
         run("nix", "copy", "--from", producer, "--to", repository + "?compression=" + codec, output)

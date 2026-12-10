@@ -92,7 +92,7 @@ def main():
     harness = owned / "harness"
     harness.mkdir()
     harness_hashes = {}
-    for name in ("benchmark.sh", "benchmark.py"):
+    for name in ("benchmark.sh", "benchmark.py", "benchmark-inputs.nix"):
         data = (repo / "tests" / name).read_bytes()
         (harness / name).write_bytes(data)
         harness_hashes[name] = hashlib.sha256(data).hexdigest()
@@ -133,22 +133,11 @@ def main():
             gate(runner_temp, state=state)
             read_command("git", "checkout", "--detach", commit)
             manifest_output = owned / (label + "-manifest-path")
-            expression = '''{ repo, variant }:
-              let flake = builtins.getFlake ("git+file://" + repo);
-                  packages = flake.packages.x86_64-linux;
-                  pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
-                  sourceInfo = flake.inputs.nixpkgs.sourceInfo;
-              in pkgs.writeText "hosted-benchmark-inputs.json" (builtins.toJSON {
-                inherit variant; package = "gitMinimal";
-                plugin = (builtins.getAttr ("plugin-" + variant) packages).outPath;
-                runtime = (builtins.getAttr ("nix-" + variant) packages).outPath;
-                strata = packages.strata.outPath; tools = packages.test-tools.outPath;
-                source = flake.inputs.nixpkgs.outPath; output = pkgs.gitMinimal.outPath;
-                pin = { inherit (sourceInfo) rev narHash; };
-              })'''
             command(["nix", "build", "--impure", "--no-update-lock-file", "--max-jobs", "1", "--cores", "2",
-                     "--out-link", str(owned / (label + "-inputs")), "--print-out-paths", "--argstr", "repo", str(repo),
-                     "--argstr", "variant", variant, "--expr", expression], runner_temp, output=manifest_output)
+                     "--out-link", str(owned / (label + "-inputs")), "--print-out-paths",
+                     "--file", str(harness / "benchmark-inputs.nix"), "--argstr", "repo", str(repo),
+                     "--argstr", "variant", variant, "--argstr", "package", "gitMinimal", "manifest"],
+                    runner_temp, output=manifest_output)
             manifest = Path(manifest_output.read_text().strip())
             inputs = json.loads(manifest.read_text())
             assert isinstance(inputs["pin"], dict) and {"rev", "narHash"} <= inputs["pin"].keys(), "Locked source pin must be a JSON object"

@@ -371,6 +371,16 @@ try:
         run("git", "init", str(stock_flake))
         run("git", "-C", str(stock_flake), "add", "flake.nix")
         run("git", "-C", str(stock_flake), "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture", "commit", "-m", "fixture")
+        # A flake selected inside a tree must never publish a URI for its parent.
+        subflake = stock_flake / "subflake"
+        subflake.mkdir()
+        (subflake / "flake.nix").write_text('{ outputs = { self }: { value = "subflake"; }; }')
+        selected = "path:" + str(stock_flake) + "?dir=subflake"
+        assert run("nix", "eval", "--raw", selected + "#value") == "subflake"
+        refused = subprocess.run(["strata", "flake", "publish", "--to", source_repo + ":subflake", selected],
+                                 text=True, capture_output=True)
+        assert refused.returncode != 0 and "selected flake has a subdirectory" in refused.stderr, refused.stderr
+        assert not refused.stdout.strip()
         revision = run("git", "-C", str(stock_flake), "rev-parse", "HEAD")
         assert run("nix", "eval", "--raw", "git+file://" + str(stock_flake) + "?rev=" + revision + "#value") == "stock"
         closure = run("nix", "path-info", "--recursive", output).splitlines()

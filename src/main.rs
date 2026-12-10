@@ -5,7 +5,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use strata::{Compression, PreparedSource, Registry, file_identity, publish_cache, runtime};
+use strata::{
+    Compression, PreparedSource, Registry, TransportSettings, file_identity, publish_cache, runtime,
+};
 
 #[derive(Parser)]
 #[command(
@@ -107,32 +109,45 @@ enum RegistryCommand {
     /// Report local credential presence without contacting the registry
     Status { host: String },
 }
-fn netrc_setting_output(output: &[u8]) -> Result<String> {
+fn nix_setting_output(output: &[u8]) -> Result<String> {
     let path = std::str::from_utf8(output)
-        .context("Nix netrc-file setting is not UTF-8")?
+        .context("Nix setting is not UTF-8")?
         .trim_end_matches(['\r', '\n']);
     ensure!(
         !path.contains(['\r', '\n', '\0']),
-        "unexpected Nix netrc-file setting output"
+        "unexpected Nix setting output"
     );
     Ok(path.into())
 }
-fn netrc_file() -> Result<String> {
+fn nix_setting(name: &str) -> Result<String> {
     let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
             "nix-command",
             "config",
             "show",
-            "netrc-file",
+            name,
         ])
+        .stderr(Stdio::inherit())
         .output()
-        .context("read Nix netrc-file setting")?;
+        .with_context(|| format!("read Nix {name} setting"))?;
     ensure!(
         output.status.success(),
-        "unable to resolve Nix netrc-file setting"
+        "unable to resolve Nix {name} setting"
     );
-    netrc_setting_output(&output.stdout)
+    nix_setting_output(&output.stdout)
+}
+fn transport_settings() -> Result<TransportSettings> {
+    Ok(TransportSettings {
+        netrc_file: nix_setting("netrc-file")?,
+        ca_file: nix_setting("ssl-cert-file")?,
+        connect_timeout: nix_setting("connect-timeout")?
+            .parse()
+            .context("invalid Nix connect-timeout")?,
+        stalled_download_timeout: nix_setting("stalled-download-timeout")?
+            .parse()
+            .context("invalid Nix stalled-download-timeout")?,
+    })
 }
 fn dump_tree(path: &Path) -> Result<std::fs::File> {
     let mut file = tempfile::tempfile()?;
@@ -146,19 +161,23 @@ fn dump_tree(path: &Path) -> Result<std::fs::File> {
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
-fn publish_nar(reference: &str, source: PreparedSource, netrc_file: &str) -> Result<String> {
-    runtime()?.block_on(Registry::new(reference, netrc_file)?.publish_source(source))
+fn publish_nar(
+    reference: &str,
+    source: PreparedSource,
+    settings: &TransportSettings,
+) -> Result<String> {
+    runtime()?.block_on(Registry::new(reference, settings)?.publish_source(source))
 }
 fn publish_tree(
     reference: &str,
     path: &Path,
     compression: Compression,
-    netrc_file: &str,
+    settings: &TransportSettings,
 ) -> Result<String> {
     publish_nar(
         reference,
         PreparedSource::new(dump_tree(path)?, compression)?,
-        netrc_file,
+        settings,
     )
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
@@ -172,6 +191,7 @@ fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
             "--no-update-lock-file",
             flake,
         ])
+        .stderr(Stdio::inherit())
         .output()
         .context("run native flake snapshot command")?;
     ensure!(
@@ -179,6 +199,17 @@ fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
         "native flake snapshot failed; ensure every input is locked and available"
     );
     serde_json::from_slice(&output.stdout).context("invalid native flake snapshot output")
+}
+fn require_root_flake(metadata: &serde_json::Value) -> Result<()> {
+    for key in ["resolved", "locked"] {
+        if let Some(dir) = metadata.get(key).and_then(|attrs| attrs.get("dir")) {
+            ensure!(
+                dir.as_str() == Some(""),
+                "flake publish supports the repository root only; the selected flake has a subdirectory"
+            );
+        }
+    }
+    Ok(())
 }
 fn snapshot_path(value: &serde_json::Value) -> Result<&Path> {
     Ok(Path::new(
@@ -237,9 +268,12 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     }
     Ok((transport, nar_hash))
 }
-fn fetched_source(reference: &str, netrc_file: &str) -> Result<(std::fs::File, String)> {
+fn fetched_source(
+    reference: &str,
+    settings: &TransportSettings,
+) -> Result<(std::fs::File, String)> {
     let (transport, expected) = source_reference(reference)?;
-    let (mut file, digest) = runtime()?.block_on(strata::source_get(transport, netrc_file))?;
+    let (mut file, digest) = runtime()?.block_on(strata::source_get(transport, settings))?;
     if let Some(expected) = expected {
         let actual = file_identity(&mut file)?.sri();
         ensure!(
@@ -319,7 +353,14 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
-    let netrc_file = netrc_file()?;
+    let settings = match &cli.command {
+        // Credential management resolves only the native credential path.
+        Commands::Registry { .. } => TransportSettings {
+            netrc_file: nix_setting("netrc-file")?,
+            ..Default::default()
+        },
+        _ => transport_settings()?,
+    };
     match cli.command {
         Commands::Source {
             command:
@@ -328,11 +369,11 @@ fn main() -> Result<()> {
                     path,
                     compression,
                 },
-        } => println!("{}", publish_tree(&to, &path, compression, &netrc_file)?),
+        } => println!("{}", publish_tree(&to, &path, compression, &settings)?),
         Commands::Source {
             command: SourceCommand::Fetch { reference },
         } => {
-            let (mut file, digest) = fetched_source(&reference, &netrc_file)?;
+            let (mut file, digest) = fetched_source(&reference, &settings)?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
             eprintln!("{digest}");
         }
@@ -346,6 +387,7 @@ fn main() -> Result<()> {
         } => {
             let archive = flake_json("archive", &flake)?;
             let metadata = flake_json("metadata", &flake)?;
+            require_root_flake(&metadata)?;
             let source = PreparedSource::new(dump_tree(snapshot_path(&archive)?)?, compression)?;
             let hash = source.nar_hash();
             let hash_matches =
@@ -361,13 +403,13 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let published = publish_nar(&to, source, &netrc_file)?;
+            let published = publish_nar(&to, source, &settings)?;
             println!("{}", source_metadata(published, &hash, verified_metadata));
         }
         Commands::Cache {
             command: CacheCommand::Import { to, directory },
         } => {
-            for reference in runtime()?.block_on(publish_cache(&to, &netrc_file, &directory))? {
+            for reference in runtime()?.block_on(publish_cache(&to, &settings, &directory))? {
                 println!("{reference}");
             }
         }
@@ -387,17 +429,14 @@ fn main() -> Result<()> {
                 .args(paths)
                 .status()?;
             ensure!(status.success(), "native closure export failed");
-            for reference in
-                runtime()?.block_on(publish_cache(&to, &netrc_file, directory.path()))?
-            {
+            for reference in runtime()?.block_on(publish_cache(&to, &settings, directory.path()))? {
                 println!("{reference}");
             }
         }
         Commands::Cache {
             command: CacheCommand::Get { repository, key },
         } => {
-            let mut file =
-                runtime()?.block_on(strata::cache_get(&repository, &netrc_file, &key))?;
+            let mut file = runtime()?.block_on(strata::cache_get(&repository, &settings, &key))?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
         }
         Commands::Registry {
@@ -410,14 +449,14 @@ fn main() -> Result<()> {
                 },
         } => {
             ensure!(
-                Path::new(&netrc_file) == selected,
+                Path::new(&settings.netrc_file) == selected,
                 "--netrc-file must match the native Nix netrc-file setting"
             );
             let username = login_username(username)?;
             let password = login_password(password_stdin)?;
             strata::registry_login(
                 &host,
-                Path::new(&netrc_file),
+                Path::new(&settings.netrc_file),
                 &selected,
                 &username,
                 &password,
@@ -431,7 +470,7 @@ fn main() -> Result<()> {
                     netrc_file: selected,
                 },
         } => {
-            if strata::registry_logout(&host, Path::new(&netrc_file), &selected)? {
+            if strata::registry_logout(&host, Path::new(&settings.netrc_file), &selected)? {
                 println!("Credentials removed locally.");
             } else {
                 println!("No matching local credentials.");
@@ -440,7 +479,7 @@ fn main() -> Result<()> {
         Commands::Registry {
             command: RegistryCommand::Status { host },
         } => {
-            if strata::registry_status(&host, Path::new(&netrc_file))? {
+            if strata::registry_status(&host, Path::new(&settings.netrc_file))? {
                 println!("Credentials configured in the native Nix netrc file.");
             } else {
                 println!("Credentials absent from the native Nix netrc file.");
@@ -456,10 +495,10 @@ mod tests {
     #[test]
     fn nix_resolved_netrc_path() {
         assert_eq!(
-            netrc_setting_output(b"/secure/registry credentials.netrc\n").unwrap(),
+            nix_setting_output(b"/secure/registry credentials.netrc\n").unwrap(),
             "/secure/registry credentials.netrc"
         );
-        assert!(netrc_setting_output(b"first\nsecond\n").is_err());
+        assert!(nix_setting_output(b"first\nsecond\n").is_err());
     }
     #[test]
     fn command_parse_and_help() {

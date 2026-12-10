@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import subprocess
 import sys
 import threading
@@ -66,6 +67,25 @@ class TokenFixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def private_tls(root, openssl):
+    """Issue a loopback server certificate under a fixture-only CA."""
+    ca, ca_key = root / "tls-ca.pem", root / "tls-ca.key"
+    cert, key, request = root / "server.pem", root / "server.key", root / "server.csr"
+    extensions = root / "server.ext"
+    extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                          "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                          "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+    def issue(*args):
+        subprocess.run([openssl, *args], check=True, capture_output=True)
+    issue("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=Strata fixture CA",
+          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+          "-keyout", ca_key, "-out", ca)
+    issue("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", key, "-out", request)
+    issue("x509", "-req", "-in", request, "-CA", ca, "-CAkey", ca_key, "-set_serial", "2",
+          "-days", "1", "-extfile", extensions, "-out", cert)
+    return ca, cert, key
+
+
 CONFIG = """experimental-features = nix-command flakes
 build-users-group =
 substituters =
@@ -120,10 +140,17 @@ def main(args):
     der = subprocess.run([args.openssl, "x509", "-in", str(certificate), "-outform", "DER"], capture_output=True, check=True).stdout
     fixture = {"basic": basic, "grants": [], "lock": threading.Lock(), "key": str(key),
                "certificate": base64.b64encode(der).decode(), "openssl": args.openssl}
+    tls_ca, tls_cert, tls_key = private_tls(root, args.openssl)
+    os.environ["NIX_CONFIG"] += f"ssl-cert-file = {tls_ca}\nconnect-timeout = 5\nstalled-download-timeout = 15\n"
+    assert run("nix", "config", "show", "ssl-cert-file") == str(tls_ca)
+    tls_client = ssl.create_default_context(cafile=str(tls_ca))
+    tls_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_server.load_cert_chain(tls_cert, tls_key)
     token_config = root / "token-registry.yml"
-    token_config.write_text(f"version: 0.1\nlog:\n  level: info\nstorage:\n  filesystem:\n    rootdirectory: {root}/token-registry\nhttp:\n  addr: 127.0.0.1:15003\nauth:\n  token:\n    realm: http://127.0.0.1:15002/token\n    service: strata-disposable\n    issuer: strata-disposable\n    rootcertbundle: {certificate}\n    signingalgorithms: [RS256]\n")
+    token_config.write_text(f"version: 0.1\nlog:\n  level: info\nstorage:\n  filesystem:\n    rootdirectory: {root}/token-registry\nhttp:\n  addr: 127.0.0.1:15003\n  tls:\n    certificate: {tls_cert}\n    key: {tls_key}\nauth:\n  token:\n    realm: https://localhost:15002/token\n    service: strata-disposable\n    issuer: strata-disposable\n    rootcertbundle: {certificate}\n    signingalgorithms: [RS256]\n")
     http.server.ThreadingHTTPServer.request_queue_size = 128
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 15002), TokenFixture)
+    server.socket = tls_server.wrap_socket(server.socket, server_side=True)
     server.daemon_threads = True
     server.fixture = fixture
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -145,7 +172,7 @@ def main(args):
                 raise RuntimeError("Distribution startup failed")
             for _ in range(100):
                 try:
-                    urllib.request.urlopen("http://127.0.0.1:15003/v2/", timeout=1)
+                    urllib.request.urlopen("https://127.0.0.1:15003/v2/", timeout=1, context=tls_client)
                 except urllib.error.HTTPError as response:
                     assert response.code == 401 and response.headers["WWW-Authenticate"].startswith("Bearer ")
                     break
@@ -153,8 +180,8 @@ def main(args):
                     time.sleep(.05)
             else:
                 raise RuntimeError("Token-authenticated Distribution startup failed")
-            for mode, port in (("basic", 15001), ("bearer-native-distribution", 15003)):
-                uri = f"oci+http://127.0.0.1:{port}/{mode}"
+            for mode, scheme, port in (("basic", "oci+http", 15001), ("bearer-native-distribution", "oci", 15003)):
+                uri = f"{scheme}://127.0.0.1:{port}/{mode}"
                 reference = run("strata", "source", "publish", "--to", uri + "-source:fixture", str(source))
                 with (root / (mode + ".nar")).open("wb") as output:
                     subprocess.run(["strata", "source", "fetch", reference], stdout=output, check=True)
@@ -209,13 +236,14 @@ def main(args):
                "distribution_version": run(args.tools + "/bin/registry", "--version"),
                "distribution_sha256": digest(args.tools + "/bin/registry"),
                "openssl_version": run(args.openssl, "version"), "openssl_sha256": digest(args.openssl),
+               "private_ca_sha256": digest(tls_ca), "token_realm_scheme": "https",
                "token_signing_algorithm": "RS256", "token_certificate_sha256": digest(certificate),
                "native_netrc_mode": oct(netrc.stat().st_mode & 0o777), "network": "isolated loopback only",
                "token_grants": fixture["grants"], "token_registry_log_sha256": digest(root / "token-registry.log"),
                "token_registry_completed_requests": sum("response completed" in line for line in (root / "token-registry.log").read_text().splitlines()),
                "basic_backend_authenticated_requests": sum("auth.user.name=fixture" in line for line in (root / "registry.log").read_text().splitlines()),
                "limits": ["Native Distribution validates scoped RS256 JWTs using a disposable issuer certificate; this does not qualify a vendor identity provider.",
-                          "Disposable loopback HTTP only; no TLS deployment, external registry publication or host configuration changes."]}
+                          "Loopback HTTP Basic and private-CA HTTPS Bearer only; no external registry publication or host configuration changes."]}
     (root / "receipts.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps({"result": "PASS", "variant": args.variant, "mechanisms": len(rows), "token_grants": len(fixture["grants"]),
                       "evidence": str(root / "receipts.json")}))

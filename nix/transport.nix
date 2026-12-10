@@ -17,6 +17,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../src
       ../include
+      ../vendor/oci-client
     ];
   };
   nativeBuildInputs = [ pkg-config ];

@@ -25,7 +25,9 @@ The fixture runs two Distribution servers:
 - Bearer authentication uses Distribution's native `token` provider. A small
   disposable issuer checks Basic credentials, answers ordinary registry token
   requests, and signs the requested repository access scopes in RS256 JWTs.
-  Distribution validates the signature, issuer, audience, expiry and access
+  The registry and token service use a private fixture CA selected through native
+  `ssl-cert-file`. Both endpoints use HTTPS with hostname verification. The Basic fixture
+  retains explicit loopback HTTP. Distribution validates the signature, issuer, audience, expiry and access
   claims using a one-day self-signed certificate in its `rootcertbundle`.
 
 The issuer is test-only scaffolding. It follows the [Distribution token

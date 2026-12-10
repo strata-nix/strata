@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 mod artifact;
+mod cache_files;
 mod streaming;
 mod transport;
 pub use artifact::{
@@ -59,6 +60,27 @@ fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
         _ => bail!("unsupported registry protocol"),
     }
 }
+/// Native Nix transport settings, resolved by the plugin or CLI before a transfer.
+#[derive(Clone, Debug)]
+pub struct TransportSettings {
+    pub netrc_file: String,
+    pub ca_file: String,
+    /// Seconds; zero disables the connect deadline, as in Nix.
+    pub connect_timeout: u64,
+    /// Seconds without received data; zero disables the read deadline.
+    pub stalled_download_timeout: u64,
+}
+impl Default for TransportSettings {
+    fn default() -> Self {
+        Self {
+            netrc_file: String::new(),
+            ca_file: String::new(),
+            connect_timeout: 15,
+            stalled_download_timeout: 300,
+        }
+    }
+}
+
 pub struct Registry {
     transport: Transport,
     pub reference: Reference,
@@ -66,7 +88,7 @@ pub struct Registry {
     pub protocol: String,
 }
 impl Registry {
-    pub fn new(value: &str, netrc_file: &str) -> Result<Self> {
+    pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
         let (protocol, rest) = value.split_once("://").context(
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
@@ -87,8 +109,8 @@ impl Registry {
             reference.registry() == authority,
             "registry authority was normalized unexpectedly"
         );
-        let auth = netrc::registry_auth(authority, netrc_file)?;
-        let transport = Transport::new(plaintext);
+        let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
+        let transport = Transport::new(plaintext, settings)?;
         Ok(Self {
             transport,
             reference,
@@ -149,6 +171,7 @@ impl Registry {
         n: OciDescriptor,
     ) -> Result<String> {
         let c = artifact::config_descriptor(config_type, &config)?;
+        ensure_metadata_size(&c)?;
         if !self
             .transport
             .blob_exists(&self.reference, &c.digest)
@@ -242,8 +265,15 @@ fn check_narinfo(text: &str, hash: &str) -> Result<Compression> {
     parse_nar_key(f.get("URL").context("missing NAR URL")?)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(
-        f.contains_key("NarHash") && f.contains_key("NarSize") && f.contains_key("References"),
+        f.contains_key("NarHash") && f.contains_key("NarSize"),
         "incomplete narinfo"
+    );
+    ensure!(
+        f.get("NarSize")
+            .context("missing NarSize")?
+            .parse::<u64>()?
+            > 0,
+        "invalid native NarSize"
     );
     Ok(compression)
 }
@@ -265,20 +295,18 @@ fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> {
             == proof.raw.size,
         "native NarSize does not match decoded NAR"
     );
-    ensure!(
-        hash_matches(
-            f.get("FileHash").context("missing FileHash")?,
-            &proof.encoded
-        ),
-        "native FileHash does not match encoded NAR"
-    );
-    ensure!(
-        f.get("FileSize")
-            .context("missing FileSize")?
-            .parse::<u64>()?
-            == proof.encoded.size,
-        "native FileSize does not match encoded NAR"
-    );
+    if let Some(value) = f.get("FileHash") {
+        ensure!(
+            hash_matches(value, &proof.encoded),
+            "native FileHash does not match encoded NAR"
+        );
+    }
+    if let Some(value) = f.get("FileSize") {
+        ensure!(
+            value.parse::<u64>()? == proof.encoded.size,
+            "native FileSize does not match encoded NAR"
+        );
+    }
     Ok(())
 }
 fn rewritten_metadata(text: &str, descriptor: &OciDescriptor) -> String {
@@ -294,11 +322,12 @@ fn rewritten_metadata(text: &str, descriptor: &OciDescriptor) -> String {
         .join("\n")
         + "\n"
 }
-pub async fn source_get(reference: &str, netrc_file: &str) -> Result<(File, String)> {
-    let r = Registry::new(reference, netrc_file)?;
+pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result<(File, String)> {
+    let r = Registry::new(reference, settings)?;
     let (m, id) = r
         .manifest(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
         .await?;
+    ensure_metadata_size(&m.config)?;
     let config: serde_json::Value = serde_json::from_reader(r.blob(&m.config).await?)?;
     let compression = Compression::from_media_type(&m.layers[0].media_type)?;
     let mut encoded = r.blob(&m.layers[0]).await?;
@@ -423,7 +452,7 @@ fn upload_identity(r: &Registry, digest: &str) -> (String, String) {
 }
 pub async fn cache_put(
     repository: &str,
-    netrc_file: &str,
+    settings: &TransportSettings,
     key: &str,
     mut file: File,
     size_hint: usize,
@@ -434,7 +463,7 @@ pub async fn cache_put(
             "native cache write size mismatch"
         );
     }
-    let r = Registry::new(repository, netrc_file)?;
+    let r = Registry::new(repository, settings)?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
@@ -462,15 +491,16 @@ pub async fn cache_put(
         .strip_suffix(".narinfo")
         .context("unsupported native cache write key")?;
     store_hash(hash)?;
-    let mut text = String::new();
     file.seek(SeekFrom::Start(0))?;
-    file.read_to_string(&mut text)?;
+    let text = read_metadata(file)?;
     let f = fields(&text)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
     n.media_type = compression.media_type().into();
-    n.size = f.get("FileSize").context("missing FileSize")?.parse()?;
-    ensure!(n.size >= 0, "invalid FileSize");
+    if let Some(size) = f.get("FileSize") {
+        n.size = size.parse()?;
+        ensure!(n.size >= 0, "invalid FileSize");
+    }
     ensure!(
         r.transport.blob_exists(&r.reference, &n.digest).await?,
         "native NAR blob must be uploaded before narinfo"
@@ -482,17 +512,18 @@ pub async fn cache_put(
     let proof = if let Some(proof) = known {
         proof
     } else {
-        NarProof::inspect(&mut r.blob(&n).await?, compression)?
+        NarProof::inspect(&mut r.blob_optional_size(&n).await?, compression)?
     };
     validate_cache_fields(&text, &proof)?;
     let descriptor = proof.descriptor()?;
     ensure!(
-        descriptor.digest == n.digest && descriptor.size == n.size,
+        descriptor.digest == n.digest && (n.size == -1 || descriptor.size == n.size),
         "metadata encoded descriptor mismatch"
     );
     let rewritten = rewritten_metadata(&text, &descriptor);
+    ensure_metadata_length(rewritten.len() as u64)?;
     check_narinfo(&rewritten, hash)?;
-    let tagged = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+    let tagged = Registry::new(&format!("{repository}:{hash}"), settings)?;
     tagged
         .transport
         .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
@@ -502,25 +533,25 @@ pub async fn cache_put(
         .await?;
     Ok(())
 }
-pub async fn cache_has(repository: &str, netrc_file: &str, key: &str) -> Result<bool> {
+pub async fn cache_has(repository: &str, settings: &TransportSettings, key: &str) -> Result<bool> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new(repository, netrc_file)?;
+        let r = Registry::new(repository, settings)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
         return Ok(r.transport.blob_exists(&r.reference, &d.digest).await?);
     }
-    match cache_get(repository, netrc_file, key).await {
+    match cache_get(repository, settings, key).await {
         Ok(_) => Ok(true),
         Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
-pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<File> {
+pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str) -> Result<File> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new(repository, netrc_file)?;
+        let r = Registry::new(repository, settings)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
@@ -530,11 +561,11 @@ pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
     store_hash(hash)?;
-    let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+    let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
     let (m, _) = r.manifest(CACHE, &[NARINFO]).await?;
-    let mut config = r.blob(&m.config).await?;
-    let mut text = String::new();
-    config.read_to_string(&mut text)?;
+    ensure_metadata_size(&m.config)?;
+    let mut config = r.blob(&m.config).await.context(ExistingCacheArtifact)?;
+    let text = read_metadata(config.try_clone()?)?;
     let compression = check_narinfo(&text, hash)?;
     ensure!(
         compression == Compression::from_media_type(&m.layers[0].media_type)?,
@@ -546,43 +577,67 @@ pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<
         "NAR URL does not match OCI descriptor"
     );
     let descriptor = &m.layers[0];
-    let size = f
-        .get("FileSize")
-        .context("missing FileSize")?
-        .parse::<u64>()?;
-    let expected = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
+    validate_cache_descriptor(&text, descriptor)?;
+    config.seek(SeekFrom::Start(0))?;
+    Ok(config)
+}
+// This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+fn ensure_metadata_size(descriptor: &OciDescriptor) -> Result<()> {
+    artifact::validate_descriptor(descriptor, false)?;
+    ensure_metadata_length(descriptor.size as u64)
+}
+fn ensure_metadata_length(length: u64) -> Result<()> {
     ensure!(
-        descriptor.size >= 0
-            && size == descriptor.size as u64
-            && descriptor.digest == expected.digest,
-        "cache FileSize or FileHash descriptor mismatch"
+        length <= MAX_METADATA_BYTES,
+        "Strata metadata exceeds 16 MiB limit"
     );
-    // Native Nix decompresses this encoded payload and checks NarHash/NarSize on admission.
+    Ok(())
+}
+fn read_metadata(file: File) -> Result<String> {
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure_metadata_length(bytes.len() as u64)?;
+    Ok(String::from_utf8(bytes)?)
+}
+fn validate_cache_descriptor(text: &str, descriptor: &OciDescriptor) -> Result<()> {
+    artifact::validate_descriptor(descriptor, false)?;
+    let f = fields(text)?;
+    if let Some(size) = f.get("FileSize") {
+        ensure!(
+            size.parse::<u64>()? == descriptor.size as u64,
+            "cache FileSize descriptor mismatch"
+        );
+    }
     let mut hashbytes = [0; 32];
     for (i, slot) in hashbytes.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
     }
-    ensure!(
-        hash_matches(
-            f.get("FileHash").context("missing FileHash")?,
-            &FileIdentity {
-                hash: hashbytes,
-                size
-            }
-        ),
-        "cache FileHash does not match OCI descriptor"
-    );
-    config.seek(SeekFrom::Start(0))?;
-    Ok(config)
+    if let Some(value) = f.get("FileHash") {
+        ensure!(
+            hash_matches(
+                value,
+                &FileIdentity {
+                    hash: hashbytes,
+                    size: descriptor.size as u64
+                }
+            ),
+            "cache FileHash descriptor mismatch"
+        );
+    }
+    Ok(())
 }
 pub async fn publish_cache(
     repository: &str,
-    netrc_file: &str,
+    settings: &TransportSettings,
     directory: &Path,
 ) -> Result<Vec<String>> {
+    let files = cache_files::CacheFiles::new(directory)?;
     let mut entries = BTreeMap::new();
-    for e in std::fs::read_dir(directory)? {
-        let p = e?.path();
+    for e in files.entries()? {
+        use std::os::unix::ffi::OsStrExt;
+        let e = e?;
+        let p = Path::new(std::ffi::OsStr::from_bytes(e.file_name().to_bytes()));
         if p.extension().and_then(|s| s.to_str()) != Some("narinfo") {
             continue;
         }
@@ -592,7 +647,9 @@ pub async fn publish_cache(
             .context("invalid narinfo filename")?
             .to_owned();
         store_hash(&hash)?;
-        let text = std::fs::read_to_string(p)?;
+        let text = read_metadata(
+            files.open(Path::new(p.file_name().context("invalid cache filename")?))?,
+        )?;
         let f = fields(&text)?;
         let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
         let nar_path = Path::new(f.get("URL").context("missing NAR URL")?);
@@ -602,12 +659,13 @@ pub async fn publish_cache(
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
             "NAR URL must be a relative cache file"
         );
-        let path = directory.join(nar_path);
-        let proof = NarProof::inspect(&mut File::open(&path)?, compression)?;
+        let path = nar_path.to_owned();
+        let proof = NarProof::inspect(&mut files.open(&path)?, compression)?;
         validate_cache_fields(&text, &proof)?;
         let references = f
             .get("References")
-            .context("missing References")?
+            .copied()
+            .unwrap_or("")
             .split_whitespace()
             .map(|r| {
                 r.split_once('-')
@@ -616,6 +674,7 @@ pub async fn publish_cache(
             })
             .collect::<Result<Vec<_>>>()?;
         let rewritten = rewritten_metadata(&text, &proof.descriptor()?);
+        ensure_metadata_length(rewritten.len() as u64)?;
         check_narinfo(&rewritten, &hash)?;
         entries.insert(hash, (rewritten, path, references, proof));
     }
@@ -647,12 +706,12 @@ pub async fn publish_cache(
     let mut published = vec![];
     for hash in order {
         let (text, path, _, proof) = entries.remove(&hash).unwrap();
-        let mut file = spool(&mut File::open(path)?)?;
+        let mut file = spool(&mut files.open(&path)?)?;
         ensure!(
             NarProof::inspect(&mut file, proof.compression)? == proof,
             "cache payload changed after closure preflight"
         );
-        let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+        let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
             .await?;
@@ -689,14 +748,29 @@ fn transfer(mut file: File, sink: Sink, ctx: *mut c_void) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Debug)]
+struct ExistingCacheArtifact;
+impl std::fmt::Display for ExistingCacheArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("existing cache artifact config could not be read")
+    }
+}
+impl std::error::Error for ExistingCacheArtifact {}
 fn is_missing(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<ExistingCacheArtifact>().is_some() {
+        return false;
+    }
     use oci_client::errors::{OciDistributionError, OciErrorCode};
     match error.downcast_ref::<OciDistributionError>() {
         Some(
             OciDistributionError::ImageManifestNotFoundError(_)
             | OciDistributionError::ServerError { code: 404, .. },
         ) => true,
-        Some(OciDistributionError::RegistryError { envelope, .. }) => {
+        Some(OciDistributionError::RegistryError {
+            code: 404,
+            envelope,
+            ..
+        }) => {
             !envelope.errors.is_empty()
                 && envelope.errors.iter().all(|e| {
                     matches!(
@@ -734,12 +808,29 @@ fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_int {
         }
     }
 }
+/// Native settings borrowed for one synchronous FFI call.
+#[repr(C)]
+pub struct StrataTransportSettings {
+    pub netrc_file: *const c_char,
+    pub ca_file: *const c_char,
+    pub connect_timeout: u64,
+    pub stalled_download_timeout: u64,
+}
+unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<TransportSettings> {
+    let value = unsafe { value.as_ref() }.context("null transport settings")?;
+    Ok(TransportSettings {
+        netrc_file: unsafe { input(value.netrc_file)? }.into(),
+        ca_file: unsafe { input(value.ca_file)? }.into(),
+        connect_timeout: value.connect_timeout,
+        stalled_download_timeout: value.stalled_download_timeout,
+    })
+}
 /// # Safety
 /// Pointers must be valid C strings/output pointers for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_source_get(
     reference: *const c_char,
-    netrc_file: *const c_char,
+    settings: *const StrataTransportSettings,
     sink: Option<Sink>,
     ctx: *mut c_void,
     resolved: *mut *mut c_char,
@@ -751,9 +842,10 @@ pub unsafe extern "C" fn strata_source_get(
         }
     }
     ffi(error, || {
-        let (file, id) = runtime()?.block_on(source_get(unsafe { input(reference)? }, unsafe {
-            input(netrc_file)?
-        }))?;
+        let (file, id) = runtime()?
+            .block_on(source_get(unsafe { input(reference)? }, &unsafe {
+                transport_settings(settings)?
+            }))?;
         transfer(file, sink.context("null sink")?, ctx)?;
         unsafe {
             set_string(resolved, id);
@@ -766,7 +858,7 @@ pub unsafe extern "C" fn strata_source_get(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_get(
     repository: *const c_char,
-    netrc_file: *const c_char,
+    settings: *const StrataTransportSettings,
     key: *const c_char,
     sink: Option<Sink>,
     ctx: *mut c_void,
@@ -775,28 +867,52 @@ pub unsafe extern "C" fn strata_cache_get(
     ffi(error, || {
         let file = runtime()?.block_on(cache_get(
             unsafe { input(repository)? },
-            unsafe { input(netrc_file)? },
+            &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
         ))?;
         transfer(file, sink.context("null sink")?, ctx)
     })
 }
 type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
-fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -> Result<File> {
+fn read_source(
+    source: Option<ReadSource>,
+    ctx: *mut c_void,
+    size_hint: usize,
+    metadata: bool,
+) -> Result<File> {
     let source = source.context("null source")?;
+    let limit = match (metadata, size_hint) {
+        (true, 0) => Some(MAX_METADATA_BYTES),
+        (true, size) => {
+            ensure!(
+                size as u64 <= MAX_METADATA_BYTES,
+                "Strata metadata exceeds 16 MiB limit"
+            );
+            Some(size as u64)
+        }
+        (false, 0) => None,
+        (false, size) => Some(size as u64),
+    };
     let mut file = tempfile::tempfile()?;
     let mut total = 0u64;
     let mut buffer = [0u8; 65536];
     loop {
         let mut n = 0;
+        let capacity = limit.map_or(buffer.len(), |limit| {
+            ((limit - total).saturating_add(1)).min(buffer.len() as u64) as usize
+        });
         ensure!(
-            source(ctx, buffer.as_mut_ptr(), buffer.len(), &mut n) == 0,
+            source(ctx, buffer.as_mut_ptr(), capacity, &mut n) == 0,
             "Nix source rejected read"
         );
-        ensure!(n <= buffer.len(), "Nix source returned invalid length");
+        ensure!(n <= capacity, "Nix source returned invalid length");
         if n == 0 {
             break;
         }
+        ensure!(
+            limit.is_none_or(|limit| n as u64 <= limit - total),
+            "native publication exceeds expected size or metadata limit"
+        );
         file.write_all(&buffer[..n])?;
         total += n as u64;
     }
@@ -814,7 +930,7 @@ fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_put(
     repository: *const c_char,
-    netrc_file: *const c_char,
+    settings: *const StrataTransportSettings,
     key: *const c_char,
     source: Option<ReadSource>,
     ctx: *mut c_void,
@@ -822,11 +938,16 @@ pub unsafe extern "C" fn strata_cache_put(
     error: *mut *mut c_char,
 ) -> c_int {
     ffi(error, || {
-        let bytes = read_source(source, ctx, size_hint)?;
+        let key = unsafe { input(key)? };
+        ensure!(
+            key.starts_with("nar/") || key.ends_with(".narinfo"),
+            "unsupported native cache write key"
+        );
+        let bytes = read_source(source, ctx, size_hint, key.ends_with(".narinfo"))?;
         runtime()?.block_on(cache_put(
             unsafe { input(repository)? },
-            unsafe { input(netrc_file)? },
-            unsafe { input(key)? },
+            &unsafe { transport_settings(settings)? },
+            key,
             bytes,
             size_hint,
         ))
@@ -837,7 +958,7 @@ pub unsafe extern "C" fn strata_cache_put(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_has(
     repository: *const c_char,
-    netrc_file: *const c_char,
+    settings: *const StrataTransportSettings,
     key: *const c_char,
     error: *mut *mut c_char,
 ) -> c_int {
@@ -845,7 +966,7 @@ pub unsafe extern "C" fn strata_cache_has(
     let result = ffi(error, || {
         exists = runtime()?.block_on(cache_has(
             unsafe { input(repository)? },
-            unsafe { input(netrc_file)? },
+            &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
         ))?;
         Ok(())
@@ -878,6 +999,7 @@ mod tests {
             let envelope =
                 serde_json::from_value(serde_json::json!({"errors":[{"code":code}]})).unwrap();
             let error = OciDistributionError::RegistryError {
+                code: 404,
                 envelope,
                 url: "https://registry.example/v2/test".into(),
             };
@@ -891,6 +1013,23 @@ mod tests {
         ] {
             let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();
             let error = OciDistributionError::RegistryError {
+                code: 404,
+                envelope,
+                url: "https://registry.example/v2/test".into(),
+            };
+            assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+        }
+    }
+    #[test]
+    fn non_404_missing_envelopes_remain_errors() {
+        use oci_client::errors::OciDistributionError;
+        for status in [400, 401, 403, 409, 429, 500, 503] {
+            let envelope = serde_json::from_value(serde_json::json!({
+                "errors": [{"code": "MANIFEST_UNKNOWN"}]
+            }))
+            .unwrap();
+            let error = OciDistributionError::RegistryError {
+                code: status,
                 envelope,
                 url: "https://registry.example/v2/test".into(),
             };
@@ -902,12 +1041,19 @@ mod tests {
     fn registry_cache_miss() {
         let repository = CString::new(std::env::var("STRATA_TEST_REGISTRY").unwrap()).unwrap();
         let netrc_file = CString::new(std::env::var("STRATA_TEST_NETRC").unwrap()).unwrap();
+        let ca_file = CString::new("").unwrap();
+        let settings = StrataTransportSettings {
+            netrc_file: netrc_file.as_ptr(),
+            ca_file: ca_file.as_ptr(),
+            connect_timeout: 15,
+            stalled_download_timeout: 300,
+        };
         let key = CString::new("00000000000000000000000000000000.narinfo").unwrap();
         let mut error = std::ptr::null_mut();
         let result = unsafe {
             strata_cache_get(
                 repository.as_ptr(),
-                netrc_file.as_ptr(),
+                &settings,
                 key.as_ptr(),
                 None,
                 std::ptr::null_mut(),
@@ -952,6 +1098,7 @@ mod tests {
             Some(cursor_source),
             (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
             bytes.len(),
+            false,
         )
         .unwrap();
         let mut result = result;
@@ -959,6 +1106,31 @@ mod tests {
             file_identity(&mut result).unwrap(),
             reader_identity(&mut std::io::Cursor::new(bytes)).unwrap()
         );
+    }
+    #[test]
+    fn native_callback_metadata_honors_small_declared_size() {
+        let mut cursor = std::io::Cursor::new(b"ordinary metadata".to_vec());
+        assert!(
+            read_source(
+                Some(cursor_source),
+                (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+                3,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(cursor.position(), 4);
+        let mut cursor = std::io::Cursor::new(b"ordinary metadata".to_vec());
+        assert!(
+            read_source(
+                Some(cursor_source),
+                (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+                MAX_METADATA_BYTES as usize + 1,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(cursor.position(), 0);
     }
     #[test]
     fn streaming_codec_roundtrips_and_compressed_identities() {
@@ -1004,7 +1176,10 @@ mod tests {
     #[ignore = "requires STRATA_TEST_REGISTRY and STRATA_TEST_CACHE pointing at disposable registry and native cache"]
     fn registry_native_cache_write() {
         let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
-        let netrc_file = std::env::var("STRATA_TEST_NETRC").unwrap();
+        let netrc_file = TransportSettings {
+            netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+            ..Default::default()
+        };
         let directory = std::path::PathBuf::from(std::env::var("STRATA_TEST_CACHE").unwrap());
         let metadata = std::fs::read_dir(&directory)
             .unwrap()
@@ -1072,7 +1247,10 @@ mod tests {
     #[ignore = "requires STRATA_TEST_REGISTRY, STRATA_TEST_NETRC and STRATA_TEST_NAR for disposable source codec publication"]
     fn registry_source_codec_roundtrips_and_legacy_raw() {
         let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
-        let netrc = std::env::var("STRATA_TEST_NETRC").unwrap();
+        let netrc = TransportSettings {
+            netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+            ..Default::default()
+        };
         let path = std::env::var("STRATA_TEST_NAR").unwrap();
         let expected = file_identity(&mut File::open(&path).unwrap()).unwrap();
         let rt = runtime().unwrap();
@@ -1113,7 +1291,73 @@ mod tests {
     fn explicit_reference() {
         let r: Reference = "example.com/team/source:latest".parse().unwrap();
         assert_eq!(r.repository(), "team/source");
-        assert!(Registry::new("example.com/source:tag", "").is_err());
+        assert!(Registry::new("example.com/source:tag", &TransportSettings::default()).is_err());
+    }
+    #[test]
+    fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
+        let h = "00000000000000000000000000000000";
+        let mut file = spool(&mut b"small native payload".as_slice()).unwrap();
+        let proof = NarProof::inspect(&mut file, Compression::None).unwrap();
+        let text = format!(
+            "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: none\nNarHash: {}\nNarSize: {}\nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:test\nProvenance: example\n",
+            proof.raw.sri(),
+            proof.raw.size
+        );
+        for optional in [
+            String::new(),
+            format!(
+                "FileHash: {}\nFileSize: {}\nReferences: \n",
+                proof.encoded.sri(),
+                proof.encoded.size
+            ),
+        ] {
+            let original = format!("{text}{optional}");
+            validate_cache_fields(&original, &proof).unwrap();
+            let descriptor = proof.descriptor().unwrap();
+            let rewritten = rewritten_metadata(&original, &descriptor);
+            check_narinfo(&rewritten, h).unwrap();
+            validate_cache_descriptor(&rewritten, &descriptor).unwrap();
+            assert_eq!(
+                original
+                    .lines()
+                    .filter(|l| !l.starts_with("URL: "))
+                    .collect::<Vec<_>>(),
+                rewritten
+                    .lines()
+                    .filter(|l| !l.starts_with("URL: "))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fields(&rewritten).unwrap().contains_key("FileSize"),
+                !optional.is_empty()
+            );
+        }
+        assert!(validate_cache_fields(&format!("{text}FileSize: 1\n"), &proof).is_err());
+        assert!(validate_cache_descriptor("FileSize: 1\n", &proof.descriptor().unwrap()).is_err());
+    }
+    #[test]
+    fn config_missing_after_manifest_is_not_a_cache_miss() {
+        let missing = anyhow::Error::new(
+            oci_client::errors::OciDistributionError::ImageManifestNotFoundError(
+                "ordinary absent tag".into(),
+            ),
+        );
+        assert!(is_missing(&missing));
+        let existing = missing.context(ExistingCacheArtifact);
+        assert!(!is_missing(&existing));
+    }
+    #[test]
+    fn metadata_budget_is_independent_of_nar_descriptors() {
+        let mut d = artifact::config_descriptor(NARINFO, b"metadata").unwrap();
+        d.size = MAX_METADATA_BYTES as i64;
+        ensure_metadata_size(&d).unwrap();
+        d.size += 1;
+        assert!(ensure_metadata_size(&d).is_err());
+        d.media_type = NAR.into();
+        artifact::validate_descriptor(&d, false).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(MAX_METADATA_BYTES + 1).unwrap();
+        assert!(read_metadata(file).is_err());
     }
     #[test]
     fn native_metadata() {
