@@ -52,9 +52,8 @@ jobs:
           upstream-cache-filter: true
       - run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr }}"
       - name: Build and load the opt-in lazy plugin on Darwin
-        if: matrix.os == 'macos-15' && (matrix.attr == 'checks.aarch64-darwin."plugin-upstream"' || matrix.attr == 'checks.aarch64-darwin."plugin-determinate"')
-        run: |
-          nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr == 'checks.aarch64-darwin."plugin-upstream"' && 'plugin-upstream-lazy-nar' || 'plugin-determinate-lazy-nar' }}"
+        if: matrix.system == 'aarch64-darwin' && (matrix.name == 'plugin-upstream' || matrix.name == 'plugin-determinate')
+        run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.name }}-lazy-nar"
   functional:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
