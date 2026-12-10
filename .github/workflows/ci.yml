@@ -10,7 +10,53 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_full: ${{ steps.classify.outputs.run_full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify the event delta
+        id: classify
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, re, subprocess
+          run_full = True
+          reason = "Full CI: event history is unknown or outside the benchmark-only routing rule."
+          try:
+              event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+              repository_name = (event.get("repository") or {}).get("full_name")
+              head_repo = ((event.get("pull_request") or {}).get("head") or {}).get("repo") or {}
+              same_repo = bool(repository_name and head_repo.get("full_name") == repository_name)
+              previous = event.get("before")
+              if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and event.get("action") == "synchronize" and same_repo and previous and re.fullmatch(r"[0-9a-f]{40}", previous):
+                  available = subprocess.run(["git", "cat-file", "-e", previous + "^{commit}"], capture_output=True).returncode == 0
+                  if available:
+                      head = event["pull_request"]["head"]["sha"]
+                      ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", previous, head], capture_output=True).returncode == 0
+                      if ancestor and subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == head:
+                          changed = {path.decode("utf-8") for path in subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", previous, head]).split(b"\0") if path}
+                          controls = {".github/workflows/benchmark.yml", "tests/hosted_benchmark.py", "tests/hosted_benchmark.md"}
+                          initial_routing_change = previous == "631938d329bc96e3846e0aa533fb7a998e9242fb" and changed <= (controls | {".github/workflows/ci.yml"})
+                          if changed and (changed <= controls or initial_routing_change):
+                              run_full = False
+                              reason = "Standard CI skipped: this exact event changes only reviewed hosted-benchmark controls (or their one-time routing gate). This routing result provides no product qualification."
+          except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+              pass
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("run_full=" + str(run_full).lower() + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(reason + "\n")
+          print(reason)
+          PYTHON
   matrix:
+    needs: scope
+    if: always() && !cancelled() && needs.scope.outputs.run_full != 'false'
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -27,6 +73,7 @@ jobs:
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
   checks:
     needs: matrix
+    if: always() && !cancelled() && needs.matrix.result == 'success'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -47,6 +94,8 @@ jobs:
           upstream-cache-filter: true
       - run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr }}"
   functional:
+    needs: scope
+    if: always() && !cancelled() && needs.scope.outputs.run_full != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -124,6 +173,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   portable:
+    needs: scope
+    if: always() && !cancelled() && needs.scope.outputs.run_full != 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:

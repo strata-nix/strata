@@ -5,6 +5,8 @@ The separate `Hosted cache benchmark` workflow compares immutable commits
 `0a0d51b2a32200ea1ba4fac8265b0bb106b57f01`. This pair changes only native narinfo
 cache initialization and its documentation/test. Runtime, CLI, transport, package
 recipes, lock and existing benchmark scripts are identical.
+The input manifest projects only `rev` and `narHash` into a plain pin object,
+avoiding Nix's `outPath` coercion when serializing the complete source-info value.
 
 Each private Ubuntu runner executes one Nix variant and three trials per phase:
 60 cold/warm measurements across the same locked nixpkgs source and `gitMinimal`
@@ -63,7 +65,11 @@ compares each synchronization event's previous head with its new head. An opened
 PR compares base to head; missing previous commits and reopened events skip the
 heavy job safely and request deliberate manual dispatch. Thus unrelated pushes
 do not repeat a fixed benchmark merely because the PR's cumulative diff still
-contains its workflow. It does not interrupt ordinary CI.
+contains its workflow. Ordinary CI skips heavy jobs only for verified same-repo
+forward event deltas containing benchmark controls; the initial routing change
+has an exact previous-commit exception. Unknown history and other changes run
+full CI. This is resource routing and supplies no product, merge or security
+qualification.
 Runner measurements use disk-backed loopback replay and the existing Python
 connection-closing meter; absolute times should not be compared with earlier
 Tempest tmpfs results. All limits in `tests/benchmark.md` still apply.
