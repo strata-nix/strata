@@ -22,7 +22,7 @@ for phase in producer consumer; do
   if [[ $phase == producer ]]; then
     nix copy --no-check-sigs --to "local?root=$root/$phase-store" "$git_package" "$fixture_tools"
   fi
-  cp tests/functional.py "$root/$phase-work/functional.py"
+  cp tests/functional.py tests/streaming.py "$root/$phase-work/"
 done
 for phase in producer consumer; do
   "$tools/bin/bwrap" --die-with-parent --unshare-user --unshare-net \
@@ -35,6 +35,7 @@ for phase in producer consumer; do
     --setenv PATH "$nix_package/bin:$strata/bin:$tools/bin" \
     --setenv STRATA_VARIANT "$variant" \
     --setenv STRATA_PLUGIN "$plugin/lib/strata/libstrata-nix.so" \
+    --setenv STRATA_TIME "$tools/bin/time" \
     --setenv STRATA_REGISTRY "$tools/bin/registry" \
     --setenv STRATA_FIXTURE_TOOLS "$fixture_tools" \
     --setenv STRATA_TOOLS "$tools" \

@@ -10,6 +10,10 @@ import time
 import sys
 import urllib.request
 import urllib.parse
+import functools
+import http.server
+import threading
+from streaming import artifact, cache_artifact, run_streaming
 
 root = Path.cwd()
 shared = Path(os.environ["STRATA_SHARED"])
@@ -230,6 +234,14 @@ try:
         assert duplicate_ref.split("@")[-1] == ordinary_ref.split("@")[-1]
         assert ordinary_ref.startswith(source_repo + "@sha256:")
         ordinary_uri = ordinary_ref
+        source_layer = artifact(ordinary_ref, shared, auth, "zstd")
+        uncompressed_ref = run("strata", "source", "publish", "--compression", "none", "--to", source_repo + ":ordinary-none", str(ordinary)).splitlines()[-1]
+        artifact(uncompressed_ref, shared, auth, "none")
+        source_fetch_matches(uncompressed_ref, ordinary)
+        ordinary_hash = run("nix", "hash", "path", "--sri", str(ordinary))
+        assert source_layer["raw_nar_hash"] == ordinary_hash
+        expression = "(builtins.fetchTree { type = \"oci\"; url = " + json.dumps(uncompressed_ref) + "; }).narHash"
+        assert run("nix", "eval", "--raw", "--expr", expression) == ordinary_hash
         source_fetch_matches(ordinary_ref, ordinary)
         nested = root / "nested"
         nested.mkdir()
@@ -289,6 +301,7 @@ try:
         source_ref = run("strata", "flake", "publish", "--to", source_repo + ":root", cwd=source).splitlines()[-1]
         assert source_ref.startswith(source_repo + "@sha256:")
         source_uri = source_ref
+        artifact(source_ref, shared, auth, "zstd")
         source_fetch_matches(source_ref, snapshot_path)
         source_attrs = urllib.parse.parse_qs(urllib.parse.urlsplit(source_ref).query)
         assert source_attrs.get("narHash") == [source_hash]
@@ -306,8 +319,12 @@ try:
         assert Path(output).read_text().splitlines()[0] == "OCI_SOURCE_OK:FOD_OK"
         run("nix", "flake", "archive", "--json", source_uri)
         assert run("nix", "develop", source_uri, "-c", os.environ["STRATA_BASH"], "-c", 'printf %s "$STRATA_DEV"') == "DEVELOP_OK"
+        secret, public = root / "signing-secret", shared / "signing-public"
+        run("nix-store", "--generate-binary-cache-key", "strata-functional", str(secret), str(public))
+        run("nix", "store", "sign", "--recursive", "--key-file", str(secret), output)
+        os.environ["NIX_CONFIG"] += "trusted-public-keys = " + public.read_text().strip() + "\n"
         stock_cache_dir = root / "stock-cache"
-        stock_cache = "file://" + str(stock_cache_dir) + "?compression=none"
+        stock_cache = "file://" + str(stock_cache_dir) + "?compression=xz"
         run("nix", "copy", "--to", stock_cache, output)
         run("nix", "path-info", "--store", stock_cache, output)
         imported_repo = "oci+http://127.0.0.1:15000/imported"
@@ -316,6 +333,37 @@ try:
         root_key = Path(output).name.split("-", 1)[0] + ".narinfo"
         imported_info = run("strata", "cache", "get", imported_repo, root_key)
         assert "StorePath: " + output in imported_info
+        assert "Compression: xz" in imported_info
+        cache_artifact(imported_repo, output, shared, auth, "xz")
+        local_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", output))
+        imported_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", imported_repo, output))
+        for path in local_signed:
+            for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
+                assert local_signed[path][field] == imported_signed[path][field], (path, field)
+        http_requests = []
+        class StockCacheHandler(http.server.SimpleHTTPRequestHandler):
+            def do_GET(self):
+                http_requests.append(self.path)
+                super().do_GET()
+            def log_message(self, *_):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(StockCacheHandler, directory=str(stock_cache_dir)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        transcoded_repo = registry_host + "/transcoded"
+        try:
+            run("nix", "copy", "--from", "http://127.0.0.1:" + str(server.server_port), "--to", transcoded_repo, output)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        assert any(path.endswith(".xz") for path in http_requests)
+        cache_artifact(transcoded_repo, output, shared, auth, "zstd")
+        transcoded_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", transcoded_repo, output))
+        for path in local_signed:
+            for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
+                assert local_signed[path][field] == transcoded_info[path][field], (path, field)
+        receipts.append({"standard_cache_transcode": {"input_codec": "xz", "output_codec": "zstd", "native_http_reads": len(http_requests), "metadata_preserved": True}})
         stock_flake = root / "stock-flake"
         stock_flake.mkdir()
         (stock_flake / "flake.nix").write_text('{ outputs = { self }: { value = "stock"; }; }')
@@ -325,9 +373,6 @@ try:
         run("git", "-C", str(stock_flake), "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture", "commit", "-m", "fixture")
         revision = run("git", "-C", str(stock_flake), "rev-parse", "HEAD")
         assert run("nix", "eval", "--raw", "git+file://" + str(stock_flake) + "?rev=" + revision + "#value") == "stock"
-        secret, public = root / "signing-secret", shared / "signing-public"
-        run("nix-store", "--generate-binary-cache-key", "strata-functional", str(secret), str(public))
-        run("nix", "store", "sign", "--recursive", "--key-file", str(secret), output)
         closure = run("nix", "path-info", "--recursive", output).splitlines()
         assert len(closure) >= 3, closure
         # Native copy uses Nix's write order and passes its original signed metadata.
@@ -335,6 +380,7 @@ try:
         run("nix", "copy", "--to", cache_uri, output)
         remote_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert run("nix", "store", "cat", "--store", cache_uri, output) == Path(output).read_text().strip()
+        primary_layer = cache_artifact(cache_uri, output, shared, auth, "zstd")
         assert set(local_info) == set(remote_info) == set(closure)
         preserved = ("narHash", "narSize", "references", "signatures", "deriver", "ca")
         for path in closure:
@@ -351,6 +397,23 @@ try:
         repeated_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert remote_info == repeated_info
         receipts.append({"native_copy": {"preserved_fields": preserved, "closure": closure, "repeat_blob_count": len(after), "repeat_reused_blobs": True}})
+        for codec in ("none", "xz"):
+            codec_repo = registry_host + "/native-" + codec
+            run("nix", "copy", "--to", codec_repo + "?compression=" + codec, output)
+            cache_artifact(codec_repo, output, shared, auth, codec)
+            codec_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", codec_repo, output))
+            assert run("nix", "store", "cat", "--store", codec_repo, output) == Path(output).read_text().strip()
+            for path in closure:
+                for field in preserved:
+                    assert local_info[path][field] == codec_info[path][field], (codec, path, field)
+            run("nix-store", "--delete", output)
+            assert not Path(output).exists()
+            run("nix", "copy", "--from", codec_repo, output)
+            assert Path(output).read_text().strip() == run("nix", "store", "cat", "--store", codec_repo, output)
+            run("nix", "store", "verify", "--sigs-needed", "1", output)
+            receipts.append({"optional_codec_native_admission": {"codec": codec, "path_was_absent": True, "require_sigs": True, "native_signature_verified": True, "reference_paths_already_present": True}})
+        receipts.append({"compression_contract": {"source_default": source_layer, "cache_default": primary_layer, "source_none_native_fetch": True, "native_cache_codecs": ["zstd", "none", "xz"], "xz_import_metadata_preserved": True}})
+        run_streaming(root, shared, source_repo, registry_host, auth, os.environ["STRATA_TIME"], run, receipts)
         (shared / "handoff.json").write_text(json.dumps({"source": source_uri, "output": output, "closure": closure}))
 finally:
     if daemon is not None and daemon.poll() is None:

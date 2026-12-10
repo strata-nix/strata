@@ -1,13 +1,11 @@
 use anyhow::{Context, Result, ensure};
-use base64::Engine;
 use clap::{Parser, Subcommand};
-use sha2::{Digest, Sha256};
 use std::{
     io::{IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
-use strata::{Registry, SOURCE, SOURCE_CONFIG, publish_cache, runtime};
+use strata::{Compression, PreparedSource, Registry, file_identity, publish_cache, runtime};
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +46,9 @@ enum SourceCommand {
         #[arg(long, value_name = "OCI_REFERENCE")]
         to: String,
         path: PathBuf,
+        /// Standard NAR transport codec
+        #[arg(long, value_enum, default_value = "zstd")]
+        compression: Compression,
     },
     /// Fetch a source as a native NAR on stdout
     Fetch { reference: String },
@@ -60,11 +61,14 @@ enum FlakeCommand {
         to: String,
         #[arg(default_value = ".")]
         flake: String,
+        /// Standard NAR transport codec
+        #[arg(long, value_enum, default_value = "zstd")]
+        compression: Compression,
     },
 }
 #[derive(Subcommand)]
 enum CacheCommand {
-    /// Import an uncompressed standard file cache closure into OCI
+    /// Import a standard none/zstd/xz binary-cache closure into OCI
     Import {
         #[arg(long, value_name = "OCI_REPOSITORY")]
         to: String,
@@ -130,26 +134,31 @@ fn netrc_file() -> Result<String> {
     );
     netrc_setting_output(&output.stdout)
 }
-fn dump_tree(path: &Path) -> Result<Vec<u8>> {
-    let output = Command::new("nix-store")
+fn dump_tree(path: &Path) -> Result<std::fs::File> {
+    let mut file = tempfile::tempfile()?;
+    let status = Command::new("nix-store")
         .arg("--dump")
         .arg(path)
-        .output()
+        .stdout(Stdio::from(file.try_clone()?))
+        .status()
         .context("run native nix-store --dump")?;
-    ensure!(output.status.success(), "native source NAR export failed");
-    Ok(output.stdout)
+    ensure!(status.success(), "native source NAR export failed");
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
 }
-fn publish_nar(reference: &str, nar: Vec<u8>, netrc_file: &str) -> Result<String> {
-    let registry = Registry::new(reference, netrc_file)?;
-    runtime()?.block_on(registry.publish(SOURCE, SOURCE_CONFIG, br#"{"version":1}"#.to_vec(), nar))
+fn publish_nar(reference: &str, source: PreparedSource, netrc_file: &str) -> Result<String> {
+    runtime()?.block_on(Registry::new(reference, netrc_file)?.publish_source(source))
 }
-fn publish_tree(reference: &str, path: &Path, netrc_file: &str) -> Result<String> {
-    publish_nar(reference, dump_tree(path)?, netrc_file)
-}
-fn nar_hash(bytes: &[u8]) -> String {
-    format!(
-        "sha256-{}",
-        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes))
+fn publish_tree(
+    reference: &str,
+    path: &Path,
+    compression: Compression,
+    netrc_file: &str,
+) -> Result<String> {
+    publish_nar(
+        reference,
+        PreparedSource::new(dump_tree(path)?, compression)?,
+        netrc_file,
     )
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
@@ -232,19 +241,7 @@ fn fetched_source(reference: &str, netrc_file: &str) -> Result<(std::fs::File, S
     let (transport, expected) = source_reference(reference)?;
     let (mut file, digest) = runtime()?.block_on(strata::source_get(transport, netrc_file))?;
     if let Some(expected) = expected {
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-        let actual = format!(
-            "sha256-{}",
-            base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-        );
+        let actual = file_identity(&mut file)?.sri();
         ensure!(
             expected == actual,
             "source narHash does not match fetched native NAR"
@@ -325,8 +322,13 @@ fn main() -> Result<()> {
     let netrc_file = netrc_file()?;
     match cli.command {
         Commands::Source {
-            command: SourceCommand::Publish { to, path },
-        } => println!("{}", publish_tree(&to, &path, &netrc_file)?),
+            command:
+                SourceCommand::Publish {
+                    to,
+                    path,
+                    compression,
+                },
+        } => println!("{}", publish_tree(&to, &path, compression, &netrc_file)?),
         Commands::Source {
             command: SourceCommand::Fetch { reference },
         } => {
@@ -335,12 +337,17 @@ fn main() -> Result<()> {
             eprintln!("{digest}");
         }
         Commands::Flake {
-            command: FlakeCommand::Publish { to, flake },
+            command:
+                FlakeCommand::Publish {
+                    to,
+                    flake,
+                    compression,
+                },
         } => {
             let archive = flake_json("archive", &flake)?;
             let metadata = flake_json("metadata", &flake)?;
-            let nar = dump_tree(snapshot_path(&archive)?)?;
-            let hash = nar_hash(&nar);
+            let source = PreparedSource::new(dump_tree(snapshot_path(&archive)?)?, compression)?;
+            let hash = source.nar_hash();
             let hash_matches =
                 metadata.pointer("/locked/narHash").and_then(|h| h.as_str()) == Some(hash.as_str());
             let verified_metadata = if metadata.get("path").is_some() {
@@ -354,7 +361,7 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let published = publish_nar(&to, nar, &netrc_file)?;
+            let published = publish_nar(&to, source, &netrc_file)?;
             println!("{}", source_metadata(published, &hash, verified_metadata));
         }
         Commands::Cache {
@@ -368,7 +375,7 @@ fn main() -> Result<()> {
             command: CacheCommand::Publish { to, paths },
         } => {
             let directory = tempfile::tempdir()?;
-            let destination = format!("file://{}?compression=none", directory.path().display());
+            let destination = format!("file://{}?compression=zstd", directory.path().display());
             let status = Command::new("nix")
                 .args([
                     "--extra-experimental-features",

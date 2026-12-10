@@ -3,6 +3,8 @@
   stdenv,
   pkg-config,
   aws-lc,
+  zstd,
+  xz,
   nix,
   transport,
   variant,
@@ -18,6 +20,8 @@ stdenv.mkDerivation {
   buildInputs = [
     nix.dev
     aws-lc
+    zstd
+    xz
   ];
   dontConfigure = true;
   buildPhase = ''
@@ -27,7 +31,8 @@ stdenv.mkDerivation {
       -DSTRATA_NIX_VERSION='"${if variant == "determinate" then "2.35.6" else nix.version}"' \
       $(pkg-config --cflags nix-store nix-fetchers) -I${transport}/include \
       plugin/strata.cc ${transport}/lib/libstrata.a \
-      ${lib.optionalString (variant == "upstream") "$(pkg-config --libs aws-lc)"} -ldl -lpthread -lm \
+      ${lib.optionalString (variant == "upstream") "$(pkg-config --libs aws-lc)"} \
+      $(pkg-config --libs libzstd liblzma) -ldl -lpthread -lm \
       -o libstrata-nix.so
     runHook postBuild
   '';

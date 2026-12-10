@@ -15,7 +15,7 @@ The producer builds an OCI flake graph with a nested flake, `follows`, and
 non-flake source; substitutes a declared fixed-output input whose original
 URL is unavailable through a separate `strata cache publish` translation repository;
 runs `nix develop -c`; and signs and publishes a three-path closure using
-native `nix copy --to oci+http://…`. Native metadata queries compare NAR
+native `nix copy --to oci+http://…` with default zstd. Source/flake publication also defaults to zstd; explicit source none and native cache none/xz remain positive controls. Encoded descriptors and physical fixture blobs are hashed independently. Native metadata queries compare NAR
 identities, references, content addresses, deriver and signatures. Repeating
 the native copy must reuse the same complete OCI blobs. Native
 `nix flake archive --json --no-update-lock-file` provides the locked root's
@@ -55,3 +55,10 @@ Native `nix flake publish` is unavailable on both exact tested releases:
 command validation precedes plugin loading. Source publishing uses
 `strata flake publish` and `strata source publish` with normal native `nix flake lock`, `archive`, and
 evaluation commands.
+
+The producer imports a signed ordinary xz file cache and uses an ordinary
+HTTP binary cache with native `nix copy` to transcode xz to OCI zstd. A bounded
+32/64 MiB mixed-data fixture records encoded/raw bytes and GNU time peak RSS
+(KiB, Linux waited-child maximum rather than concurrent process-tree sum) for
+source publish/fetch, native copy, and xz import. Measurements and limits are
+embedded in receipts; no throughput or performance parity is claimed.

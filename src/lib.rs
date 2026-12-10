@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use futures_util::TryStreamExt;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
@@ -17,14 +19,77 @@ use std::{
     path::Path,
     sync::{Mutex, OnceLock},
 };
+use tokio_util::io::ReaderStream;
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const SOURCE: &str = "application/vnd.strata.source.v1";
 pub const SOURCE_CONFIG: &str = "application/vnd.strata.source.config.v1+json";
+pub const SOURCE_CONFIG_V2: &str = "application/vnd.strata.source.config.v2+json";
 pub const CACHE: &str = "application/vnd.strata.cache.v1";
 pub const NARINFO: &str = "application/vnd.strata.narinfo.v1";
 pub const NAR: &str = "application/vnd.nix.nar";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Compression {
+    None,
+    Zstd,
+    Xz,
+}
+impl Compression {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "none" => Ok(Self::None),
+            "zstd" => Ok(Self::Zstd),
+            "xz" => Ok(Self::Xz),
+            _ => bail!("unsupported NAR compression; use zstd, none or xz"),
+        }
+    }
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::None => NAR,
+            Self::Zstd => "application/vnd.nix.nar+zstd",
+            Self::Xz => "application/vnd.nix.nar+xz",
+        }
+    }
+    fn from_media_type(value: &str) -> Result<Self> {
+        match value {
+            NAR => Ok(Self::None),
+            "application/vnd.nix.nar+zstd" => Ok(Self::Zstd),
+            "application/vnd.nix.nar+xz" => Ok(Self::Xz),
+            _ => bail!("unsupported NAR layer media type"),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    hash: [u8; 32],
+    pub size: u64,
+}
+impl FileIdentity {
+    fn digest(&self) -> String {
+        format!(
+            "sha256:{}",
+            self.hash
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+    pub fn sri(&self) -> String {
+        format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(self.hash)
+        )
+    }
+    fn descriptor(&self, compression: Compression) -> Result<OciDescriptor> {
+        Ok(OciDescriptor {
+            media_type: compression.media_type().into(),
+            digest: self.digest(),
+            size: self.size.try_into()?,
+            ..Default::default()
+        })
+    }
+}
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -33,7 +98,116 @@ pub fn runtime() -> Result<tokio::runtime::Runtime> {
 pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
-
+struct HashWriter<'a>(&'a mut Sha256);
+impl Write for HashWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
+    let mut hash = Sha256::new();
+    let size = std::io::copy(reader, &mut HashWriter(&mut hash))?;
+    Ok(FileIdentity {
+        hash: hash.finalize().into(),
+        size,
+    })
+}
+pub fn file_identity(file: &mut File) -> Result<FileIdentity> {
+    file.seek(SeekFrom::Start(0))?;
+    let identity = reader_identity(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(identity)
+}
+fn decoded_reader(file: &mut File, compression: Compression) -> Result<Box<dyn Read + '_>> {
+    file.seek(SeekFrom::Start(0))?;
+    Ok(match compression {
+        Compression::None => Box::new(file),
+        Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(file)?),
+        Compression::Xz => Box::new(xz2::read::XzDecoder::new_multi_decoder(file)),
+    })
+}
+fn decoded_identity(file: &mut File, compression: Compression) -> Result<FileIdentity> {
+    reader_identity(&mut decoded_reader(file, compression)?)
+}
+fn encode(mut raw: File, compression: Compression) -> Result<File> {
+    raw.seek(SeekFrom::Start(0))?;
+    if compression == Compression::None {
+        return Ok(raw);
+    }
+    let file = tempfile::tempfile()?;
+    let mut file = match compression {
+        Compression::None => unreachable!(),
+        Compression::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(file, 3)?;
+            std::io::copy(&mut raw, &mut encoder)?;
+            encoder.finish()?
+        }
+        Compression::Xz => {
+            let mut encoder = xz2::write::XzEncoder::new(file, 6);
+            std::io::copy(&mut raw, &mut encoder)?;
+            encoder.finish()?
+        }
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+fn spool(reader: &mut dyn Read) -> Result<File> {
+    let mut file = tempfile::tempfile()?;
+    std::io::copy(reader, &mut file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NarProof {
+    encoded: FileIdentity,
+    raw: FileIdentity,
+    compression: Compression,
+}
+impl NarProof {
+    fn inspect(file: &mut File, compression: Compression) -> Result<Self> {
+        let encoded = file_identity(file)?;
+        let raw = if compression == Compression::None {
+            encoded.clone()
+        } else {
+            decoded_identity(file, compression)?
+        };
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            encoded,
+            raw,
+            compression,
+        })
+    }
+    fn descriptor(&self) -> Result<OciDescriptor> {
+        self.encoded.descriptor(self.compression)
+    }
+}
+pub struct PreparedSource {
+    file: File,
+    proof: NarProof,
+}
+impl PreparedSource {
+    pub fn new(mut raw: File, compression: Compression) -> Result<Self> {
+        let identity = file_identity(&mut raw)?;
+        let mut file = encode(raw, compression)?;
+        let encoded = file_identity(&mut file)?;
+        Ok(Self {
+            file,
+            proof: NarProof {
+                encoded,
+                raw: identity,
+                compression,
+            },
+        })
+    }
+    pub fn nar_hash(&self) -> String {
+        self.proof.raw.sri()
+    }
+}
 fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
     match protocol {
         "oci" | "https" => Ok(false),
@@ -77,6 +251,7 @@ impl Registry {
                 ClientProtocol::Https
             },
             platform_resolver: None,
+            use_monolithic_push: true,
             ..Default::default()
         });
         Ok(Self {
@@ -86,7 +261,11 @@ impl Registry {
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
-    pub async fn manifest(&self, kind: &str, config: &str) -> Result<(OciImageManifest, String)> {
+    pub async fn manifest(
+        &self,
+        kind: &str,
+        configs: &[&str],
+    ) -> Result<(OciImageManifest, String)> {
         let (bytes, claimed) = self
             .client
             .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
@@ -105,13 +284,12 @@ impl Registry {
             "unsupported OCI manifest"
         );
         ensure!(
-            m.artifact_type.as_deref() == Some(kind) && m.config.media_type == config,
+            m.artifact_type.as_deref() == Some(kind)
+                && configs.contains(&m.config.media_type.as_str()),
             "unexpected Strata artifact type"
         );
-        ensure!(
-            m.layers.len() == 1 && m.layers[0].media_type == NAR,
-            "expected one native NAR layer"
-        );
+        ensure!(m.layers.len() == 1, "expected one native NAR layer");
+        Compression::from_media_type(&m.layers[0].media_type)?;
         Ok((m, actual))
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
@@ -123,74 +301,50 @@ impl Registry {
             d.digest.starts_with("sha256:") && d.size >= -1,
             "unsupported blob descriptor"
         );
-        let file = tempfile::tempfile()?;
-        let mut output = tokio::fs::File::from_std(file);
+        let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
         self.client
             .pull_blob(&self.reference, d, &mut output)
             .await?;
         let mut file = output.into_std().await;
-        file.seek(SeekFrom::Start(0))?;
-        let mut h = Sha256::new();
-        let size = std::io::copy(&mut file, &mut HashWriter(&mut h))?;
+        let identity = file_identity(&mut file)?;
         ensure!(
-            (d.size == -1 || size == d.size as u64)
-                && format!("sha256:{:x}", h.finalize()) == d.digest,
+            (d.size == -1 || identity.size == d.size as u64) && identity.digest() == d.digest,
             "blob identity mismatch"
         );
-        file.seek(SeekFrom::Start(0))?;
         Ok(file)
     }
-    pub async fn publish(
-        &self,
-        kind: &str,
-        config_type: &str,
-        config: Vec<u8>,
-        nar: Vec<u8>,
-    ) -> Result<String> {
-        if kind == CACHE {
-            let text = std::str::from_utf8(&config)?;
-            let f = fields(text)?;
-            let n = descriptor(NAR, &nar);
-            ensure!(
-                f.get("URL") == Some(&nar_key(&n).as_str()),
-                "NAR URL changed before upload"
-            );
-            let bytes = Sha256::digest(&nar);
-            let matches = |expected: &str| {
-                expected == format!("sha256:{}", nix_base32(&bytes))
-                    || expected == format!("sha256:{:x}", bytes)
-            };
-            ensure!(
-                matches(f.get("NarHash").context("missing NarHash")?),
-                "NAR hash changed before upload"
-            );
-            ensure!(
-                f.get("NarSize")
-                    .context("missing NarSize")?
-                    .parse::<usize>()?
-                    == nar.len(),
-                "NAR size changed before upload"
-            );
-            if let Some(h) = f.get("FileHash") {
-                ensure!(matches(h), "file hash changed before upload");
-            }
-            if let Some(n) = f.get("FileSize") {
-                ensure!(
-                    n.parse::<usize>()? == nar.len(),
-                    "file size changed before upload"
-                );
-            }
+    async fn upload_blob(&self, mut file: File, descriptor: &OciDescriptor) -> Result<()> {
+        if self
+            .client
+            .blob_exists(&self.reference, &descriptor.digest)
+            .await?
+        {
+            return Ok(());
         }
+        file.seek(SeekFrom::Start(0))?;
+        let stream = ReaderStream::new(tokio::fs::File::from_std(file))
+            .map_err(oci_client::errors::OciDistributionError::IoError);
+        self.client
+            .push_blob_stream(
+                &self.reference,
+                stream,
+                &descriptor.digest,
+                Some(descriptor.size.try_into()?),
+            )
+            .await?;
+        Ok(())
+    }
+    pub async fn publish_source(&self, source: PreparedSource) -> Result<String> {
         self.client
             .auth(&self.reference, &self.auth, RegistryOperation::Push)
             .await?;
-        let n = descriptor(NAR, &nar);
-        if !self.client.blob_exists(&self.reference, &n.digest).await? {
-            self.client
-                .push_blob(&self.reference, nar, &n.digest)
-                .await?;
-        }
-        self.publish_metadata(kind, config_type, config, n).await
+        let descriptor = source.proof.descriptor()?;
+        self.upload_blob(source.file, &descriptor).await?;
+        let config = serde_json::to_vec(
+            &serde_json::json!({"version":2,"narHash":source.proof.raw.sri(),"narSize":source.proof.raw.size}),
+        )?;
+        self.publish_metadata(SOURCE, SOURCE_CONFIG_V2, config, descriptor)
+            .await
     }
     async fn publish_metadata(
         &self,
@@ -199,7 +353,12 @@ impl Registry {
         config: Vec<u8>,
         n: OciDescriptor,
     ) -> Result<String> {
-        let c = descriptor(config_type, &config);
+        let c = OciDescriptor {
+            media_type: config_type.into(),
+            digest: digest(&config),
+            size: config.len().try_into()?,
+            ..Default::default()
+        };
         if !self.client.blob_exists(&self.reference, &c.digest).await? {
             self.client
                 .push_blob(&self.reference, config, &c.digest)
@@ -227,25 +386,6 @@ impl Registry {
         ))
     }
 }
-struct HashWriter<'a>(&'a mut Sha256);
-impl Write for HashWriter<'_> {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn descriptor(media: &str, b: &[u8]) -> OciDescriptor {
-    OciDescriptor {
-        media_type: media.into(),
-        digest: digest(b),
-        size: b.len() as i64,
-        ..Default::default()
-    }
-}
-
 fn nix_base32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
     (0..(bytes.len() * 8).div_ceil(5))
@@ -261,54 +401,6 @@ fn nix_base32(bytes: &[u8]) -> String {
             ALPHABET[(value & 31) as usize] as char
         })
         .collect()
-}
-pub fn store_hash(value: &str) -> Result<&str> {
-    ensure!(
-        value.len() == 32
-            && value
-                .bytes()
-                .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b)),
-        "invalid Nix store hash"
-    );
-    Ok(value)
-}
-pub fn fields(text: &str) -> Result<BTreeMap<&str, &str>> {
-    let mut fields = BTreeMap::new();
-    for line in text.lines() {
-        let (k, v) = line.split_once(": ").context("invalid narinfo line")?;
-        if k != "Sig" {
-            ensure!(fields.insert(k, v).is_none(), "duplicate narinfo field");
-        }
-    }
-    Ok(fields)
-}
-fn check_narinfo(text: &str, hash: &str) -> Result<()> {
-    let f = fields(text)?;
-    let path = f.get("StorePath").context("missing StorePath")?;
-    ensure!(
-        path.starts_with(&format!("/nix/store/{hash}-")) && !path[11..].contains('/'),
-        "narinfo store path mismatch"
-    );
-    parse_nar_key(f.get("URL").context("missing NAR URL")?)?;
-    ensure!(
-        f.get("Compression") == Some(&"none"),
-        "cache NAR must be uncompressed"
-    );
-    ensure!(
-        f.contains_key("NarHash") && f.contains_key("NarSize") && f.contains_key("References"),
-        "incomplete narinfo"
-    );
-    Ok(())
-}
-pub async fn source_get(reference: &str, netrc_file: &str) -> Result<(File, String)> {
-    let r = Registry::new(reference, netrc_file)?;
-    let (m, id) = r.manifest(SOURCE, SOURCE_CONFIG).await?;
-    let config: serde_json::Value = serde_json::from_reader(r.blob(&m.config).await?)?;
-    ensure!(
-        config == serde_json::json!({"version":1}),
-        "unsupported source config"
-    );
-    Ok((r.blob(&m.layers[0]).await?, id))
 }
 fn decode_nix32(value: &str) -> Result<[u8; 32]> {
     const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -330,16 +422,159 @@ fn decode_nix32(value: &str) -> Result<[u8; 32]> {
     ensure!(nix_base32(&bytes) == value, "noncanonical Nix32 hash");
     Ok(bytes)
 }
+pub fn store_hash(value: &str) -> Result<&str> {
+    ensure!(
+        value.len() == 32
+            && value
+                .bytes()
+                .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b)),
+        "invalid Nix store hash"
+    );
+    Ok(value)
+}
+pub fn fields(text: &str) -> Result<BTreeMap<&str, &str>> {
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let (k, v) = line.split_once(": ").context("invalid narinfo line")?;
+        if k != "Sig" {
+            ensure!(fields.insert(k, v).is_none(), "duplicate narinfo field");
+        }
+    }
+    Ok(fields)
+}
+fn hash_matches(value: &str, identity: &FileIdentity) -> bool {
+    value == identity.sri()
+        || value == identity.digest()
+        || value == format!("sha256:{}", nix_base32(&identity.hash))
+}
+fn check_narinfo(text: &str, hash: &str) -> Result<Compression> {
+    let f = fields(text)?;
+    let path = f.get("StorePath").context("missing StorePath")?;
+    ensure!(
+        path.starts_with(&format!("/nix/store/{hash}-")) && !path[11..].contains('/'),
+        "narinfo store path mismatch"
+    );
+    parse_nar_key(f.get("URL").context("missing NAR URL")?)?;
+    let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
+    ensure!(
+        f.contains_key("NarHash") && f.contains_key("NarSize") && f.contains_key("References"),
+        "incomplete narinfo"
+    );
+    Ok(compression)
+}
+fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> {
+    let f = fields(text)?;
+    ensure!(
+        Compression::parse(f.get("Compression").context("missing Compression")?)?
+            == proof.compression,
+        "cache compression does not match NAR layer"
+    );
+    ensure!(
+        hash_matches(f.get("NarHash").context("missing NarHash")?, &proof.raw),
+        "native NarHash does not match decoded NAR"
+    );
+    ensure!(
+        f.get("NarSize")
+            .context("missing NarSize")?
+            .parse::<u64>()?
+            == proof.raw.size,
+        "native NarSize does not match decoded NAR"
+    );
+    ensure!(
+        hash_matches(
+            f.get("FileHash").context("missing FileHash")?,
+            &proof.encoded
+        ),
+        "native FileHash does not match encoded NAR"
+    );
+    ensure!(
+        f.get("FileSize")
+            .context("missing FileSize")?
+            .parse::<u64>()?
+            == proof.encoded.size,
+        "native FileSize does not match encoded NAR"
+    );
+    Ok(())
+}
+fn rewritten_metadata(text: &str, descriptor: &OciDescriptor) -> String {
+    text.lines()
+        .map(|line| {
+            if line.starts_with("URL: ") {
+                format!("URL: {}", nar_key(descriptor))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+pub async fn source_get(reference: &str, netrc_file: &str) -> Result<(File, String)> {
+    let r = Registry::new(reference, netrc_file)?;
+    let (m, id) = r
+        .manifest(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
+        .await?;
+    let config: serde_json::Value = serde_json::from_reader(r.blob(&m.config).await?)?;
+    let compression = Compression::from_media_type(&m.layers[0].media_type)?;
+    let mut encoded = r.blob(&m.layers[0]).await?;
+    if m.config.media_type == SOURCE_CONFIG {
+        ensure!(
+            compression == Compression::None && config == serde_json::json!({"version":1}),
+            "unsupported legacy source config"
+        );
+        return Ok((encoded, id));
+    }
+    ensure!(
+        config.get("version").and_then(|v| v.as_u64()) == Some(2),
+        "unsupported source config version"
+    );
+    let expected_size = config
+        .get("narSize")
+        .and_then(|v| v.as_u64())
+        .context("missing source narSize")?;
+    let mut raw = if compression == Compression::None {
+        encoded
+    } else {
+        let mut raw = tempfile::tempfile()?;
+        let mut decoder = decoded_reader(&mut encoded, compression)?;
+        let limit = expected_size
+            .checked_add(1)
+            .context("source narSize is too large")?;
+        let count = std::io::copy(&mut decoder.by_ref().take(limit), &mut raw)?;
+        ensure!(count == expected_size, "decoded source NAR size mismatch");
+        let mut trailing = [0u8; 1];
+        ensure!(
+            decoder.read(&mut trailing)? == 0,
+            "decoded source exceeds narSize"
+        );
+        raw
+    };
+    let identity = file_identity(&mut raw)?;
+    ensure!(
+        config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
+            && expected_size == identity.size,
+        "decoded source NAR identity mismatch"
+    );
+    Ok((raw, id))
+}
 fn native_nar_descriptor(key: &str) -> Result<OciDescriptor> {
-    let value = key
-        .strip_prefix("nar/")
-        .and_then(|s| s.strip_suffix(".nar"))
-        .context("invalid native NAR key")?;
+    let value = key.strip_prefix("nar/").context("invalid native NAR key")?;
+    let (value, compression) = if let Some(v) = value.strip_suffix(".nar.zst") {
+        (v, Compression::Zstd)
+    } else if let Some(v) = value.strip_suffix(".nar.xz") {
+        (v, Compression::Xz)
+    } else if let Some(v) = value.strip_suffix(".nar") {
+        (v, Compression::None)
+    } else {
+        bail!("unsupported native NAR suffix");
+    };
     let bytes = decode_nix32(value)?;
-    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     Ok(OciDescriptor {
-        media_type: NAR.into(),
-        digest: format!("sha256:{hex}"),
+        media_type: compression.media_type().into(),
+        digest: format!(
+            "sha256:{}",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ),
         size: -1,
         ..Default::default()
     })
@@ -347,157 +582,11 @@ fn native_nar_descriptor(key: &str) -> Result<OciDescriptor> {
 fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
     if key
         .strip_prefix("nar/")
-        .and_then(|s| s.strip_suffix(".nar"))
-        .is_some_and(|s| s.len() == 52)
+        .is_some_and(|s| s.get(..52).is_some() && s.as_bytes().get(52) == Some(&b'.'))
     {
         native_nar_descriptor(key)
     } else {
         parse_nar_key(key)
-    }
-}
-fn native_hash_matches(value: &str, d: &OciDescriptor) -> Result<bool> {
-    let hex = d
-        .digest
-        .strip_prefix("sha256:")
-        .context("unsupported NAR digest")?;
-    if value == format!("sha256:{hex}") {
-        return Ok(true);
-    }
-    if let Some(v) = value.strip_prefix("sha256:") {
-        let bytes = decode_nix32(v)?;
-        return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() == hex);
-    }
-    Ok(false)
-}
-// This is an optimization for the NAR->narinfo write pair, not persistent state.
-// Consume entries on metadata writes and cap abandoned pairs in long-lived daemons.
-const MAX_PENDING_UPLOADS: usize = 1024;
-static UPLOADED_SIZES: OnceLock<Mutex<BTreeMap<(String, String), u64>>> = OnceLock::new();
-fn uploaded_sizes() -> &'static Mutex<BTreeMap<(String, String), u64>> {
-    UPLOADED_SIZES.get_or_init(Mutex::default)
-}
-fn upload_identity(r: &Registry, digest: &str) -> (String, String) {
-    (
-        format!(
-            "{}://{}/{}",
-            r.protocol,
-            r.reference.registry(),
-            r.reference.repository()
-        ),
-        digest.to_owned(),
-    )
-}
-pub async fn cache_put(
-    repository: &str,
-    netrc_file: &str,
-    key: &str,
-    bytes: Vec<u8>,
-    size_hint: usize,
-) -> Result<()> {
-    if size_hint != 0 {
-        ensure!(bytes.len() == size_hint, "native cache write size mismatch");
-    }
-    let r = Registry::new(repository, netrc_file)?;
-    r.client
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
-    if key.starts_with("nar/") {
-        let n = descriptor(NAR, &bytes);
-        let expected = any_nar_descriptor(key)?;
-        ensure!(
-            n.digest == expected.digest && (expected.size == -1 || n.size == expected.size),
-            "native NAR key does not match bytes"
-        );
-        if !r.client.blob_exists(&r.reference, &n.digest).await? {
-            r.client.push_blob(&r.reference, bytes, &n.digest).await?;
-        }
-        let mut pending = uploaded_sizes()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
-        if pending.len() >= MAX_PENDING_UPLOADS {
-            pending.pop_first();
-        }
-        pending.insert(upload_identity(&r, &n.digest), n.size as u64);
-        return Ok(());
-    }
-    let hash = key
-        .strip_suffix(".narinfo")
-        .context("unsupported native cache write key")?;
-    store_hash(hash)?;
-    let text = std::str::from_utf8(&bytes)?;
-    let fields = fields(text)?;
-    ensure!(
-        fields.get("Compression") == Some(&"none"),
-        "native OCI writes require compression=none"
-    );
-    let mut n = any_nar_descriptor(fields.get("URL").context("missing native NAR URL")?)?;
-    n.size = fields.get("NarSize").context("missing NarSize")?.parse()?;
-    ensure!(n.size >= 0, "invalid NarSize");
-    ensure!(
-        native_hash_matches(fields.get("NarHash").context("missing NarHash")?, &n)?,
-        "native NarHash does not match NAR blob"
-    );
-    if let Some(v) = fields.get("FileHash") {
-        ensure!(
-            native_hash_matches(v, &n)?,
-            "native FileHash does not match NAR blob"
-        );
-    }
-    if let Some(v) = fields.get("FileSize") {
-        ensure!(v.parse::<i64>()? == n.size, "native FileSize mismatch");
-    }
-    ensure!(
-        r.client.blob_exists(&r.reference, &n.digest).await?,
-        "native NAR blob must be uploaded before narinfo"
-    );
-    let known = uploaded_sizes()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
-        .remove(&upload_identity(&r, &n.digest));
-    if let Some(size) = known {
-        ensure!(
-            size == n.size as u64,
-            "native NarSize does not match uploaded NAR"
-        );
-    } else {
-        r.blob(&n).await?;
-    }
-    let rewritten = text
-        .lines()
-        .map(|line| {
-            if line.starts_with("URL: ") {
-                format!("URL: {}", nar_key(&n))
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    check_narinfo(&rewritten, hash)?;
-    let tagged = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
-    tagged
-        .client
-        .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
-        .await?;
-    tagged
-        .publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), n)
-        .await?;
-    Ok(())
-}
-pub async fn cache_has(repository: &str, netrc_file: &str, key: &str) -> Result<bool> {
-    if key.starts_with("nar/") {
-        let d = any_nar_descriptor(key)?;
-        let r = Registry::new(repository, netrc_file)?;
-        r.client
-            .auth(&r.reference, &r.auth, RegistryOperation::Pull)
-            .await?;
-        return Ok(r.client.blob_exists(&r.reference, &d.digest).await?);
-    }
-    match cache_get(repository, netrc_file, key).await {
-        Ok(_) => Ok(true),
-        Err(error) if is_missing(&error) => Ok(false),
-        Err(error) => Err(error),
     }
 }
 fn nar_key(d: &OciDescriptor) -> String {
@@ -531,6 +620,118 @@ fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
     ensure!(nar_key(&d) == key, "noncanonical NAR key");
     Ok(d)
 }
+const MAX_PENDING_UPLOADS: usize = 1024;
+static UPLOADED_NARS: OnceLock<Mutex<BTreeMap<(String, String), NarProof>>> = OnceLock::new();
+fn uploaded_nars() -> &'static Mutex<BTreeMap<(String, String), NarProof>> {
+    UPLOADED_NARS.get_or_init(Mutex::default)
+}
+fn upload_identity(r: &Registry, digest: &str) -> (String, String) {
+    (
+        format!(
+            "{}://{}/{}",
+            r.protocol,
+            r.reference.registry(),
+            r.reference.repository()
+        ),
+        digest.to_owned(),
+    )
+}
+pub async fn cache_put(
+    repository: &str,
+    netrc_file: &str,
+    key: &str,
+    mut file: File,
+    size_hint: usize,
+) -> Result<()> {
+    if size_hint != 0 {
+        ensure!(
+            file.metadata()?.len() == size_hint as u64,
+            "native cache write size mismatch"
+        );
+    }
+    let r = Registry::new(repository, netrc_file)?;
+    r.client
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
+    if key.starts_with("nar/") {
+        let expected = native_nar_descriptor(key)?;
+        let proof = NarProof::inspect(
+            &mut file,
+            Compression::from_media_type(&expected.media_type)?,
+        )?;
+        ensure!(
+            proof.encoded.digest() == expected.digest,
+            "native NAR key does not match encoded bytes"
+        );
+        r.upload_blob(file, &proof.descriptor()?).await?;
+        let mut pending = uploaded_nars()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
+        if pending.len() >= MAX_PENDING_UPLOADS {
+            pending.pop_first();
+        }
+        pending.insert(upload_identity(&r, &proof.encoded.digest()), proof);
+        return Ok(());
+    }
+    let hash = key
+        .strip_suffix(".narinfo")
+        .context("unsupported native cache write key")?;
+    store_hash(hash)?;
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_string(&mut text)?;
+    let f = fields(&text)?;
+    let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
+    let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
+    n.media_type = compression.media_type().into();
+    n.size = f.get("FileSize").context("missing FileSize")?.parse()?;
+    ensure!(n.size >= 0, "invalid FileSize");
+    ensure!(
+        r.client.blob_exists(&r.reference, &n.digest).await?,
+        "native NAR blob must be uploaded before narinfo"
+    );
+    let known = uploaded_nars()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
+        .remove(&upload_identity(&r, &n.digest));
+    let proof = if let Some(proof) = known {
+        proof
+    } else {
+        NarProof::inspect(&mut r.blob(&n).await?, compression)?
+    };
+    validate_cache_fields(&text, &proof)?;
+    let descriptor = proof.descriptor()?;
+    ensure!(
+        descriptor.digest == n.digest && descriptor.size == n.size,
+        "metadata encoded descriptor mismatch"
+    );
+    let rewritten = rewritten_metadata(&text, &descriptor);
+    check_narinfo(&rewritten, hash)?;
+    let tagged = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+    tagged
+        .client
+        .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
+        .await?;
+    tagged
+        .publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), descriptor)
+        .await?;
+    Ok(())
+}
+pub async fn cache_has(repository: &str, netrc_file: &str, key: &str) -> Result<bool> {
+    if key.starts_with("nar/") {
+        let d = any_nar_descriptor(key)?;
+        let r = Registry::new(repository, netrc_file)?;
+        r.client
+            .auth(&r.reference, &r.auth, RegistryOperation::Pull)
+            .await?;
+        return Ok(r.client.blob_exists(&r.reference, &d.digest).await?);
+    }
+    match cache_get(repository, netrc_file, key).await {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<File> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
@@ -545,27 +746,50 @@ pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<
         .context("unsupported cache key")?;
     store_hash(hash)?;
     let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
-    let (m, _) = r.manifest(CACHE, NARINFO).await?;
+    let (m, _) = r.manifest(CACHE, &[NARINFO]).await?;
     let mut config = r.blob(&m.config).await?;
     let mut text = String::new();
     config.read_to_string(&mut text)?;
-    check_narinfo(&text, hash)?;
+    let compression = check_narinfo(&text, hash)?;
+    ensure!(
+        compression == Compression::from_media_type(&m.layers[0].media_type)?,
+        "cache layer compression mismatch"
+    );
     let f = fields(&text)?;
     ensure!(
         f.get("URL") == Some(&nar_key(&m.layers[0]).as_str()),
         "NAR URL does not match OCI descriptor"
     );
+    let descriptor = &m.layers[0];
+    let size = f
+        .get("FileSize")
+        .context("missing FileSize")?
+        .parse::<u64>()?;
+    let expected = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     ensure!(
-        f.get("NarSize")
-            .context("missing NarSize")?
-            .parse::<i64>()?
-            == m.layers[0].size,
-        "narinfo NAR size does not match OCI descriptor"
+        descriptor.size >= 0
+            && size == descriptor.size as u64
+            && descriptor.digest == expected.digest,
+        "cache FileSize or FileHash descriptor mismatch"
+    );
+    // Native Nix decompresses this encoded payload and checks NarHash/NarSize on admission.
+    let mut hashbytes = [0; 32];
+    for (i, slot) in hashbytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
+    }
+    ensure!(
+        hash_matches(
+            f.get("FileHash").context("missing FileHash")?,
+            &FileIdentity {
+                hash: hashbytes,
+                size
+            }
+        ),
+        "cache FileHash does not match OCI descriptor"
     );
     config.seek(SeekFrom::Start(0))?;
     Ok(config)
 }
-
 pub async fn publish_cache(
     repository: &str,
     netrc_file: &str,
@@ -585,44 +809,17 @@ pub async fn publish_cache(
         store_hash(&hash)?;
         let text = std::fs::read_to_string(p)?;
         let f = fields(&text)?;
-        ensure!(
-            f.get("Compression") == Some(&"none"),
-            "publish-cache requires compression=none"
-        );
-        let url = f.get("URL").context("missing NAR URL")?;
-        let nar_path = Path::new(url);
+        let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
+        let nar_path = Path::new(f.get("URL").context("missing NAR URL")?);
         ensure!(
             nar_path
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
             "NAR URL must be a relative cache file"
         );
-        let nar = directory.join(nar_path);
-        let mut file = File::open(&nar)?;
-        let mut hasher = Sha256::new();
-        let size = std::io::copy(&mut file, &mut HashWriter(&mut hasher))?;
-        let bytes = hasher.finalize();
-        ensure!(
-            f.get("NarSize")
-                .context("missing NarSize")?
-                .parse::<u64>()?
-                == size,
-            "NAR size mismatch"
-        );
-        let matches = |expected: &str| {
-            expected == format!("sha256:{}", nix_base32(&bytes))
-                || expected == format!("sha256:{:x}", bytes)
-        };
-        ensure!(
-            matches(f.get("NarHash").context("missing NarHash")?),
-            "NAR hash mismatch"
-        );
-        if let Some(value) = f.get("FileHash") {
-            ensure!(matches(value), "file hash mismatch");
-        }
-        if let Some(value) = f.get("FileSize") {
-            ensure!(value.parse::<u64>()? == size, "file size mismatch");
-        }
+        let path = directory.join(nar_path);
+        let proof = NarProof::inspect(&mut File::open(&path)?, compression)?;
+        validate_cache_fields(&text, &proof)?;
         let references = f
             .get("References")
             .context("missing References")?
@@ -633,27 +830,16 @@ pub async fn publish_cache(
                     .map(|(h, _)| h.to_owned())
             })
             .collect::<Result<Vec<_>>>()?;
-        let rewritten = text
-            .lines()
-            .map(|line| {
-                if line.starts_with("URL: ") {
-                    format!("URL: nar/{:x}-{size}.nar", bytes)
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
+        let rewritten = rewritten_metadata(&text, &proof.descriptor()?);
         check_narinfo(&rewritten, &hash)?;
-        entries.insert(hash, (rewritten, nar, references));
+        entries.insert(hash, (rewritten, path, references, proof));
     }
     ensure!(!entries.is_empty(), "cache contains no narinfo files");
     let mut done = std::collections::BTreeSet::new();
     let mut order = vec![];
     while done.len() < entries.len() {
         let mut progressed = false;
-        for (hash, (_, _, refs)) in &entries {
+        for (hash, (_, _, refs, _)) in &entries {
             if done.contains(hash) {
                 continue;
             }
@@ -675,10 +861,20 @@ pub async fn publish_cache(
     }
     let mut published = vec![];
     for hash in order {
-        let (text, path, _) = entries.remove(&hash).unwrap();
+        let (text, path, _, proof) = entries.remove(&hash).unwrap();
+        let mut file = spool(&mut File::open(path)?)?;
+        ensure!(
+            NarProof::inspect(&mut file, proof.compression)? == proof,
+            "cache payload changed after closure preflight"
+        );
         let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+        r.client
+            .auth(&r.reference, &r.auth, RegistryOperation::Push)
+            .await?;
+        let descriptor = proof.descriptor()?;
+        r.upload_blob(file, &descriptor).await?;
         published.push(
-            r.publish(CACHE, NARINFO, text.into_bytes(), std::fs::read(path)?)
+            r.publish_metadata(CACHE, NARINFO, text.into_bytes(), descriptor)
                 .await?,
         );
     }
@@ -801,9 +997,10 @@ pub unsafe extern "C" fn strata_cache_get(
     })
 }
 type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
-fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -> Result<Vec<u8>> {
+fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -> Result<File> {
     let source = source.context("null source")?;
-    let mut bytes = Vec::new();
+    let mut file = tempfile::tempfile()?;
+    let mut total = 0u64;
     let mut buffer = [0u8; 65536];
     loop {
         let mut n = 0;
@@ -815,12 +1012,17 @@ fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -
         if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&buffer[..n]);
+        file.write_all(&buffer[..n])?;
+        total += n as u64;
     }
     if size_hint != 0 {
-        ensure!(bytes.len() == size_hint, "native publication size mismatch");
+        ensure!(
+            total == size_hint as u64,
+            "native publication size mismatch"
+        );
     }
-    Ok(bytes)
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
 }
 /// # Safety
 /// Inputs and callback pointers must remain valid for the synchronous call.
@@ -965,7 +1167,41 @@ mod tests {
             bytes.len(),
         )
         .unwrap();
-        assert_eq!(result, bytes);
+        let mut result = result;
+        assert_eq!(
+            file_identity(&mut result).unwrap(),
+            reader_identity(&mut std::io::Cursor::new(bytes)).unwrap()
+        );
+    }
+    #[test]
+    fn streaming_codec_roundtrips_and_compressed_identities() {
+        for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
+            let mut raw = tempfile::tempfile().unwrap();
+            let chunk = [42u8; 65536];
+            for _ in 0..64 {
+                raw.write_all(&chunk).unwrap();
+            }
+            let expected = file_identity(&mut raw).unwrap();
+            let mut encoded = encode(raw, compression).unwrap();
+            let proof = NarProof::inspect(&mut encoded, compression).unwrap();
+            assert_eq!(proof.raw, expected);
+            if compression != Compression::None {
+                assert!(proof.encoded.size < proof.raw.size);
+            }
+            let key = format!(
+                "nar/{}.nar{}",
+                nix_base32(&proof.encoded.hash),
+                match compression {
+                    Compression::None => "",
+                    Compression::Zstd => ".zst",
+                    Compression::Xz => ".xz",
+                }
+            );
+            assert_eq!(
+                native_nar_descriptor(&key).unwrap().digest,
+                proof.encoded.digest()
+            );
+        }
     }
     #[test]
     fn canonical_oci_protocols() {
@@ -978,7 +1214,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires STRATA_TEST_REGISTRY and STRATA_TEST_CACHE pointing at disposable registry and native uncompressed cache"]
+    #[ignore = "requires STRATA_TEST_REGISTRY and STRATA_TEST_CACHE pointing at disposable registry and native cache"]
     fn registry_native_cache_write() {
         let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
         let netrc_file = std::env::var("STRATA_TEST_NETRC").unwrap();
@@ -998,7 +1234,7 @@ mod tests {
             &repository,
             &netrc_file,
             url,
-            nar.clone(),
+            spool(&mut std::io::Cursor::new(&nar)).unwrap(),
             nar.len(),
         ))
         .unwrap();
@@ -1006,7 +1242,7 @@ mod tests {
             &repository,
             &netrc_file,
             key,
-            text.as_bytes().to_vec(),
+            spool(&mut std::io::Cursor::new(text.as_bytes())).unwrap(),
             text.len(),
         ))
         .unwrap();
@@ -1044,6 +1280,47 @@ mod tests {
                 .filter(|l| !l.starts_with("URL: "))
                 .collect::<Vec<_>>()
         );
+    }
+    #[test]
+    #[ignore = "requires STRATA_TEST_REGISTRY, STRATA_TEST_NETRC and STRATA_TEST_NAR for disposable source codec publication"]
+    fn registry_source_codec_roundtrips_and_legacy_raw() {
+        let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
+        let netrc = std::env::var("STRATA_TEST_NETRC").unwrap();
+        let path = std::env::var("STRATA_TEST_NAR").unwrap();
+        let expected = file_identity(&mut File::open(&path).unwrap()).unwrap();
+        let rt = runtime().unwrap();
+        for (name, compression) in [
+            ("none", Compression::None),
+            ("zstd", Compression::Zstd),
+            ("xz", Compression::Xz),
+        ] {
+            let registry = Registry::new(&format!("{repository}:source-{name}"), &netrc).unwrap();
+            let source = PreparedSource::new(File::open(&path).unwrap(), compression).unwrap();
+            assert_eq!(source.nar_hash(), expected.sri());
+            let reference = rt.block_on(registry.publish_source(source)).unwrap();
+            let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
+            assert_eq!(file_identity(&mut received).unwrap(), expected);
+        }
+        let registry = Registry::new(&format!("{repository}:source-legacy"), &netrc).unwrap();
+        rt.block_on(registry.client.auth(
+            &registry.reference,
+            &registry.auth,
+            RegistryOperation::Push,
+        ))
+        .unwrap();
+        let descriptor = expected.descriptor(Compression::None).unwrap();
+        rt.block_on(registry.upload_blob(File::open(path).unwrap(), &descriptor))
+            .unwrap();
+        let reference = rt
+            .block_on(registry.publish_metadata(
+                SOURCE,
+                SOURCE_CONFIG,
+                br#"{"version":1}"#.to_vec(),
+                descriptor,
+            ))
+            .unwrap();
+        let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
+        assert_eq!(file_identity(&mut received).unwrap(), expected);
     }
     #[test]
     fn explicit_reference() {

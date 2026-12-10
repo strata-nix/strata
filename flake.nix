@@ -42,7 +42,7 @@
             }
             ''
               shellcheck $src/functional.sh
-              python -c 'import ast, pathlib; ast.parse(pathlib.Path("'"$src"'/functional.py").read_text())'
+              python -c 'import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path("'"$src"'").glob("*.py")]'
               touch $out
             '';
         workflow =
@@ -79,6 +79,7 @@
             distribution
             bubblewrap
             apacheHttpd
+            time
           ];
         };
         inherit (checks) plugin-upstream plugin-determinate;

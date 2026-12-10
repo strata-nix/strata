@@ -4,6 +4,8 @@
   rustPlatform,
   pkg-config,
   aws-lc,
+  zstd,
+  xz,
 }:
 rustPlatform.buildRustPackage {
   pname = "strata";
@@ -18,7 +20,12 @@ rustPlatform.buildRustPackage {
     ];
   };
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ aws-lc ];
+  buildInputs = [
+    aws-lc
+    zstd
+    xz
+  ];
+  env.ZSTD_SYS_USE_PKG_CONFIG = "1";
   cargoLock.lockFile = ../Cargo.lock;
   postInstall = ''
     install -Dm644 target/${stdenv.hostPlatform.rust.rustcTarget}/release/libstrata.a $out/lib/libstrata.a

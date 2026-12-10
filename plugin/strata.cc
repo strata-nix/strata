@@ -248,7 +248,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
     OCIStoreConfig(const Params & params) : StoreConfig(params, FilePathType::Unix), BinaryCacheStoreConfig(params)
     {
-        compression.setDefault(CompressionAlgo::none);
+        compression.setDefault(CompressionAlgo::zstd);
     }
     OCIStoreConfig(std::string_view scheme, std::string_view authority, const Params & params)
         : OCIStoreConfig(params)
@@ -274,7 +274,9 @@ struct OCIStore final : virtual BinaryCacheStore {
     std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
-        if (!path.ends_with(".narinfo") && !(path.starts_with("nar/") && path.ends_with(".nar")))
+        bool nar = path.starts_with("nar/")
+                   && (path.ends_with(".nar") || path.ends_with(".nar.zst") || path.ends_with(".nar.xz"));
+        if (!path.ends_with(".narinfo") && !nar)
             throw Error("Strata OCI cache does not support writing '%s'", path);
         Upload upload{source, {}};
         char * errorRaw = nullptr;
@@ -336,8 +338,8 @@ struct OCIStore final : virtual BinaryCacheStore {
 
 ref<Store> OCIStoreConfig::openStore() const
 {
-    if (compression != CompressionAlgo::none)
-        throw Error("Strata OCI cache requires compression=none");
+    if (compression != CompressionAlgo::zstd && compression != CompressionAlgo::none && compression != CompressionAlgo::xz)
+        throw Error("Strata OCI cache supports compression=zstd, none or xz");
     if (writeNARListing || writeDebugInfo)
         throw Error("Strata OCI cache does not support NAR listings or debug indexes");
     auto store = make_ref<OCIStore>(ref{std::const_pointer_cast<OCIStoreConfig>(shared_from_this())});

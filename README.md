@@ -75,7 +75,7 @@ The CLI and native Nix commands use `oci://` references. `oci+http://` explicitl
 
 Source publication is root-only: publish dependencies first and retain the existing lock graph. It does not recursively mirror inputs. The v1 source artifact binds tree bytes; revision and timestamp metadata are not stored in its config. `strata flake publish` appends the archived tree’s exact `narHash` to the returned immutable URI. It appends optional revision/timestamp fields only when native metadata binds them to that same root (by source path or native NAR hash). Unbound or unavailable optional metadata is omitted; applications depending on those fields require explicit qualification. Retain the complete returned URI when evaluation depends on that metadata. The generic `source publish` command publishes a tree without inventing revision metadata. Subdirectory flakes are not selected or rewritten automatically.
 
-For an ordinary non-flake tree, use `strata source publish --to oci://registry.example/team/source:tag DIRECTORY`. This companion command publishes the directory as a native NAR, including its files without Git filtering. Source tags resolve to immutable manifest digests and native SHA-256 `narHash` lock attributes. A source artifact contains one native NAR tree; Nix decides whether it is a flake or a non-flake input:
+For an ordinary non-flake tree, use `strata source publish --to oci://registry.example/team/source:tag DIRECTORY`. This companion command publishes the directory as a native NAR, including its files without Git filtering. Source tags resolve to immutable manifest digests and native SHA-256 `narHash` lock attributes. New source artifacts use a v2 source config with the raw SHA-256 NAR hash and size, and one complete NAR layer compressed with zstd by default. `--compression none` and `--compression xz` select the other supported encodings; raw v1 source artifacts remain readable. OCI descriptors identify encoded transport bytes, while native `narHash` identifies the decoded tree. A source artifact contains one native NAR tree; Nix decides whether it is a flake or a non-flake input:
 
 ```nix
 inputs.source = {
@@ -97,23 +97,31 @@ nix store sign --recursive --key-file /secure/cache-key ./result
 nix copy --to oci://registry.example/team/cache /nix/store/HASH-package
 ```
 
-`nix copy --to` uses Nix's binary-cache implementation to upload NARs, validate references, and publish path metadata in dependency order. Existing native signatures are preserved. Alternatively, the ordinary `secret-key` store parameter lets Nix sign destination metadata with a configured key: `nix copy --to 'oci://registry.example/team/cache?secret-key=/secure/cache-key' /nix/store/HASH-package`. The CLI `strata cache publish --to oci://registry.example/team/cache STORE_PATH...` remains available to export and translate a native file-cache closure. Each cache artifact carries native NAR metadata and one complete uncompressed NAR blob. OCI content addressing deduplicates identical whole NARs. Native signatures, references, content addresses, hashes, and sizes remain available to Nix's ordinary admission checks. Registry credentials do not replace trusted Nix signing keys. The CLI publisher buffers one complete NAR at a time, while retaining only metadata and file paths for the remaining closure. Native copy can upload concurrently and buffers each active NAR upload. Multi-path reference cycles are unsupported; self-references are supported.
+`nix copy --to` uses Nix's binary-cache implementation to upload NARs, validate references, and publish path metadata in dependency order. Existing native signatures are preserved. Alternatively, the ordinary `secret-key` store parameter lets Nix sign destination metadata with a configured key: `nix copy --to 'oci://registry.example/team/cache?secret-key=/secure/cache-key' /nix/store/HASH-package`. The CLI `strata cache publish --to oci://registry.example/team/cache STORE_PATH...` remains available to export and translate a native file-cache closure. Each cache artifact carries native NAR metadata and one complete encoded NAR blob. Native OCI writes default to zstd; `?compression=none` and `?compression=xz` select the other supported codecs. OCI content addressing deduplicates identical encoded whole NARs; different codecs or encoder settings can produce different transport blobs for the same native NAR identity. Native signatures, references, content addresses, hashes, and sizes remain available to Nix's ordinary admission checks. Registry credentials do not replace trusted Nix signing keys. Source publication, source retrieval, native store callbacks, and file-cache import use bounded copying/codec buffers and temporary files rather than complete NAR byte vectors. Native Nix also spools its compressed cache output before upload. Multiple uploads can run concurrently. Multi-path reference cycles are unsupported; self-references are supported.
 
-To translate an existing standard file cache, export its selected closure without compression and import it:
+To import an existing standard file-cache closure, preserve one of its supported encodings (zstd, none, or xz):
 
 ```sh
-nix copy --from https://cache.example --to 'file:///absolute/cache?compression=none' /nix/store/HASH-package
+nix copy --from https://cache.example --to 'file:///absolute/cache?compression=xz' /nix/store/HASH-package
 strata cache import --to oci://registry.example/team/cache /absolute/cache
 ```
 
-The CLI import is the initial cache bridge; there is no bridge server in this prototype. Native OCI writes use uncompressed NARs (`compression=none`, the default). Other compression, ancillary NAR listings, debug indexes, build logs, and floating content-addressed realisation writes are rejected explicitly. Keep per-path cache tags reachable: generic registry garbage collection and image copying do not interpret Nix references inside metadata. Floating content-addressed derivation realisation mappings are outside the initial contract; declared fixed-output paths use native expected-hash admission.
+The CLI import is the initial cache bridge; there is no bridge server in this prototype. Imports preserve the native `Compression`, encoded `FileHash`/`FileSize`, raw `NarHash`/`NarSize`, references, signatures, and applicable content address. Only the transport URL is rewritten. Unsupported codecs are rejected explicitly. Use ordinary `nix copy --from HTTP_OR_FILE_CACHE --to oci://registry.example/team/cache STORE_PATH...` to let Nix decode its supported source format and transcode to the destination’s default zstd. Ancillary NAR listings, debug indexes, build logs, and floating content-addressed realisation writes remain unsupported. Keep per-path cache tags reachable: generic registry garbage collection and image copying do not interpret Nix references inside metadata. Floating content-addressed derivation realisation mappings are outside the initial contract; declared fixed-output paths use native expected-hash admission.
+
+## Streaming and resource limits
+
+A compressed object is verified against its encoded OCI digest and size before use. Decoding separately checks the raw NAR identity and size; compression does not replace native signatures or content-address admission. Cache imports retain native encoded and decoded metadata, including signatures. There is no custom pack, chunk store, lazy filesystem, or additional daemon.
+
+Temporary disk can hold both encoded and decoded NARs, and native cache writes may have an additional Nix-owned spool. Provision scratch space for complete NARs and concurrent transfers. Streaming avoids payload-sized Strata byte buffers; codec working sets, HTTP/TLS buffers, metadata, native Nix behavior, and concurrency still consume memory. This is not a fixed total-process RSS guarantee.
+
+The functional harness measures benign mixed compressible/incompressible 32 MiB and 64 MiB trees. It records raw/encoded byte counts and Linux GNU `time -f %M` peak RSS in KiB for source publish/fetch, native copy, and xz cache import. That value includes waited children but is not the aggregate simultaneous RSS of a process tree; daemon RSS is outside these measurements. Receipts describe only those exact runs and do not establish throughput or performance parity.
 
 ## Companion commands
 
 ```text
-strata source publish --to REF PATH
+strata source publish --to REF [--compression zstd|none|xz] PATH
 strata source fetch REF
-strata flake publish --to REF [FLAKE]
+strata flake publish --to REF [--compression zstd|none|xz] [FLAKE]
 strata cache import --to REPO DIRECTORY
 strata cache publish --to REPO STORE_PATH...
 strata cache get REPO KEY
