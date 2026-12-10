@@ -1,10 +1,20 @@
-name: Locked nixpkgs source evaluation
+name: Matched native and OCI nixpkgs evaluation
 on:
   push:
     branches: [experiment/verified-nar-accessor]
     paths:
       - .github/workflows/lazy-nar-nixpkgs.yml
       - tests/lazy_nar_nixpkgs.py
+      - tests/lazy_nar.py
+      - tests/benchmark.py
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - plugin/**
+      - src/**
+      - include/**
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
 permissions:
   contents: read
@@ -32,7 +42,7 @@ jobs:
           version: v3.1.0
           upstream-cache-filter: true
           read-only: true
-      - name: Evaluate the locked source in fresh consumers
+      - name: Evaluate the locked source via native and OCI fetchers
         shell: bash
         run: |
           set -euo pipefail
@@ -41,8 +51,17 @@ jobs:
           for attr in "plugin-$VARIANT" "plugin-$VARIANT-lazy-nar" "nix-$VARIANT" strata portable-tools; do
             nix build --no-update-lock-file --out-link "$deps/$attr" ".#$attr"
           done
-          source_path=$(nix eval --impure --raw --expr '(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath')
-          "$deps/portable-tools/bin/python3" -B tests/lazy_nar_nixpkgs.py --source "$source_path" \
+          revision=$(python3 -c 'import json; lock=json.load(open("flake.lock")); print(lock["nodes"][lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]]["locked"]["rev"])')
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          git_fixture=$RUNNER_TEMP/nixpkgs-fixture.git
+          git init --bare "$git_fixture"
+          git -C "$git_fixture" fetch --depth=1 --no-tags https://github.com/NixOS/nixpkgs.git "$revision"
+          git -C "$git_fixture" update-ref refs/heads/fixture FETCH_HEAD
+          git -C "$git_fixture" symbolic-ref HEAD refs/heads/fixture
+          test "$(git -C "$git_fixture" rev-parse refs/heads/fixture)" = "$revision"
+          source_path=$(nix eval --impure --raw --no-update-lock-file --expr '(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath')
+          "$deps/portable-tools/bin/python3" -B tests/lazy_nar_nixpkgs.py --source "$source_path" --git "$(command -v git)" \
+            --source-git "$git_fixture" \
             --root "$RUNNER_TEMP/lazy-nar-nixpkgs" --variant "$VARIANT" \
             --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
             --eager "$deps/plugin-$VARIANT" --lazy "$deps/plugin-$VARIANT-lazy-nar"
