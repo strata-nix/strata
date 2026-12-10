@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use docker_credential::{CredentialRetrievalError, DockerCredential};
+mod netrc;
 use oci_client::{
     Reference,
     client::{Client, ClientConfig, ClientProtocol},
@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::{Mutex, OnceLock},
 };
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -32,17 +33,13 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn registry_auth(credential: DockerCredential) -> Result<RegistryAuth> {
-    match credential {
-        DockerCredential::UsernamePassword(username, password) => {
-            Ok(RegistryAuth::Basic(username, password))
-        }
-        DockerCredential::IdentityToken(_) => bail!(
-            "Docker identity/refresh token exchange is unsupported; configure a registry username and password or PAT in Docker credentials"
-        ),
+fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
+    match protocol {
+        "oci" | "https" => Ok(false),
+        "oci+http" | "http" => Ok(true),
+        _ => bail!("unsupported registry protocol"),
     }
 }
-
 pub struct Registry {
     pub client: Client,
     pub reference: Reference,
@@ -50,14 +47,11 @@ pub struct Registry {
     pub protocol: String,
 }
 impl Registry {
-    pub fn new(value: &str) -> Result<Self> {
+    pub fn new(value: &str, netrc_file: &str) -> Result<Self> {
         let (protocol, rest) = value.split_once("://").context(
-            "registry reference requires explicit https:// (or http:// for a disposable registry)",
+            "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
-        ensure!(
-            matches!(protocol, "https" | "http"),
-            "unsupported registry protocol"
-        );
+        let plaintext = protocol_is_plaintext(protocol)?;
         ensure!(
             !rest.contains(['?', '#', '\\']),
             "invalid registry reference"
@@ -74,16 +68,9 @@ impl Registry {
             reference.registry() == authority,
             "registry authority was normalized unexpectedly"
         );
-        let auth = match docker_credential::get_credential(authority) {
-            Ok(credential) => registry_auth(credential)?,
-            Err(
-                CredentialRetrievalError::ConfigNotFound
-                | CredentialRetrievalError::NoCredentialConfigured,
-            ) => RegistryAuth::Anonymous,
-            Err(_) => bail!("unable to read configured registry credentials"),
-        };
+        let auth = netrc::registry_auth(authority, netrc_file)?;
         let client = Client::new(ClientConfig {
-            protocol: if protocol == "http" {
+            protocol: if plaintext {
                 ClientProtocol::Http
             } else {
                 ClientProtocol::Https
@@ -95,7 +82,7 @@ impl Registry {
             client,
             reference,
             auth,
-            protocol: protocol.to_owned(),
+            protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
     pub async fn manifest(&self, kind: &str, config: &str) -> Result<(OciImageManifest, String)> {
@@ -127,8 +114,12 @@ impl Registry {
         Ok((m, actual))
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
+        ensure!(d.size >= 0, "negative OCI descriptor size");
+        self.blob_optional_size(d).await
+    }
+    async fn blob_optional_size(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(
-            d.digest.starts_with("sha256:") && d.size >= 0,
+            d.digest.starts_with("sha256:") && d.size >= -1,
             "unsupported blob descriptor"
         );
         let file = tempfile::tempfile()?;
@@ -141,7 +132,8 @@ impl Registry {
         let mut h = Sha256::new();
         let size = std::io::copy(&mut file, &mut HashWriter(&mut h))?;
         ensure!(
-            size == d.size as u64 && format!("sha256:{:x}", h.finalize()) == d.digest,
+            (d.size == -1 || size == d.size as u64)
+                && format!("sha256:{:x}", h.finalize()) == d.digest,
             "blob identity mismatch"
         );
         file.seek(SeekFrom::Start(0))?;
@@ -191,16 +183,25 @@ impl Registry {
         self.client
             .auth(&self.reference, &self.auth, RegistryOperation::Push)
             .await?;
-        let c = descriptor(config_type, &config);
         let n = descriptor(NAR, &nar);
-        if !self.client.blob_exists(&self.reference, &c.digest).await? {
-            self.client
-                .push_blob(&self.reference, config, &c.digest)
-                .await?;
-        }
         if !self.client.blob_exists(&self.reference, &n.digest).await? {
             self.client
                 .push_blob(&self.reference, nar, &n.digest)
+                .await?;
+        }
+        self.publish_metadata(kind, config_type, config, n).await
+    }
+    async fn publish_metadata(
+        &self,
+        kind: &str,
+        config_type: &str,
+        config: Vec<u8>,
+        n: OciDescriptor,
+    ) -> Result<String> {
+        let c = descriptor(config_type, &config);
+        if !self.client.blob_exists(&self.reference, &c.digest).await? {
+            self.client
+                .push_blob(&self.reference, config, &c.digest)
                 .await?;
         }
         let m = OciImageManifest {
@@ -298,8 +299,8 @@ fn check_narinfo(text: &str, hash: &str) -> Result<()> {
     );
     Ok(())
 }
-pub async fn source_get(reference: &str) -> Result<(File, String)> {
-    let r = Registry::new(reference)?;
+pub async fn source_get(reference: &str, netrc_file: &str) -> Result<(File, String)> {
+    let r = Registry::new(reference, netrc_file)?;
     let (m, id) = r.manifest(SOURCE, SOURCE_CONFIG).await?;
     let config: serde_json::Value = serde_json::from_reader(r.blob(&m.config).await?)?;
     ensure!(
@@ -307,6 +308,196 @@ pub async fn source_get(reference: &str) -> Result<(File, String)> {
         "unsupported source config"
     );
     Ok((r.blob(&m.layers[0]).await?, id))
+}
+fn decode_nix32(value: &str) -> Result<[u8; 32]> {
+    const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    ensure!(value.len() == 52, "expected native SHA-256 Nix32 hash");
+    let mut bytes = [0u8; 32];
+    for (i, c) in value.bytes().rev().enumerate() {
+        let v = ALPHABET
+            .iter()
+            .position(|x| *x == c)
+            .context("invalid Nix32 character")? as u16;
+        let bit = i * 5;
+        let index = bit / 8;
+        let shift = bit % 8;
+        bytes[index] |= (v << shift) as u8;
+        if index + 1 < 32 {
+            bytes[index + 1] |= (v >> (8 - shift)) as u8;
+        }
+    }
+    ensure!(nix_base32(&bytes) == value, "noncanonical Nix32 hash");
+    Ok(bytes)
+}
+fn native_nar_descriptor(key: &str) -> Result<OciDescriptor> {
+    let value = key
+        .strip_prefix("nar/")
+        .and_then(|s| s.strip_suffix(".nar"))
+        .context("invalid native NAR key")?;
+    let bytes = decode_nix32(value)?;
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    Ok(OciDescriptor {
+        media_type: NAR.into(),
+        digest: format!("sha256:{hex}"),
+        size: -1,
+        ..Default::default()
+    })
+}
+fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
+    if key
+        .strip_prefix("nar/")
+        .and_then(|s| s.strip_suffix(".nar"))
+        .is_some_and(|s| s.len() == 52)
+    {
+        native_nar_descriptor(key)
+    } else {
+        parse_nar_key(key)
+    }
+}
+fn native_hash_matches(value: &str, d: &OciDescriptor) -> Result<bool> {
+    let hex = d
+        .digest
+        .strip_prefix("sha256:")
+        .context("unsupported NAR digest")?;
+    if value == format!("sha256:{hex}") {
+        return Ok(true);
+    }
+    if let Some(v) = value.strip_prefix("sha256:") {
+        let bytes = decode_nix32(v)?;
+        return Ok(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() == hex);
+    }
+    Ok(false)
+}
+// This is an optimization for the NAR->narinfo write pair, not persistent state.
+// Consume entries on metadata writes and cap abandoned pairs in long-lived daemons.
+const MAX_PENDING_UPLOADS: usize = 1024;
+static UPLOADED_SIZES: OnceLock<Mutex<BTreeMap<(String, String), u64>>> = OnceLock::new();
+fn uploaded_sizes() -> &'static Mutex<BTreeMap<(String, String), u64>> {
+    UPLOADED_SIZES.get_or_init(Mutex::default)
+}
+fn upload_identity(r: &Registry, digest: &str) -> (String, String) {
+    (
+        format!(
+            "{}://{}/{}",
+            r.protocol,
+            r.reference.registry(),
+            r.reference.repository()
+        ),
+        digest.to_owned(),
+    )
+}
+pub async fn cache_put(
+    repository: &str,
+    netrc_file: &str,
+    key: &str,
+    bytes: Vec<u8>,
+    size_hint: usize,
+) -> Result<()> {
+    if size_hint != 0 {
+        ensure!(bytes.len() == size_hint, "native cache write size mismatch");
+    }
+    let r = Registry::new(repository, netrc_file)?;
+    r.client
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
+    if key.starts_with("nar/") {
+        let n = descriptor(NAR, &bytes);
+        let expected = any_nar_descriptor(key)?;
+        ensure!(
+            n.digest == expected.digest && (expected.size == -1 || n.size == expected.size),
+            "native NAR key does not match bytes"
+        );
+        if !r.client.blob_exists(&r.reference, &n.digest).await? {
+            r.client.push_blob(&r.reference, bytes, &n.digest).await?;
+        }
+        let mut pending = uploaded_sizes()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
+        if pending.len() >= MAX_PENDING_UPLOADS {
+            pending.pop_first();
+        }
+        pending.insert(upload_identity(&r, &n.digest), n.size as u64);
+        return Ok(());
+    }
+    let hash = key
+        .strip_suffix(".narinfo")
+        .context("unsupported native cache write key")?;
+    store_hash(hash)?;
+    let text = std::str::from_utf8(&bytes)?;
+    let fields = fields(text)?;
+    ensure!(
+        fields.get("Compression") == Some(&"none"),
+        "native OCI writes require compression=none"
+    );
+    let mut n = any_nar_descriptor(fields.get("URL").context("missing native NAR URL")?)?;
+    n.size = fields.get("NarSize").context("missing NarSize")?.parse()?;
+    ensure!(n.size >= 0, "invalid NarSize");
+    ensure!(
+        native_hash_matches(fields.get("NarHash").context("missing NarHash")?, &n)?,
+        "native NarHash does not match NAR blob"
+    );
+    if let Some(v) = fields.get("FileHash") {
+        ensure!(
+            native_hash_matches(v, &n)?,
+            "native FileHash does not match NAR blob"
+        );
+    }
+    if let Some(v) = fields.get("FileSize") {
+        ensure!(v.parse::<i64>()? == n.size, "native FileSize mismatch");
+    }
+    ensure!(
+        r.client.blob_exists(&r.reference, &n.digest).await?,
+        "native NAR blob must be uploaded before narinfo"
+    );
+    let known = uploaded_sizes()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
+        .remove(&upload_identity(&r, &n.digest));
+    if let Some(size) = known {
+        ensure!(
+            size == n.size as u64,
+            "native NarSize does not match uploaded NAR"
+        );
+    } else {
+        r.blob(&n).await?;
+    }
+    let rewritten = text
+        .lines()
+        .map(|line| {
+            if line.starts_with("URL: ") {
+                format!("URL: {}", nar_key(&n))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    check_narinfo(&rewritten, hash)?;
+    let tagged = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
+    tagged
+        .client
+        .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
+        .await?;
+    tagged
+        .publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), n)
+        .await?;
+    Ok(())
+}
+pub async fn cache_has(repository: &str, netrc_file: &str, key: &str) -> Result<bool> {
+    if key.starts_with("nar/") {
+        let d = any_nar_descriptor(key)?;
+        let r = Registry::new(repository, netrc_file)?;
+        r.client
+            .auth(&r.reference, &r.auth, RegistryOperation::Pull)
+            .await?;
+        return Ok(r.client.blob_exists(&r.reference, &d.digest).await?);
+    }
+    match cache_get(repository, netrc_file, key).await {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 fn nar_key(d: &OciDescriptor) -> String {
     format!(
@@ -339,20 +530,20 @@ fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
     ensure!(nar_key(&d) == key, "noncanonical NAR key");
     Ok(d)
 }
-pub async fn cache_get(repository: &str, key: &str) -> Result<File> {
+pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<File> {
     if key.starts_with("nar/") {
-        let d = parse_nar_key(key)?;
-        let r = Registry::new(repository)?;
+        let d = any_nar_descriptor(key)?;
+        let r = Registry::new(repository, netrc_file)?;
         r.client
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
-        return r.blob(&d).await;
+        return r.blob_optional_size(&d).await;
     }
     let hash = key
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
     store_hash(hash)?;
-    let r = Registry::new(&format!("{repository}:{hash}"))?;
+    let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
     let (m, _) = r.manifest(CACHE, NARINFO).await?;
     let mut config = r.blob(&m.config).await?;
     let mut text = String::new();
@@ -374,7 +565,11 @@ pub async fn cache_get(repository: &str, key: &str) -> Result<File> {
     Ok(config)
 }
 
-pub async fn publish_cache(repository: &str, directory: &Path) -> Result<Vec<String>> {
+pub async fn publish_cache(
+    repository: &str,
+    netrc_file: &str,
+    directory: &Path,
+) -> Result<Vec<String>> {
     let mut entries = BTreeMap::new();
     for e in std::fs::read_dir(directory)? {
         let p = e?.path();
@@ -480,7 +675,7 @@ pub async fn publish_cache(repository: &str, directory: &Path) -> Result<Vec<Str
     let mut published = vec![];
     for hash in order {
         let (text, path, _) = entries.remove(&hash).unwrap();
-        let r = Registry::new(&format!("{repository}:{hash}"))?;
+        let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
         published.push(
             r.publish(CACHE, NARINFO, text.into_bytes(), std::fs::read(path)?)
                 .await?,
@@ -562,6 +757,7 @@ fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_source_get(
     reference: *const c_char,
+    netrc_file: *const c_char,
     sink: Option<Sink>,
     ctx: *mut c_void,
     resolved: *mut *mut c_char,
@@ -573,7 +769,9 @@ pub unsafe extern "C" fn strata_source_get(
         }
     }
     ffi(error, || {
-        let (file, id) = runtime()?.block_on(source_get(unsafe { input(reference)? }))?;
+        let (file, id) = runtime()?.block_on(source_get(unsafe { input(reference)? }, unsafe {
+            input(netrc_file)?
+        }))?;
         transfer(file, sink.context("null sink")?, ctx)?;
         unsafe {
             set_string(resolved, id);
@@ -586,17 +784,85 @@ pub unsafe extern "C" fn strata_source_get(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_get(
     repository: *const c_char,
+    netrc_file: *const c_char,
     key: *const c_char,
     sink: Option<Sink>,
     ctx: *mut c_void,
     error: *mut *mut c_char,
 ) -> c_int {
     ffi(error, || {
-        let file = runtime()?.block_on(cache_get(unsafe { input(repository)? }, unsafe {
-            input(key)?
-        }))?;
+        let file = runtime()?.block_on(cache_get(
+            unsafe { input(repository)? },
+            unsafe { input(netrc_file)? },
+            unsafe { input(key)? },
+        ))?;
         transfer(file, sink.context("null sink")?, ctx)
     })
+}
+type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
+fn read_source(source: Option<ReadSource>, ctx: *mut c_void, size_hint: usize) -> Result<Vec<u8>> {
+    let source = source.context("null source")?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let mut n = 0;
+        ensure!(
+            source(ctx, buffer.as_mut_ptr(), buffer.len(), &mut n) == 0,
+            "Nix source rejected read"
+        );
+        ensure!(n <= buffer.len(), "Nix source returned invalid length");
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+    }
+    if size_hint != 0 {
+        ensure!(bytes.len() == size_hint, "native publication size mismatch");
+    }
+    Ok(bytes)
+}
+/// # Safety
+/// Inputs and callback pointers must remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_put(
+    repository: *const c_char,
+    netrc_file: *const c_char,
+    key: *const c_char,
+    source: Option<ReadSource>,
+    ctx: *mut c_void,
+    size_hint: usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    ffi(error, || {
+        let bytes = read_source(source, ctx, size_hint)?;
+        runtime()?.block_on(cache_put(
+            unsafe { input(repository)? },
+            unsafe { input(netrc_file)? },
+            unsafe { input(key)? },
+            bytes,
+            size_hint,
+        ))
+    })
+}
+/// # Safety
+/// Input/output pointers must remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_has(
+    repository: *const c_char,
+    netrc_file: *const c_char,
+    key: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    let mut exists = false;
+    let result = ffi(error, || {
+        exists = runtime()?.block_on(cache_has(
+            unsafe { input(repository)? },
+            unsafe { input(netrc_file)? },
+            unsafe { input(key)? },
+        ))?;
+        Ok(())
+    });
+    if result == 0 && !exists { 1 } else { result }
 }
 /// # Safety
 /// The pointer must be null or a string returned by Strata, freed exactly once.
@@ -610,21 +876,6 @@ pub unsafe extern "C" fn strata_free(p: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn docker_credentials_preserve_basic_and_reject_identity_tokens() {
-        let auth = registry_auth(DockerCredential::UsernamePassword(
-            "user".into(),
-            "pat".into(),
-        ))
-        .unwrap();
-        assert_eq!(auth, RegistryAuth::Basic("user".into(), "pat".into()));
-        let error = registry_auth(DockerCredential::IdentityToken("fixture-secret".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("identity/refresh token exchange is unsupported"));
-        assert!(error.contains("username and password or PAT"));
-        assert!(!error.contains("fixture-secret"));
-    }
     #[test]
     fn registry_missing_envelopes_are_cache_misses() {
         use oci_client::errors::OciDistributionError;
@@ -657,14 +908,16 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires disposable registry in STRATA_TEST_REGISTRY and isolated Docker credentials"]
+    #[ignore = "requires disposable registry in STRATA_TEST_REGISTRY and STRATA_TEST_NETRC credentials"]
     fn registry_cache_miss() {
         let repository = CString::new(std::env::var("STRATA_TEST_REGISTRY").unwrap()).unwrap();
+        let netrc_file = CString::new(std::env::var("STRATA_TEST_NETRC").unwrap()).unwrap();
         let key = CString::new("00000000000000000000000000000000.narinfo").unwrap();
         let mut error = std::ptr::null_mut();
         let result = unsafe {
             strata_cache_get(
                 repository.as_ptr(),
+                netrc_file.as_ptr(),
                 key.as_ptr(),
                 None,
                 std::ptr::null_mut(),
@@ -683,11 +936,119 @@ mod tests {
         }
         assert_eq!(result, 1, "{message}");
     }
+    extern "C" fn cursor_source(
+        ctx: *mut c_void,
+        buffer: *mut u8,
+        capacity: usize,
+        count: *mut usize,
+    ) -> c_int {
+        let cursor = unsafe { &mut *ctx.cast::<std::io::Cursor<Vec<u8>>>() };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+        match cursor.read(bytes) {
+            Ok(n) => {
+                unsafe {
+                    *count = n;
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+    #[test]
+    fn native_callback_reader() {
+        let bytes = vec![42u8; 100_000];
+        let mut cursor = std::io::Cursor::new(bytes.clone());
+        let result = read_source(
+            Some(cursor_source),
+            (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+            bytes.len(),
+        )
+        .unwrap();
+        assert_eq!(result, bytes);
+    }
+    #[test]
+    fn canonical_oci_protocols() {
+        assert!(!protocol_is_plaintext("oci").unwrap());
+        assert!(protocol_is_plaintext("oci+http").unwrap());
+        assert!(!protocol_is_plaintext("https").unwrap());
+        assert!(protocol_is_plaintext("http").unwrap());
+        for bytes in [[0u8; 32], [255u8; 32], Sha256::digest(b"native NAR").into()] {
+            assert_eq!(decode_nix32(&nix_base32(&bytes)).unwrap(), bytes);
+        }
+    }
+    #[test]
+    #[ignore = "requires STRATA_TEST_REGISTRY and STRATA_TEST_CACHE pointing at disposable registry and native uncompressed cache"]
+    fn registry_native_cache_write() {
+        let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
+        let netrc_file = std::env::var("STRATA_TEST_NETRC").unwrap();
+        let directory = std::path::PathBuf::from(std::env::var("STRATA_TEST_CACHE").unwrap());
+        let metadata = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "narinfo"))
+            .unwrap();
+        let key = metadata.file_name().unwrap().to_str().unwrap();
+        let text = std::fs::read_to_string(&metadata).unwrap();
+        let f = fields(&text).unwrap();
+        let url = f["URL"];
+        let nar = std::fs::read(directory.join(url)).unwrap();
+        let rt = runtime().unwrap();
+        rt.block_on(cache_put(
+            &repository,
+            &netrc_file,
+            url,
+            nar.clone(),
+            nar.len(),
+        ))
+        .unwrap();
+        rt.block_on(cache_put(
+            &repository,
+            &netrc_file,
+            key,
+            text.as_bytes().to_vec(),
+            text.len(),
+        ))
+        .unwrap();
+        assert!(
+            rt.block_on(cache_has(&repository, &netrc_file, url))
+                .unwrap()
+        );
+        assert!(
+            rt.block_on(cache_has(&repository, &netrc_file, key))
+                .unwrap()
+        );
+        let mut read = Vec::new();
+        rt.block_on(cache_get(&repository, &netrc_file, url))
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, nar);
+        let mut stored = String::new();
+        rt.block_on(cache_get(&repository, &netrc_file, key))
+            .unwrap()
+            .read_to_string(&mut stored)
+            .unwrap();
+        let sf = fields(&stored).unwrap();
+        assert!(sf["URL"].starts_with("nar/"));
+        assert!(
+            rt.block_on(cache_has(&repository, &netrc_file, sf["URL"]))
+                .unwrap()
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|l| !l.starts_with("URL: "))
+                .collect::<Vec<_>>(),
+            stored
+                .lines()
+                .filter(|l| !l.starts_with("URL: "))
+                .collect::<Vec<_>>()
+        );
+    }
     #[test]
     fn explicit_reference() {
         let r: Reference = "example.com/team/source:latest".parse().unwrap();
         assert_eq!(r.repository(), "team/source");
-        assert!(Registry::new("example.com/source:tag").is_err());
+        assert!(Registry::new("example.com/source:tag", "").is_err());
     }
     #[test]
     fn native_metadata() {

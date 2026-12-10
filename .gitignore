@@ -2,3 +2,5 @@
 /result
 /result-*
 /.omx/
+/.omx-state-locks/
+/.omx-state-locks.identity.json

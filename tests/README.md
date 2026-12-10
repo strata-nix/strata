@@ -13,20 +13,45 @@ normal Nix admission. No artifact is imported with that flag.
 
 The producer builds an OCI flake graph with a nested flake, `follows`, and
 non-flake source; substitutes a declared fixed-output input whose original
-URL is unavailable; runs `nix develop -c`, and signs and publishes a three-path native closure. A fresh
-consumer first checks the closure is absent, then runs ordinary `nix build`
-through an isolated native daemon with an untrusted client and builders disabled. Registry reads and publishing use standard Docker
-credentials against a disposable authenticated Distribution registry, with
-only loopback routes available. Determinate explicitly enables its `daemon-trust-override` feature to run the daemon with `--force-untrusted`; this removes client trust while leaving native signature requirements enabled. After registry shutdown, native content/signature verification and
-archived offline source evaluation follow. The connected producer also
-checks stock Git and file-cache coexistence after explicitly enabling Git; the OCI-only consumer has no Git on PATH. Static Bash and BusyBox build tools are declared through the OCI non-flake input.
+URL is unavailable through a separate CLI cache-translation repository;
+runs `nix develop -c`; and signs and publishes a three-path closure using
+native `nix copy --to oci+http://…`. Native metadata queries compare NAR
+identities, references, content addresses, deriver and signatures. Repeating
+the native copy must reuse the same complete OCI blobs. Native
+`nix flake archive --json --no-update-lock-file` provides the locked root's
+snapshot path to the companion publisher. The local tree, archived snapshot,
+and published tree must share the native NAR hash and lock graph. A canonical
+HTTPS reference is parsed without a network request.
 
-The test prints its disposable evidence directory and retains command receipts,
-registry logs, stores and generated fixture keys for diagnosis. The password
-is a test fixture value. HTTP is explicitly selected for this loopback test;
-production references default to HTTPS.
+A fresh consumer checks the closure is absent, then runs ordinary `nix build`
+through an isolated native daemon with an untrusted client and builders
+disabled. Registry reads and publishing use native Nix `netrc-file`
+credentials against a disposable authenticated Distribution registry, with
+only loopback routes available. Determinate explicitly enables its
+`daemon-trust-override` feature to run the daemon with `--force-untrusted`;
+this removes client trust while leaving native signature requirements
+enabled. After registry shutdown, native content/signature verification and
+archived offline source evaluation follow. The producer also checks stock
+Git and file-cache coexistence after explicitly enabling Git; the OCI-only
+consumer has no Git on PATH. Static Bash and BusyBox build tools are declared
+through the OCI non-flake input.
+
+The test prints its disposable evidence directory and retains command
+receipts, registry logs, stores and generated fixture keys for diagnosis.
+Passwords are disposable fixture values. Client and daemon administrator
+configurations name separate mode-0600 netrc files and separate registry
+accounts. Native `nix config show netrc-file` confirms selection, and sanitized
+receipt counts confirm the daemon account performed registry reads. The test
+creates no Docker credential configuration. Credential files and signing
+secrets are excluded from CI artifacts. HTTP is explicitly selected for this
+loopback test; production references default to HTTPS.
 
 These tests qualify the executed Linux variant and workflows. They do not
-qualify TLS deployment policy, remote credential helpers, bearer identity
-providers, host daemon administrator deployment, macOS, ARM, floating CA
-realisations, container runtime integration or performance parity.
+qualify TLS deployment policy, bearer identity providers, host daemon
+administrator deployment, macOS, ARM, floating CA realisations, container
+runtime integration or performance parity.
+
+Native `nix flake publish` is unavailable on both exact tested releases:
+command validation precedes plugin loading. Source publishing uses
+`strata publish-source` with normal native `nix flake lock`, `archive`, and
+evaluation commands.

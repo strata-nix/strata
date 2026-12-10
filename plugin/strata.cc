@@ -4,6 +4,7 @@
 #include "nix/fetchers/fetch-to-store.hh"
 #include "nix/fetchers/fetchers.hh"
 #include "nix/store/binary-cache-store.hh"
+#include "nix/store/filetransfer.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/store-registration.hh"
 #include "nix/util/file-system.hh"
@@ -47,6 +48,26 @@ struct Transfer {
             std::rethrow_exception(error);
         if (status != 0)
             throw Error("Strata OCI transfer failed: %s", message ? message : "object unavailable");
+    }
+};
+
+struct Upload {
+    Source & source;
+    std::exception_ptr error;
+
+    static int read(void * context, unsigned char * bytes, size_t capacity, size_t * count) noexcept
+    {
+        auto & upload = *static_cast<Upload *>(context);
+        *count = 0;
+        try {
+            *count = upload.source.read(reinterpret_cast<char *>(bytes), capacity);
+            return 0;
+        } catch (EndOfFile &) {
+            return 0;
+        } catch (...) {
+            upload.error = std::current_exception();
+            return -1;
+        }
     }
 };
 
@@ -189,7 +210,8 @@ struct OCIInputScheme final : InputScheme {
         char * digestRaw = nullptr;
         char * errorRaw = nullptr;
         auto result = strata_source_get(
-            transportURL(validateURL(reference)).c_str(), Transfer::write, &transfer, &digestRaw, &errorRaw);
+            transportURL(validateURL(reference)).c_str(), fileTransferSettings.netrcFile.get().string().c_str(),
+            Transfer::write, &transfer, &digestRaw, &errorRaw);
         RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
         transfer.check(result, error.get());
         if (!digest)
@@ -224,7 +246,10 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
     std::string scheme = "oci";
     std::string authority;
 
-    OCIStoreConfig(const Params & params) : StoreConfig(params, FilePathType::Unix), BinaryCacheStoreConfig(params) {}
+    OCIStoreConfig(const Params & params) : StoreConfig(params, FilePathType::Unix), BinaryCacheStoreConfig(params)
+    {
+        compression.setDefault(CompressionAlgo::none);
+    }
     OCIStoreConfig(std::string_view scheme, std::string_view authority, const Params & params)
         : OCIStoreConfig(params)
     {
@@ -234,7 +259,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
     }
     static std::string name() { return "Strata OCI Binary Cache"; }
     static StringSet uriSchemes() { return {"oci", "oci+http"}; }
-    static std::string doc() { return "Read-only OCI cache with native Nix signatures and NAR admission."; }
+    static std::string doc() { return "OCI cache with native Nix copying, signatures and NAR admission."; }
     StoreReference getReference() const override
     {
         return {.variant = StoreReference::Specified{.scheme = scheme, .authority = authority}, .params = getQueryParams()};
@@ -247,19 +272,46 @@ struct OCIStore final : virtual BinaryCacheStore {
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config) {}
 
     std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
-    void upsertFile(const std::string &, RestartableSource &, const std::string &, uint64_t) override
+    void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
-        throw Error("Strata OCI cache is read-only; publish using strata publish-path or publish-cache");
+        if (!path.ends_with(".narinfo") && !(path.starts_with("nar/") && path.ends_with(".nar")))
+            throw Error("Strata OCI cache does not support writing '%s'", path);
+        Upload upload{source, {}};
+        char * errorRaw = nullptr;
+        auto result = strata_cache_put(
+            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(),
+            Upload::read, &upload, sizeHint, &errorRaw);
+        RustString error(errorRaw, strata_free);
+        if (upload.error)
+            std::rethrow_exception(upload.error);
+        if (result != 0)
+            throw Error("Strata OCI upload failed: %s", error ? error.get() : "unknown transport error");
     }
     bool fileExists(const std::string & path) override
     {
-        try {
-            NullSink sink;
-            getFile(path, sink);
+        if (path == "nix-cache-info")
             return true;
-        } catch (NoSuchBinaryCacheFile &) {
-            return false;
-        }
+        char * errorRaw = nullptr;
+        auto result = strata_cache_has(
+            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(), &errorRaw);
+        RustString error(errorRaw, strata_free);
+        if (result == 0 || result == 1)
+            return result == 0;
+        throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
+    }
+#ifdef STRATA_DETERMINATE
+    void registerDrvOutput(const Realisation &) override
+#else
+    void registerDrvOutputUnchecked(const Realisation &) override
+#endif
+    {
+        throw Error("Strata OCI cache does not support floating content-addressed realisation writes");
+    }
+    void addBuildLog(const StorePath &, std::string_view) override
+    {
+        throw Error("Strata OCI cache does not support build log writes");
     }
     void getFile(const std::string & path, Sink & sink) override
     {
@@ -270,7 +322,8 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         auto result = strata_cache_get(
-            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(), path.c_str(),
+            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            fileTransferSettings.netrcFile.get().string().c_str(), path.c_str(),
             Transfer::write, &transfer, &errorRaw);
         RustString error(errorRaw, strata_free);
         if (transfer.error)
@@ -283,6 +336,10 @@ struct OCIStore final : virtual BinaryCacheStore {
 
 ref<Store> OCIStoreConfig::openStore() const
 {
+    if (compression != CompressionAlgo::none)
+        throw Error("Strata OCI cache requires compression=none");
+    if (writeNARListing || writeDebugInfo)
+        throw Error("Strata OCI cache does not support NAR listings or debug indexes");
     auto store = make_ref<OCIStore>(ref{std::const_pointer_cast<OCIStoreConfig>(shared_from_this())});
     store->init();
     return store;
