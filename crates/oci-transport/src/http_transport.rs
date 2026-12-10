@@ -2,11 +2,11 @@
 use anyhow::{Result, ensure};
 use oci_client::{
     Client,
-    client::{ClientConfig, ClientProtocol},
+    client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol},
     transport::{Body, BoxError, EffectiveUrl, Request},
 };
 
-pub(crate) fn new(config: ClientConfig) -> Result<Client> {
+fn validate_policy(config: &ClientConfig) -> Result<()> {
     ensure!(
         !config.accept_invalid_certificates,
         "transport requires certificate and hostname verification"
@@ -18,6 +18,11 @@ pub(crate) fn new(config: ClientConfig) -> Result<Client> {
         ),
         "transport requires an explicit HTTP or HTTPS protocol"
     );
+    Ok(())
+}
+
+fn build_http(config: &ClientConfig) -> Result<reqwest::Client> {
+    validate_policy(config)?;
     let mut builder = reqwest::Client::builder()
         .user_agent(config.user_agent)
         .https_only(matches!(config.protocol, ClientProtocol::Https));
@@ -51,7 +56,10 @@ pub(crate) fn new(config: ClientConfig) -> Result<Client> {
     if let Some(proxy) = &config.http_proxy {
         builder = builder.proxy(reqwest::Proxy::http(proxy)?.no_proxy(no_proxy));
     }
-    let http = builder.build()?;
+    Ok(builder.build()?)
+}
+
+fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
     // Pass the fully prepared OCI requests through the standard HTTP stack.
     let service = tower::service_fn(move |request: Request| {
         let http = http.clone();
@@ -65,5 +73,148 @@ pub(crate) fn new(config: ClientConfig) -> Result<Client> {
             Ok::<_, BoxError>(response)
         }
     });
-    Ok(Client::new_with_transport(config, service))
+    Client::new_with_transport(config, service)
+}
+
+pub(crate) fn new(config: ClientConfig) -> Result<Client> {
+    let http = build_http(&config)?;
+    Ok(with_http(config, http))
+}
+
+// A read session shares only the standard HTTP client. The upstream OCI
+// client is constructed anew for each operation, just as in new().
+#[derive(Default)]
+pub struct ReadPool {
+    entry: std::sync::Mutex<Option<(PoolPolicy, reqwest::Client)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PoolPolicy {
+    scope: String,
+    https: bool,
+    user_agent: &'static str,
+    connect_timeout: Option<std::time::Duration>,
+    read_timeout: Option<std::time::Duration>,
+    roots: Vec<(bool, Vec<u8>)>,
+    extra_roots: Vec<(bool, Vec<u8>)>,
+}
+
+fn certificate_key(certificates: &[Certificate]) -> Vec<(bool, Vec<u8>)> {
+    certificates
+        .iter()
+        .map(|cert| {
+            (
+                matches!(cert.encoding, CertificateEncoding::Pem),
+                cert.data.clone(),
+            )
+        })
+        .collect()
+}
+
+impl PoolPolicy {
+    fn resolved(config: &ClientConfig, scope: &str) -> Option<Self> {
+        // Do not retain an implicitly loaded system trust snapshot or an
+        // ambient proxy policy across operations. Fresh standard construction
+        // remains the fallback for these policies and on other platforms.
+        if !cfg!(target_os = "linux")
+            || config.tls_certs_only.is_empty()
+            || config.https_proxy.is_some()
+            || config.http_proxy.is_some()
+            || config.no_proxy.is_some()
+            || [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+                "REQUEST_METHOD",
+            ]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            return None;
+        }
+        Some(Self::from_config(config, scope))
+    }
+
+    fn from_config(config: &ClientConfig, scope: &str) -> Self {
+        Self {
+            scope: scope.to_owned(),
+            https: matches!(config.protocol, ClientProtocol::Https),
+            user_agent: config.user_agent,
+            connect_timeout: config.connect_timeout,
+            read_timeout: config.read_timeout,
+            roots: certificate_key(&config.tls_certs_only),
+            extra_roots: certificate_key(&config.extra_root_certificates),
+        }
+    }
+}
+
+pub(crate) fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> Result<Client> {
+    validate_policy(&config)?;
+    let key = PoolPolicy::resolved(&config, scope);
+    let http = {
+        let mut entry = pool
+            .entry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HTTP read pool unavailable"))?;
+        match key {
+            Some(key) => {
+                if entry.as_ref().is_none_or(|(previous, _)| *previous != key) {
+                    *entry = None;
+                    *entry = Some((key, build_http(&config)?));
+                }
+                entry.as_ref().unwrap().1.clone()
+            }
+            None => {
+                *entry = None;
+                build_http(&config)?
+            }
+        }
+    };
+    Ok(with_http(config, http))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pool_policy_matches_exact_resolved_transport_settings() {
+        let mut config = ClientConfig {
+            tls_certs_only: vec![Certificate {
+                encoding: CertificateEncoding::Pem,
+                data: b"first fixture certificate".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let original = PoolPolicy::from_config(&config, "registry.example/cache");
+        assert!(original == PoolPolicy::from_config(&config, "registry.example/cache"));
+        assert!(original != PoolPolicy::from_config(&config, "registry.example/other"));
+        let original_timeout = config.connect_timeout;
+        config.connect_timeout = Some(Duration::from_secs(1));
+        assert!(original != PoolPolicy::from_config(&config, "registry.example/cache"));
+        config.connect_timeout = original_timeout;
+        config.tls_certs_only[0].data = b"second fixture certificate".to_vec();
+        assert!(original != PoolPolicy::from_config(&config, "registry.example/cache"));
+        config.tls_certs_only[0].data = b"first fixture certificate".to_vec();
+        config.protocol = ClientProtocol::Http;
+        assert!(original != PoolPolicy::from_config(&config, "registry.example/cache"));
+    }
+
+    #[test]
+    fn implicit_trust_and_explicit_proxy_keep_fresh_transport() {
+        let mut config = ClientConfig::default();
+        assert!(PoolPolicy::resolved(&config, "registry.example/cache").is_none());
+        config.tls_certs_only = vec![Certificate {
+            encoding: CertificateEncoding::Pem,
+            data: b"fixture certificate".to_vec(),
+        }];
+        config.https_proxy = Some("https://proxy.example".into());
+        assert!(PoolPolicy::resolved(&config, "registry.example/cache").is_none());
+    }
 }

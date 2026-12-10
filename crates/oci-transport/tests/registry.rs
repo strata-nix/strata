@@ -1,5 +1,5 @@
 use oci_transport::{
-    ClientConfig, MANIFEST, OciImageManifest, Reference, RegistryAuth, RegistryOperation,
+    ClientConfig, MANIFEST, OciImageManifest, ReadPool, Reference, RegistryAuth, RegistryOperation,
     Transport, config_descriptor, digest, spool, verify_manifest_digest,
 };
 use std::io::Read;
@@ -7,29 +7,43 @@ use std::io::Read;
 #[test]
 #[ignore = "requires a disposable ordinary OCI registry"]
 fn ordinary_manifest_blob_roundtrip() {
+    registry_roundtrip(false);
+}
+
+#[test]
+#[ignore = "requires a disposable ordinary HTTPS OCI registry with explicit CA"]
+fn ordinary_pooled_manifest_blob_roundtrip() {
+    assert!(std::env::var_os("STRATA_OCI_TEST_CA").is_some());
+    registry_roundtrip(true);
+}
+
+fn registry_roundtrip(pooled: bool) {
     let registry = std::env::var("STRATA_OCI_TEST_REGISTRY").unwrap();
     let reference: Reference = format!("{registry}/ordinary/artifact:roundtrip")
         .parse()
         .unwrap();
-    let mut config = ClientConfig {
-        protocol: oci_client::client::ClientProtocol::Http,
-        platform_resolver: None,
-        use_monolithic_push: true,
-        ..Default::default()
+    let client_config = || {
+        let mut config = ClientConfig {
+            protocol: oci_client::client::ClientProtocol::Http,
+            platform_resolver: None,
+            use_monolithic_push: true,
+            ..Default::default()
+        };
+        if let Ok(ca_file) = std::env::var("STRATA_OCI_TEST_CA") {
+            config.protocol = oci_client::client::ClientProtocol::Https;
+            config.tls_certs_only = vec![oci_client::client::Certificate {
+                encoding: oci_client::client::CertificateEncoding::Pem,
+                data: std::fs::read(ca_file).unwrap(),
+            }];
+        }
+        config
     };
-    if let Ok(ca_file) = std::env::var("STRATA_OCI_TEST_CA") {
-        config.protocol = oci_client::client::ClientProtocol::Https;
-        config.tls_certs_only = vec![oci_client::client::Certificate {
-            encoding: oci_client::client::CertificateEncoding::Pem,
-            data: std::fs::read(ca_file).unwrap(),
-        }];
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let client = Transport::new(config).unwrap();
+        let client = Transport::new(client_config()).unwrap();
         let auth = RegistryAuth::Anonymous;
         client
             .auth(&reference, &auth, RegistryOperation::Push)
@@ -61,18 +75,29 @@ fn ordinary_manifest_blob_roundtrip() {
             .push_manifest_raw(&reference, manifest.clone())
             .await
             .unwrap();
-        let (received, claimed) = client
-            .pull_manifest_raw(&reference, &auth, &[MANIFEST])
-            .await
-            .unwrap();
-        assert_eq!(received.as_ref(), manifest);
-        assert_eq!(
-            verify_manifest_digest(received.as_ref(), &claimed, Some(&id)).unwrap(),
-            id
-        );
-        let mut file = client.pull_blob(&reference, &layer).await.unwrap();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, payload);
+        let pool = ReadPool::default();
+        for _ in 0..if pooled { 2 } else { 1 } {
+            let pooled_reader;
+            let reader = if pooled {
+                pooled_reader =
+                    Transport::new_pooled(client_config(), &pool, "ordinary/artifact").unwrap();
+                &pooled_reader
+            } else {
+                &client
+            };
+            let (received, claimed) = reader
+                .pull_manifest_raw(&reference, &auth, &[MANIFEST])
+                .await
+                .unwrap();
+            assert_eq!(received.as_ref(), manifest);
+            assert_eq!(
+                verify_manifest_digest(received.as_ref(), &claimed, Some(&id)).unwrap(),
+                id
+            );
+            let mut file = reader.pull_blob(&reference, &layer).await.unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, payload);
+        }
     });
 }

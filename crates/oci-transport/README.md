@@ -18,3 +18,9 @@ admission. Strata retains those responsibilities. The pinned OCI client fork
 retains upstream authentication and adds the
 generic metadata/error fixes. This is a wrapper, not a replacement registry
 client. The standard reqwest transport enforces the application TLS policy.
+
+Native cache reads can use a store-owned read pool with a retained I/O runtime.
+This reuses only the standard HTTP client and only for exactly matching resolved
+explicit CA policy on Linux without ambient or configured proxies. Other
+configurations use fresh standard client construction. The upstream OCI client
+and credential resolution remain per operation; no metadata results are cached.

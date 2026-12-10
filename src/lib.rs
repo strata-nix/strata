@@ -7,7 +7,7 @@ pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
 pub use oci_transport::{FileIdentity, file_identity};
-use oci_transport::{Transport, spool};
+use oci_transport::{ReadPool, Transport, spool};
 use streaming::{NarProof, decoded_reader, encode};
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
@@ -23,7 +23,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -89,6 +89,14 @@ pub struct Registry {
 }
 impl Registry {
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
+        Self::new_read(value, settings, None)
+    }
+
+    fn new_read(
+        value: &str,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<Self> {
         let (protocol, rest) = value.split_once("://").context(
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
@@ -110,7 +118,12 @@ impl Registry {
             "registry authority was normalized unexpectedly"
         );
         let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-        let transport = transport::new(plaintext, settings)?;
+        let transport = if let Some(pool) = pool {
+            let scope = format!("{}/{}", reference.registry(), reference.repository());
+            transport::new_pooled(plaintext, settings, pool, &scope)?
+        } else {
+            transport::new(plaintext, settings)?
+        };
         Ok(Self {
             transport,
             reference,
@@ -534,24 +547,42 @@ pub async fn cache_put(
     Ok(())
 }
 pub async fn cache_has(repository: &str, settings: &TransportSettings, key: &str) -> Result<bool> {
+    cache_has_read(repository, settings, key, None).await
+}
+
+async fn cache_has_read(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    pool: Option<&ReadPool>,
+) -> Result<bool> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new(repository, settings)?;
+        let r = Registry::new_read(repository, settings, pool)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
         return Ok(r.transport.blob_exists(&r.reference, &d.digest).await?);
     }
-    match cache_get(repository, settings, key).await {
+    match cache_get_read(repository, settings, key, pool).await {
         Ok(_) => Ok(true),
         Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
 pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str) -> Result<File> {
+    cache_get_read(repository, settings, key, None).await
+}
+
+async fn cache_get_read(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    pool: Option<&ReadPool>,
+) -> Result<File> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new(repository, settings)?;
+        let r = Registry::new_read(repository, settings, pool)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
@@ -561,7 +592,7 @@ pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
     store_hash(hash)?;
-    let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
+    let r = Registry::new_read(&format!("{repository}:{hash}"), settings, pool)?;
     let (m, _) = r.manifest(CACHE, &[NARINFO]).await?;
     ensure_metadata_size(&m.config)?;
     let mut config = r.blob(&m.config).await.context(ExistingCacheArtifact)?;
@@ -853,6 +884,87 @@ pub unsafe extern "C" fn strata_source_get(
         Ok(())
     })
 }
+/// Owns the HTTP-only read pool and its I/O runtime for one native store.
+#[derive(Default)]
+pub struct CacheReadSession {
+    pool: ReadPool,
+    runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
+}
+impl CacheReadSession {
+    fn runtime(&self) -> Result<Arc<tokio::runtime::Runtime>> {
+        let mut slot = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("read session runtime unavailable"))?;
+        if slot.is_none() {
+            *slot = Some(Arc::new(runtime()?));
+        }
+        Ok(slot.as_ref().unwrap().clone())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
+    Box::into_raw(Box::new(CacheReadSession::default()))
+}
+
+/// # Safety
+/// Session must be null or owned by the caller and have no active operations.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_free(session: *mut CacheReadSession) {
+    if !session.is_null() {
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+/// # Safety
+/// Session and other input/output pointers remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_get(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    sink: Option<Sink>,
+    ctx: *mut c_void,
+    error: *mut *mut c_char,
+) -> c_int {
+    ffi(error, || {
+        let session = unsafe { session.as_ref() }.context("null read session")?;
+        let file = session.runtime()?.block_on(cache_get_read(
+            unsafe { input(repository)? },
+            &unsafe { transport_settings(settings)? },
+            unsafe { input(key)? },
+            Some(&session.pool),
+        ))?;
+        transfer(file, sink.context("null sink")?, ctx)
+    })
+}
+
+/// # Safety
+/// Session and other input/output pointers remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_has(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    let mut exists = false;
+    let result = ffi(error, || {
+        let session = unsafe { session.as_ref() }.context("null read session")?;
+        exists = session.runtime()?.block_on(cache_has_read(
+            unsafe { input(repository)? },
+            &unsafe { transport_settings(settings)? },
+            unsafe { input(key)? },
+            Some(&session.pool),
+        ))?;
+        Ok(())
+    });
+    if result == 0 && !exists { 1 } else { result }
+}
+
 /// # Safety
 /// Pointers must be valid C strings/output pointers for the duration of this call.
 #[unsafe(no_mangle)]
@@ -987,6 +1099,23 @@ mod tests {
     use super::*;
     use oci_transport::reader_identity;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn native_read_session_retains_one_runtime_across_callers() {
+        let session = CacheReadSession::default();
+        let first = session.runtime().unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let first = &first;
+                let session = &session;
+                scope.spawn(move || {
+                    let runtime = session.runtime().unwrap();
+                    assert!(Arc::ptr_eq(first, &runtime));
+                    assert_eq!(runtime.block_on(async { i }), i);
+                });
+            }
+        });
+    }
+
     #[test]
     fn registry_missing_envelopes_are_cache_misses() {
         use oci_client::errors::OciDistributionError;

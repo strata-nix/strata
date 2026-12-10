@@ -6,6 +6,7 @@ mod identity;
 mod streaming;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
+pub use http_transport::ReadPool;
 pub use identity::{
     FileIdentity, config_descriptor, digest, file_identity, reader_identity, spool,
     validate_descriptor, verify_manifest_digest,
@@ -35,6 +36,14 @@ impl Transport {
         // Configure the standard HTTP client before constructing OCI's transport.
         // Configuration errors are returned rather than falling back to defaults.
         let client = http_transport::new(config)?;
+        Ok(Self { client })
+    }
+
+    /// Reuse only a matching standard HTTP transport in an owned read session.
+    /// The OCI client itself is fresh for each call. The pool owner must keep
+    /// the same I/O runtime alive until all pooled reads have completed.
+    pub fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> Result<Self> {
+        let client = http_transport::new_pooled(config, pool, scope)?;
         Ok(Self { client })
     }
 

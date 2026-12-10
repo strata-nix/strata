@@ -282,6 +282,10 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
+#ifdef __linux__
+    std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
+        readSession{strata_cache_read_session_new(), strata_cache_read_session_free};
+#endif
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
         diskCache = NarInfoDiskCache::get(settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL});
@@ -336,9 +340,15 @@ struct OCIStore final : virtual BinaryCacheStore {
             return true;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
+#ifdef __linux__
+        auto result = strata_cache_read_session_has(
+            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            &transport.value, path.c_str(), &errorRaw);
+#else
         auto result = strata_cache_has(
             transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(), &errorRaw);
+#endif
         RustString error(errorRaw, strata_free);
         if (result == 0 || result == 1)
             return result == 0;
@@ -365,8 +375,8 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        auto result = strata_cache_get(
-            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+        auto result = strata_cache_read_session_get(
+            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
             Transfer::write, &transfer, &errorRaw);
         RustString error(errorRaw, strata_free);

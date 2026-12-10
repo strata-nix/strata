@@ -2,10 +2,19 @@
 use crate::TransportSettings;
 use anyhow::{Context, Result, ensure};
 use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
-use oci_transport::Transport;
+use oci_transport::{ReadPool, Transport};
 
 pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Transport> {
     Transport::new(client_config(plaintext, settings)?)
+}
+
+pub(crate) fn new_pooled(
+    plaintext: bool,
+    settings: &TransportSettings,
+    pool: &ReadPool,
+    scope: &str,
+) -> Result<Transport> {
+    Transport::new_pooled(client_config(plaintext, settings)?, pool, scope)
 }
 
 fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {

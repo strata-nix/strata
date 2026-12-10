@@ -21,6 +21,13 @@ typedef int (*strata_sink)(void *, const unsigned char *, size_t);
  * All input/output pointers must remain valid for the call. */
 int strata_source_get(const char *, const strata_transport_settings *settings, strata_sink, void *, char **resolved_digest, char **error);
 int strata_cache_get(const char *, const strata_transport_settings *settings, const char *, strata_sink, void *, char **error);
+/* Read session owns connection pool and runtime; only the HTTP transport is retained.
+ * The caller must free it after all synchronous read operations have returned. */
+typedef struct strata_cache_read_session strata_cache_read_session;
+strata_cache_read_session *strata_cache_read_session_new(void);
+void strata_cache_read_session_free(strata_cache_read_session *);
+int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
+int strata_cache_read_session_has(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, char **);
 /* Read source returns 0 with bytes read, 0 bytes for EOF, -1 on failure. */
 typedef int (*strata_read_source)(void *, unsigned char *, size_t, size_t *);
 int strata_cache_put(const char *, const strata_transport_settings *settings, const char *, strata_read_source, void *, size_t size_hint, char **error);
