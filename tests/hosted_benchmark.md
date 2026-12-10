@@ -28,8 +28,12 @@ phase 20 minutes (90 minutes total). A 95-minute global helper deadline finalize
 upload. The helper requires `$RUNNER_TEMP`, `/nix/store`, `/nix/var/nix`, `/tmp`
 and Nix's resolved `build-dir` (its existing parent if not created yet) to share
 a filesystem; otherwise it reports `unavailable` before realization.
-The hosted installer explicitly sets `build-dir` beneath `$RUNNER_TEMP`. Native
-Nix otherwise permits an empty global setting and uses its configured state
+The hosted installer explicitly sets `build-dir` to
+`/nix/var/nix/strata-hosted-nix-build`. A hosted step creates that directory with
+mode `0755`, so native build users can traverse its Nix-owned parent path without
+depending on runner-home permissions. Fixtures remain under disk-backed
+`$RUNNER_TEMP`, and the helper still requires both paths to share a filesystem.
+Native Nix otherwise permits an empty global setting and uses its configured state
 directory's `builds` subdirectory, with the daemon's setting applying to daemon
 builds ([Nix 2.36 local-store documentation](https://nix.dev/manual/nix/2.36/store/types/local-store#opt-build-dir)).
 An unexpectedly empty setting is recorded as unavailable rather than treated as

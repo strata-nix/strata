@@ -51,7 +51,10 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           extra_nix_config: |
-            build-dir = ${{ runner.temp }}/strata-hosted-nix-build
+            build-dir = /nix/var/nix/strata-hosted-nix-build
+      - name: Prepare traversable hosted Nix build directory
+        if: steps.scope.outputs.run == 'true'
+        run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         if: steps.scope.outputs.run == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
