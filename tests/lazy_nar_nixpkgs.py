@@ -92,6 +92,7 @@ def main():
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--variant", choices=("upstream", "determinate"), required=True)
     parser.add_argument("--trials", type=int)
+    parser.add_argument("--profile-probe", type=Path)
     args = parser.parse_args()
     if args.trials is None:
         args.trials = 5 if args.variant == "determinate" else 4
@@ -132,6 +133,12 @@ def main():
                                 "harness_sha256": digest(__file__), "flake_lock_sha256": digest(lock_path),
                                 "helper_sha256": {name: digest(Path(__file__).with_name(name)) for name in
                                                   ("lazy_nar.py", "benchmark.py")}}
+        if args.profile_probe is not None:
+            from lazy_nar_profile import profile_warm
+
+            report["identities"]["profile_probe_sha256"] = digest(args.profile_probe)
+            report["identities"]["profile_harness_sha256"] = digest(Path(__file__).with_name("lazy_nar_profile.py"))
+            report["warm_profiles"] = {}
         assert report["identities"]["plugins"]["eager"] != report["identities"]["plugins"]["lazy"]
         source_hash = run(["nix", "hash", "path", "--sri", str(source)], env, receipts)[0]
         assert source_hash == locked["narHash"], "host source does not match the repository's locked nixpkgs"
@@ -268,6 +275,17 @@ http:
                                              "root_materialized": physical.exists(), "store": allocation(directory),
                                              "fetch_cache": disk_usage(directory / "cache")})
                     # Validate lazy Git's full hash only after both timed phases.
+                    if args.profile_probe is not None and trial == args.trials - 1:
+                        def network_snapshot():
+                            return (meter.cursor(), tar_meter.cursor(),
+                                    (root / "git-daemon.log").read_text().count("Connection from"))
+
+                        report["warm_profiles"][route] = profile_warm(
+                            directory, current, fetched, expression, expected, source_hash,
+                            network_snapshot, root / "profiles" / route,
+                            probe=args.profile_probe if route == "oci-lazy" else None)
+                        if route == "oci-lazy":
+                            assert not physical.exists(), "warm diagnostics materialized the source root"
                     hash_expression = "(" + fetched + ").narHash"
                     checked = run(["nix", "eval", "--option", "pure-eval", "true", "--raw", "--store", store_uri(directory),
                                    "--expr", hash_expression], current, receipts)[0]

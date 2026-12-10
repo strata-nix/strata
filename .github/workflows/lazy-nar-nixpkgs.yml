@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/lazy-nar-nixpkgs.yml
       - tests/lazy_nar_nixpkgs.py
+      - tests/lazy_nar_profile.py
+      - tests/lazy_nar_phase_probe.cc
+      - tests/lazy_nar_phase_probe.nix
       - tests/lazy_nar.py
       - tests/benchmark.py
       - flake.nix
@@ -51,6 +54,8 @@ jobs:
           for attr in "plugin-$VARIANT" "plugin-$VARIANT-lazy-nar" "nix-$VARIANT" strata portable-tools; do
             nix build --no-update-lock-file --out-link "$deps/$attr" ".#$attr"
           done
+          nix build --impure --no-update-lock-file --out-link "$deps/phase-probe" \
+            --expr "(import ./tests/lazy_nar_phase_probe.nix { variant = \"$VARIANT\"; })"
           revision=$(python3 -c 'import json; lock=json.load(open("flake.lock")); print(lock["nodes"][lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]]["locked"]["rev"])')
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           git_fixture=$RUNNER_TEMP/nixpkgs-fixture.git
@@ -64,7 +69,8 @@ jobs:
             --source-git "$git_fixture" \
             --root "$RUNNER_TEMP/lazy-nar-nixpkgs" --variant "$VARIANT" \
             --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
-            --eager "$deps/plugin-$VARIANT" --lazy "$deps/plugin-$VARIANT-lazy-nar"
+            --eager "$deps/plugin-$VARIANT" --lazy "$deps/plugin-$VARIANT-lazy-nar" \
+            --profile-probe "$deps/phase-probe/bin/strata-lazy-nar-phase-probe"
       - name: Retain measurements
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
