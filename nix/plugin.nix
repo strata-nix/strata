@@ -8,9 +8,10 @@
   nix,
   transport,
   variant,
+  lazyNar ? false,
 }:
 stdenv.mkDerivation {
-  pname = "strata-nix-${variant}";
+  pname = "strata-nix-${variant}${lib.optionalString lazyNar "-lazy-nar"}";
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../.;
@@ -30,6 +31,7 @@ stdenv.mkDerivation {
       if stdenv.hostPlatform.isDarwin then "-dynamiclib -undefined dynamic_lookup" else "-shared"
     } -fPIC -O2 -Wall -Wextra \
       ${lib.optionalString (variant == "determinate") "-DSTRATA_DETERMINATE"} \
+      ${lib.optionalString lazyNar "-DSTRATA_LAZY_NAR"} \
       -DSTRATA_NIX_VERSION='"${if variant == "determinate" then "2.35.6" else nix.version}"' \
       $(pkg-config --cflags nix-store nix-fetchers) -I${transport}/include \
       plugin/strata.cc ${transport}/lib/libstrata.a \

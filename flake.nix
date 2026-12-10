@@ -110,6 +110,8 @@
                 ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
             };
             inherit (checks) plugin-upstream plugin-determinate;
+            plugin-upstream-lazy-nar = packages.upstream.override { lazyNar = true; };
+            plugin-determinate-lazy-nar = packages.determinate.override { lazyNar = true; };
             nix-upstream = inputs.nix-upstream.packages.${system}.nix;
             nix-determinate = inputs.nix-determinate.packages.${system}.nix;
           };

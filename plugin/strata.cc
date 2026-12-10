@@ -12,6 +12,11 @@
 #include "nix/util/file-system.hh"
 #include "nix/util/source-accessor.hh"
 
+#ifdef STRATA_LAZY_NAR
+#include "nix/store/local-fs-store.hh"
+#include "nix/util/nar-accessor.hh"
+#endif
+
 #include <exception>
 #include <fcntl.h>
 #include <memory>
@@ -182,14 +187,11 @@ struct OCIInputScheme final : InputScheme {
         auto cacheKey = [](const std::string & ref) {
             return Cache::Key{"strata-oci-source-v1", {{"url", ref}}};
         };
-        auto finish = [&](const StorePath & path) {
-            store.addTempRoot(path);
-            auto hash = store.queryPathInfo(path)->narHash;
+        auto finishAccessor = [&](ref<SourceAccessor> accessor, const Hash & hash) {
             if (auto expected = original.getNarHash(); expected && *expected != hash)
                 throw Error("OCI source NAR hash does not match the locked narHash");
             auto narHash = hash.to_string(HashFormat::SRI, true);
             input.attrs["narHash"] = narHash;
-            auto accessor = store.requireStoreObjectAccessor(path);
             accessor->fingerprint = "strata-oci:" + reference;
             settings.getCache()->upsert(
                 makeSourcePathToHashCacheKey(
@@ -197,9 +199,55 @@ struct OCIInputScheme final : InputScheme {
                 {{"hash", narHash}});
             return std::make_pair(accessor, input);
         };
+        auto finish = [&](const StorePath & path) {
+            store.addTempRoot(path);
+            return finishAccessor(store.requireStoreObjectAccessor(path), store.queryPathInfo(path)->narHash);
+        };
         if (pinned(reference))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
                 return finish(cached->storePath);
+
+#ifdef STRATA_LAZY_NAR
+        // A native flat store object retains the verified NAR for GC-aware,
+        // offline reuse. Other stores keep the ordinary eager source path.
+        auto localStore = dynamic_cast<LocalFSStore *>(&store);
+        auto narCacheKey = [](const std::string & ref) {
+            return Cache::Key{"strata-oci-source-nar-v1", {{"url", ref}}};
+        };
+        auto finishNar = [&](const StorePath & path) {
+            store.addTempRoot(path);
+            auto info = store.queryPathInfo(path);
+            if (!info->ca || info->ca->method != ContentAddressMethod::Raw::Flat
+                || info->ca->hash.algo != HashAlgorithm::SHA256)
+                throw Error("OCI source backing object is not a native SHA-256 flat object");
+            auto physical = store.requireStoreObjectAccessor(path)->getPhysicalPath(CanonPath::root);
+            if (!physical)
+                throw Error("OCI source backing object has no local physical path");
+            AutoCloseFD narFd(open(physical->c_str(), O_RDONLY | O_CLOEXEC));
+            if (!narFd)
+                throw SysError("opening OCI source backing NAR");
+            FdSource narSource(narFd.get());
+            auto listing = parseNarListing(narSource);
+            try {
+                char trailing;
+                if (narSource.read(&trailing, 1) != 0)
+                    throw Error("OCI source contains trailing bytes after its NAR");
+            } catch (EndOfFile &) {
+            }
+            auto accessor = makeLazyNarAccessor(std::move(listing), seekableGetNarBytes(*physical));
+            // Verify native tree identity, including the effective case-hack
+            // interpretation, before admitting a source-path hash cache entry.
+            // The backing object's narHash describes a wrapper regular file;
+            // its flat content address is the hash of the original NAR bytes.
+            auto hash = accessor->hashPath(CanonPath::root);
+            if (hash != info->ca->hash)
+                throw Error("OCI source NAR bytes do not match their native tree serialization");
+            return finishAccessor(accessor, hash);
+        };
+        if (localStore && pinned(reference))
+            if (auto cached = settings.getCache()->lookupStorePath(narCacheKey(reference), store))
+                return finishNar(cached->storePath);
+#endif
 
         // Spool the verified transport to disk, keeping whole NARs out of memory.
         // Native Nix owns decoding, content addressing and the store object lifetime.
@@ -237,6 +285,15 @@ struct OCIInputScheme final : InputScheme {
         if (lseek(fd.get(), 0, SEEK_SET) == -1)
             throw SysError("rewinding OCI source spool");
         FdSource source(fd.get());
+#ifdef STRATA_LAZY_NAR
+        if (localStore) {
+            auto narPath = store.addToStoreFromDump(
+                source, "strata-source-nar", FileSerialisationMethod::Flat, ContentAddressMethod::Raw::Flat);
+            auto output = finishNar(narPath);
+            settings.getCache()->upsert(narCacheKey(reference), store, output.second.attrs, narPath);
+            return output;
+        }
+#endif
         auto storePath = store.addToStoreFromDump(source, "source");
         auto output = finish(storePath);
         settings.getCache()->upsert(cacheKey(reference), store, output.second.attrs, storePath);
