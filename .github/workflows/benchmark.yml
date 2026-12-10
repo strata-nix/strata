@@ -1,0 +1,70 @@
+name: Hosted cache benchmark
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/benchmark.yml
+      - tests/hosted_benchmark.py
+permissions:
+  contents: read
+concurrency:
+  group: hosted-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check this event changed benchmark control files
+        id: scope
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, re, subprocess
+          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          run = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          if not run:
+              previous = event.get("before") if event.get("action") == "synchronize" else event.get("pull_request", {}).get("base", {}).get("sha") if event.get("action") == "opened" else None
+              if previous and re.fullmatch(r"[0-9a-f]{40}", previous):
+                  available = subprocess.run(["git", "cat-file", "-e", previous + "^{commit}"], capture_output=True).returncode == 0
+                  if available:
+                      changed = subprocess.check_output(["git", "diff", "--name-only", previous, "HEAD"], text=True).splitlines()
+                      run = bool(set(changed) & {".github/workflows/benchmark.yml", "tests/hosted_benchmark.py"})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("run=" + str(run).lower() + "\n")
+          if not run:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write("Hosted benchmark skipped: this event does not establish a change to its control files. Use manual dispatch for an intentional rerun.\n")
+          PYTHON
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: steps.scope.outputs.run == 'true'
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            build-dir = ${{ runner.temp }}/strata-hosted-nix-build
+      - name: Enable hosted test namespaces
+        if: steps.scope.outputs.run == 'true'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Compare native narinfo cache behavior within resource limits
+        if: steps.scope.outputs.run == 'true'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
+      - name: Retain bounded benchmark receipts
+        if: always() && steps.scope.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hosted-benchmark-${{ matrix.variant }}
+          path: ${{ runner.temp }}/strata-hosted-results-${{ matrix.variant }}/
+          if-no-files-found: warn
+          retention-days: 7

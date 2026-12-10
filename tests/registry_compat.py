@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -162,6 +163,14 @@ def main(args):
                 remote = json.loads(run("nix", "path-info", "--store", uri + "-cache", "--json", "--json-format", "1", path))[path]
                 for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
                     assert remote[field] == expected[field], field
+                metadata_cache = None
+                if mode == "basic":
+                    metadata_receipt = root / "basic-metadata-cache.json"
+                    run(sys.executable, str(Path(__file__).with_name("metadata_cache.py")),
+                        "--registry", f"http://127.0.0.1:{port}", "--repository", mode + "-cache",
+                        "--store-path", path, "--receipt", str(metadata_receipt))
+                    metadata_cache = json.loads(metadata_receipt.read_text())
+                    assert metadata_cache["result"] == "PASS" and len(metadata_cache["checks"]) == 4
                 consumer = root / (mode + "-consumer")
                 for name in ("home", "conf", "tmp", "log"):
                     (consumer / name).mkdir(parents=True, exist_ok=True)
@@ -180,7 +189,7 @@ def main(args):
                 run(*sandbox, "nix", "store", "verify", "--sigs-needed", "1", path)
                 rows.append({"mechanism": mode, "source_reference": reference, "source_nar_sha256": digest(root / "expected.nar"),
                              "cache_path": path, "cache_metadata": remote, "input_addressed_signed_fixture": True, "fresh_consumer_absent_initially": True,
-                             "native_content_signature_verify": "PASS"})
+                             "native_content_signature_verify": "PASS", "native_metadata_cache": metadata_cache})
         finally:
             registry.terminate()
             registry.wait()
@@ -195,6 +204,8 @@ def main(args):
     receipt = {"result": "PASS", "variant": args.variant, "nix_version": run("nix", "--version"),
                "plugin_sha256": digest(args.plugin + "/lib/strata/libstrata-nix.so"), "strata_sha256": digest(args.strata + "/bin/strata"),
                "script_sha256": digest(__file__), "mechanisms": rows,
+               "metadata_cache_script_sha256": digest(Path(__file__).with_name("metadata_cache.py")),
+               "metadata_meter_script_sha256": digest(Path(__file__).with_name("benchmark.py")),
                "distribution_version": run(args.tools + "/bin/registry", "--version"),
                "distribution_sha256": digest(args.tools + "/bin/registry"),
                "openssl_version": run(args.openssl, "version"), "openssl_sha256": digest(args.openssl),

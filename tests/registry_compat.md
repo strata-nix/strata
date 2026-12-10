@@ -9,6 +9,16 @@ mechanism. The cache fixture is a native input-addressed derivation output
 fixture paths start absent, native metadata must match the publisher, and `nix store verify --sigs-needed 1` checks signatures and content.
 The namespace has only loopback networking.
 
+The Basic-auth flow also runs `metadata_cache.py` against the already-published
+signed fixture while its registry remains live. It checks first lookup,
+separate-process warm reuse with zero requests, native positive-TTL-zero refresh,
+and repository isolation with identical metadata. This reuses the tiny fixture
+and producer; it creates no additional store or payload. The wrapper copies the
+regression and its shared `benchmark.py` meter alongside the registry script.
+Its four sanitized check records and both script hashes are embedded in the
+existing `work/receipts.json`, so the current CI receipt upload captures them
+even when the separate full benchmark reports insufficient runner capacity.
+
 The fixture runs two Distribution servers:
 
 - Basic authentication uses Distribution's native bcrypt `htpasswd` provider.

@@ -23,7 +23,8 @@ plugin=${selected[1]}
 strata=${selected[2]}
 tools=${selected[3]}
 seed=${selected[4]}
-cp "$(dirname -- "${BASH_SOURCE[0]}")/registry_compat.py" "$root/work/registry_compat.py"
+script_dir=$(dirname -- "${BASH_SOURCE[0]}")
+cp "$script_dir/registry_compat.py" "$script_dir/metadata_cache.py" "$script_dir/benchmark.py" "$root/work/"
 launcher=${STRATA_REGISTRY_BWRAP:-$(command -v bwrap)}
 producer_store=${STRATA_REGISTRY_PRODUCER_STORE:-$root/producer-store}
 if [[ -n ${STRATA_REGISTRY_PRODUCER_STORE:-} ]]; then
