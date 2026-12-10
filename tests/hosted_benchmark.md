@@ -1,10 +1,19 @@
-# Hosted metadata-cache comparison
+# Hosted transport comparison
 
 The separate `Hosted cache benchmark` workflow compares immutable commits
-`24910ba48213f3a0dd9e7b992312c18f51855abd` and
-`0a0d51b2a32200ea1ba4fac8265b0bb106b57f01`. This pair changes only native narinfo
-cache initialization and its documentation/test. Runtime, CLI, transport, package
-recipes, lock and existing benchmark scripts are identical.
+`19fe133b1e9c5c3fe21f6869543950ff033355df` and
+`3fe8391d8bb3528eb15a4790909aae7523e85e5d`. The product change removes a redundant
+encoded-blob spool reread after the pinned OCI client has verified its digest;
+completed-file size checking and rewind remain. The reviewed Rust source blob is
+checked explicitly. The only other differences are the corrected meter and its
+documentation/regression test. Runtime, SDKs, dependencies, package recipes and
+lock are identical; the plugin and CLI must have distinct binary hashes.
+Both phases use copies of the controller checkout's same `benchmark.sh` and
+`benchmark.py`, saved before either product checkout. Receipts require exact
+phase commits, an empty checkout diff, `http11-keepalive-v1`, and matching meter
+hashes. `result.json` records both product paths/hashes and the controller/meter
+identity. Check the candidate binary hashes against the exact product CI receipts
+before treating the measurements as qualification.
 The input manifest projects only `rev` and `narHash` into a plain pin object,
 avoiding Nix's `outPath` coercion when serializing the complete source-info value.
 
@@ -57,7 +66,8 @@ If capacity is insufficient, `result.json` and the job summary say `unavailable`
 that successful bookkeeping result does not qualify the benchmark. Other command
 or assertion failures fail the job. The helper never shrinks the fixture or trial
 count to obtain a pass. Compare `passed` results only after checking input/script
-identity, equal initially absent path sets, and all native verification results.
+identity, equal initially absent and preseeded dependency sets, equal per-row
+results/raw missing bytes, and all native verification results.
 
 The workflow runs when its own workflow/helper changes in a same-repository PR,
 or by manual dispatch after registration. A cheap gate before Nix installation
@@ -70,6 +80,9 @@ forward event deltas containing benchmark controls; the initial routing change
 has an exact previous-commit exception. Unknown history and other changes run
 full CI. This is resource routing and supplies no product, merge or security
 qualification.
-Runner measurements use disk-backed loopback replay and the existing Python
-connection-closing meter; absolute times should not be compared with earlier
-Tempest tmpfs results. All limits in `tests/benchmark.md` still apply.
+A gated stdlib meter regression test runs on the hosted runner before Nix
+installation. Runner measurements use disk-backed loopback replay and the same
+HTTP/1.1 keepalive meter in both phases. Connection IDs/counts describe observed
+reuse; the controller does not assert that OCI pooling exists. Absolute times
+must not be compared with previous connection-closing-meter or Tempest tmpfs
+results. All limits in `tests/benchmark.md` still apply.

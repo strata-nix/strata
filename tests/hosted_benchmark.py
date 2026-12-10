@@ -1,7 +1,7 @@
-"""Hosted-only, capacity-gated comparison of two immutable metadata-cache commits.
+"""Hosted-only, capacity-gated comparison of two immutable transport commits.
 
-Invoke only in GitHub Actions. Existing benchmark scripts remain unchanged; all
-fixture writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
+Invoke only in GitHub Actions. Both phases use the controller's identical
+keepalive meter; all fixture writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
 """
 import hashlib
 import json
@@ -15,8 +15,8 @@ import sys
 import tempfile
 import time
 
-BASE = "24910ba48213f3a0dd9e7b992312c18f51855abd"
-CANDIDATE = "0a0d51b2a32200ea1ba4fac8265b0bb106b57f01"
+BASE = "19fe133b1e9c5c3fe21f6869543950ff033355df"
+CANDIDATE = "3fe8391d8bb3528eb15a4790909aae7523e85e5d"
 GIB = 1024 ** 3
 
 
@@ -88,6 +88,16 @@ def main():
               Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")), "unknown"),
               "filesystem": filesystem, "runner": {key: os.environ.get(key) for key in
               ("RUNNER_ARCH", "RUNNER_OS", "ImageOS", "ImageVersion")}, "resource_samples": []}
+    # Snapshot one controller meter before changing the product checkout.
+    harness = owned / "harness"
+    harness.mkdir()
+    harness_hashes = {}
+    for name in ("benchmark.sh", "benchmark.py"):
+        data = (repo / "tests" / name).read_bytes()
+        (harness / name).write_bytes(data)
+        harness_hashes[name] = hashlib.sha256(data).hexdigest()
+    status["harness_sha256"] = harness_hashes
+    status["phase_identities"] = {}
     phases = []
     def deadline(_signum, _frame):
         raise Unavailable("Hosted helper exceeded its 95-minute global deadline")
@@ -109,9 +119,13 @@ def main():
         status["filesystem_devices"] = devices
         if len(set(devices.values())) != 1:
             raise Unavailable("RUNNER_TEMP, Nix store/state and configured build scratch must share one filesystem")
-        # This is the cache-only pair: transport, CLI, SDKs, workloads and meter match.
-        assert not read_command("git", "diff", BASE, CANDIDATE, "--", "flake.nix", "flake.lock", "nix", "src",
-                                "tests/benchmark.sh", "tests/benchmark.py")
+        # Only the reviewed Rust spool change and meter/docs differ in this pair.
+        changed = set(read_command("git", "diff", "--no-renames", "--name-only", BASE, CANDIDATE).splitlines())
+        assert changed == {"src/lib.rs", "tests/benchmark.py", "tests/benchmark.md",
+                           "tests/benchmark_meter_test.py"}, changed
+        assert read_command("git", "rev-parse", CANDIDATE + ":src/lib.rs") == "6ac4cca9e23e6246e01794c943a10eadbc1f760b"
+        assert not read_command("git", "diff", BASE, CANDIDATE, "--", "flake.nix", "flake.lock", "nix",
+                                "Cargo.toml", "Cargo.lock", "tests/benchmark.sh")
         for label, commit in (("baseline", BASE), ("candidate", CANDIDATE)):
             state = snapshot(runner_temp)
             status["resource_samples"].append({"phase": label + "-prepare", **state})
@@ -168,7 +182,7 @@ def main():
             env = dict(os.environ, TMPDIR=str(owned), STRATA_BENCH_ROOT=str(phase_root),
                        STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal")
             try:
-                command(["bash", "tests/benchmark.sh", variant, "3"], runner_temp, seconds=1200, env=env)
+                command(["bash", str(harness / "benchmark.sh"), variant, "3"], runner_temp, seconds=1200, env=env)
             finally:
                 runs = list(phase_root.glob(variant + ".*"))
                 if len(runs) == 1:
@@ -180,25 +194,35 @@ def main():
             metadata = json.loads((phase_results / "metadata.json").read_text())
             rows = json.loads((phase_results / "measurements.json").read_text())
             assert len(rows) == 30 and metadata["trials"] == 3
+            assert metadata["base_commit"] == commit
+            assert metadata["candidate_diff_sha256"] == hashlib.sha256(b"").hexdigest()
+            assert metadata["meter_protocol"] == "http11-keepalive-v1"
+            assert metadata["benchmark_script_sha256"] == harness_hashes["benchmark.py"]
+            assert metadata["benchmark_launcher_sha256"] == harness_hashes["benchmark.sh"]
+            status["phase_identities"][label] = {"commit": commit, "plugin": inputs["plugin"],
+                "strata": inputs["strata"], "plugin_sha256": metadata["plugin_sha256"],
+                "strata_sha256": metadata["strata_sha256"]}
             phases.append((inputs, metadata, rows))
             # Remove only this helper's own phase, after receipt extraction.
             for directory, _, _ in os.walk(phase_root):
                 Path(directory).chmod(0o700)
             shutil.rmtree(phase_root)
         before, after = phases
-        for key in ("runtime", "strata", "tools", "source", "output", "pin", "package"):
+        for key in ("runtime", "tools", "source", "output", "pin", "package"):
             assert before[0][key] == after[0][key], key
-        for key in ("nix_version", "strata_sha256", "pin", "source", "package_output", "benchmark_script_sha256",
+        for key in ("nix_version", "pin", "source", "package_output", "meter_protocol", "benchmark_script_sha256",
                     "benchmark_launcher_sha256", "http_cache_encoded_bytes", "oci_cache_layer_bytes"):
             assert before[1][key] == after[1][key], key
         assert before[1]["plugin_sha256"] != after[1]["plugin_sha256"], "Expected distinct baseline/candidate plugins"
+        assert before[1]["strata_sha256"] != after[1]["strata_sha256"], "Expected distinct baseline/candidate CLIs"
         assert before[1]["native_paths"].keys() == after[1]["native_paths"].keys()
         for path, info in before[1]["native_paths"].items():
             for field in ("narHash", "narSize", "references", "deriver", "ca"):
                 assert info[field] == after[1]["native_paths"][path][field], (path, field)
-        assert [(row["trial"], row["workload"], row["route"], row["temperature"], row["initially_absent_paths"])
-                for row in before[2]] == [(row["trial"], row["workload"], row["route"], row["temperature"],
-                                          row["initially_absent_paths"]) for row in after[2]]
+        matched_fields = ("trial", "workload", "route", "temperature", "initially_absent_paths",
+                          "preseeded_dependency_paths", "initially_missing_raw_nar_bytes", "result")
+        assert [tuple(row[key] for key in matched_fields) for row in before[2]] == [
+            tuple(row[key] for key in matched_fields) for row in after[2]], "Workload/results differ"
         status["status"] = "passed"
         status["measurements"] = 60
     except Unavailable as error:

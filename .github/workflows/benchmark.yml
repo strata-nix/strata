@@ -46,6 +46,9 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                   summary.write("Hosted benchmark skipped: this event does not establish a change to its control files. Use manual dispatch for an intentional rerun.\n")
           PYTHON
+      - name: Check keepalive meter framing and connection receipts
+        if: steps.scope.outputs.run == 'true'
+        run: python3 -B tests/benchmark_meter_test.py
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         if: steps.scope.outputs.run == 'true'
         with:
@@ -66,7 +69,7 @@ jobs:
       - name: Enable hosted test namespaces
         if: steps.scope.outputs.run == 'true'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Compare native narinfo cache behavior within resource limits
+      - name: Compare verified transport behavior within resource limits
         if: steps.scope.outputs.run == 'true'
         env:
           TMPDIR: ${{ runner.temp }}
