@@ -86,6 +86,8 @@ inputs.source = {
 
 Publish dependencies before the root and retain the original lock edges, including `follows`. All declared OCI inputs must already exist at the registry. Strata does not rewrite arbitrary Git flakes or discover undeclared builder downloads. Optional `rev`, `revCount`, and `lastModified` source attributes preserve evaluation-visible metadata when supplied explicitly.
 
+The default `plugin-upstream` and `plugin-determinate` packages use eager source materialization. The opt-in `plugin-upstream-lazy-nar` and `plugin-determinate-lazy-nar` packages retain a verified complete NAR in a local native store and expose its source accessor without immediately materializing the tree. Native archive remains the way to materialize the graph. Other store types use eager materialization; the same artifact format and integrity checks apply.
+
 Verified immutable source mappings use Nix's fetcher cache and remain reusable while their store objects exist. Hydrate the complete graph with `nix flake archive`, retain its store paths with normal Nix GC roots, and verify your intended offline workflow before disconnecting. After GC removes a source, its digest alone cannot reconstruct it offline.
 
 ## Publish native package closures

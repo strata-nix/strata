@@ -51,6 +51,10 @@ jobs:
           version: v3.1.0
           upstream-cache-filter: true
       - run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr }}"
+      - name: Build and load the opt-in lazy plugin on Darwin
+        if: matrix.os == 'macos-15' && (matrix.attr == 'checks.aarch64-darwin."plugin-upstream"' || matrix.attr == 'checks.aarch64-darwin."plugin-determinate"')
+        run: |
+          nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr == 'checks.aarch64-darwin."plugin-upstream"' && 'plugin-upstream-lazy-nar' || 'plugin-determinate-lazy-nar' }}"
   functional:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -163,3 +167,49 @@ jobs:
             ${{ runner.temp }}/strata-portable.*/registry.log
           if-no-files-found: warn
           retention-days: 7
+  source-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      - name: Build paired plugins and exercise ordinary source CLI
+        env:
+          VARIANT: ${{ matrix.variant }}
+          TMPDIR: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps=$RUNNER_TEMP/integration-source-deps
+          mkdir -p "$deps"
+          for attr in "plugin-$VARIANT" "plugin-$VARIANT-lazy-nar" "nix-$VARIANT" strata portable-tools; do
+            nix build --no-update-lock-file --out-link "$deps/$attr" "path:.#$attr"
+          done
+          "$deps/portable-tools/bin/python3" -B tests/integration_source_smoke.py \
+            --root "$RUNNER_TEMP/integration-source-smoke" --variant "$VARIANT" \
+            --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
+            --eager "$deps/plugin-$VARIANT" --lazy "$deps/plugin-$VARIANT-lazy-nar"
+      - name: Retain eager and lazy source CLI receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-source-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/integration-source-smoke/result.json
+            ${{ runner.temp }}/integration-source-smoke/registry.log
+          if-no-files-found: warn
+          retention-days: 14
