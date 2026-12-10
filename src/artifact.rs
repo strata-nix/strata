@@ -1,9 +1,10 @@
 //! Strata's OCI artifact format; no registry I/O.
 use anyhow::{Result, bail, ensure};
 use oci_client::manifest::{OciDescriptor, OciImageManifest};
-use sha2::{Digest, Sha256};
+use oci_transport::verify_manifest_digest;
+pub use oci_transport::{MANIFEST, digest};
+pub(crate) use oci_transport::{config_descriptor, validate_descriptor};
 
-pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const SOURCE: &str = "application/vnd.strata.source.v1";
 pub const SOURCE_CONFIG: &str = "application/vnd.strata.source.config.v1+json";
 pub const SOURCE_CONFIG_V2: &str = "application/vnd.strata.source.config.v2+json";
@@ -42,23 +43,6 @@ impl Compression {
         }
     }
 }
-pub fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
-
-pub(crate) fn validate_descriptor(d: &OciDescriptor, unknown_size: bool) -> Result<()> {
-    let hex = d.digest.strip_prefix("sha256:").unwrap_or("");
-    ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            && (d.size >= 0 || (unknown_size && d.size == -1)),
-        "unsupported OCI blob descriptor"
-    );
-    Ok(())
-}
-
 pub(crate) fn decode_manifest(
     bytes: &[u8],
     claimed: &str,
@@ -66,14 +50,7 @@ pub(crate) fn decode_manifest(
     kind: &str,
     configs: &[&str],
 ) -> Result<(OciImageManifest, String)> {
-    let actual = digest(bytes);
-    ensure!(
-        actual == claimed,
-        "manifest digest does not match received bytes"
-    );
-    if let Some(pin) = pin {
-        ensure!(pin == actual, "manifest does not match pinned digest");
-    }
+    let actual = verify_manifest_digest(bytes, claimed, pin)?;
     let m: OciImageManifest = serde_json::from_slice(bytes)?;
     ensure!(
         m.schema_version == 2 && m.media_type.as_deref() == Some(MANIFEST),
@@ -88,15 +65,6 @@ pub(crate) fn decode_manifest(
     validate_descriptor(&m.layers[0], false)?;
     Compression::from_media_type(&m.layers[0].media_type)?;
     Ok((m, actual))
-}
-
-pub(crate) fn config_descriptor(config_type: &str, config: &[u8]) -> Result<OciDescriptor> {
-    Ok(OciDescriptor {
-        media_type: config_type.into(),
-        digest: digest(config),
-        size: config.len().try_into()?,
-        ..Default::default()
-    })
 }
 
 pub(crate) fn encode_manifest(

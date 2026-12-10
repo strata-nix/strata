@@ -6,9 +6,9 @@ mod transport;
 pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
-pub use streaming::{FileIdentity, file_identity};
-use streaming::{NarProof, decoded_reader, encode, spool};
-use transport::Transport;
+pub use oci_transport::{FileIdentity, file_identity};
+use oci_transport::{Transport, spool};
+use streaming::{NarProof, decoded_reader, encode};
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
@@ -110,7 +110,7 @@ impl Registry {
             "registry authority was normalized unexpectedly"
         );
         let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-        let transport = Transport::new(plaintext, settings)?;
+        let transport = transport::new(plaintext, settings)?;
         Ok(Self {
             transport,
             reference,
@@ -985,8 +985,8 @@ pub unsafe extern "C" fn strata_free(p: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oci_transport::reader_identity;
     use sha2::{Digest, Sha256};
-    use streaming::reader_identity;
     #[test]
     fn registry_missing_envelopes_are_cache_misses() {
         use oci_client::errors::OciDistributionError;
@@ -1273,7 +1273,7 @@ mod tests {
             RegistryOperation::Push,
         ))
         .unwrap();
-        let descriptor = expected.descriptor(Compression::None).unwrap();
+        let descriptor = expected.descriptor(Compression::None.media_type()).unwrap();
         rt.block_on(registry.upload_blob(File::open(path).unwrap(), &descriptor))
             .unwrap();
         let reference = rt

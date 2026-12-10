@@ -1,0 +1,109 @@
+//! Generic SHA-256 content identity, OCI descriptors and file spools.
+use anyhow::{Result, ensure};
+use base64::Engine;
+use oci_client::manifest::OciDescriptor;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+};
+
+pub fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+pub fn validate_descriptor(d: &OciDescriptor, unknown_size: bool) -> Result<()> {
+    let hex = d.digest.strip_prefix("sha256:").unwrap_or("");
+    ensure!(
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && (d.size >= 0 || (unknown_size && d.size == -1)),
+        "unsupported OCI blob descriptor"
+    );
+    Ok(())
+}
+
+/// Validate the received manifest identity before interpreting its artifact payload.
+pub fn verify_manifest_digest(bytes: &[u8], claimed: &str, pin: Option<&str>) -> Result<String> {
+    let actual = digest(bytes);
+    ensure!(
+        actual == claimed,
+        "manifest digest does not match received bytes"
+    );
+    if let Some(pin) = pin {
+        ensure!(pin == actual, "manifest does not match pinned digest");
+    }
+    Ok(actual)
+}
+
+pub fn config_descriptor(config_type: &str, config: &[u8]) -> Result<OciDescriptor> {
+    Ok(OciDescriptor {
+        media_type: config_type.into(),
+        digest: digest(config),
+        size: config.len().try_into()?,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub hash: [u8; 32],
+    pub size: u64,
+}
+impl FileIdentity {
+    pub fn digest(&self) -> String {
+        format!(
+            "sha256:{}",
+            self.hash
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+    pub fn sri(&self) -> String {
+        format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(self.hash)
+        )
+    }
+    pub fn descriptor(&self, media_type: &str) -> Result<OciDescriptor> {
+        Ok(OciDescriptor {
+            media_type: media_type.into(),
+            digest: self.digest(),
+            size: self.size.try_into()?,
+            ..Default::default()
+        })
+    }
+}
+struct HashWriter<'a>(&'a mut Sha256);
+impl Write for HashWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
+    let mut hash = Sha256::new();
+    let size = std::io::copy(reader, &mut HashWriter(&mut hash))?;
+    Ok(FileIdentity {
+        hash: hash.finalize().into(),
+        size,
+    })
+}
+pub fn file_identity(file: &mut File) -> Result<FileIdentity> {
+    file.seek(SeekFrom::Start(0))?;
+    let identity = reader_identity(file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(identity)
+}
+pub fn spool(reader: &mut dyn Read) -> Result<File> {
+    let mut file = tempfile::tempfile()?;
+    std::io::copy(reader, &mut file)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}

@@ -1,128 +1,11 @@
-//! Concrete boundary around the existing OCI Distribution client.
-use crate::{TransportSettings, artifact::MANIFEST};
+//! Map native Nix transport settings to the existing OCI client configuration.
+use crate::TransportSettings;
 use anyhow::{Context, Result, ensure};
-use futures_util::TryStreamExt;
-use oci_client::{
-    Reference,
-    client::{Certificate, CertificateEncoding, Client, ClientConfig, ClientProtocol},
-    manifest::OciDescriptor,
-    secrets::RegistryAuth,
-    token_cache::RegistryOperation,
-};
-use std::{
-    fs::File,
-    io::{Seek, SeekFrom},
-};
-use tokio_util::io::ReaderStream;
+use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
+use oci_transport::Transport;
 
-pub(crate) struct Transport {
-    client: Client,
-}
-
-impl Transport {
-    pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Self> {
-        let config = client_config(plaintext, settings)?;
-        // Client::new falls back to defaults on error; policy must fail closed.
-        let client = Client::try_from(config)?;
-        Ok(Self { client })
-    }
-
-    pub(crate) async fn auth(
-        &self,
-        reference: &Reference,
-        auth: &RegistryAuth,
-        operation: RegistryOperation,
-    ) -> Result<()> {
-        self.client.auth(reference, auth, operation).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn pull_manifest_raw(
-        &self,
-        reference: &Reference,
-        auth: &RegistryAuth,
-        accepted_media_types: &[&str],
-    ) -> Result<(impl AsRef<[u8]>, String)> {
-        Ok(self
-            .client
-            .pull_manifest_raw(reference, auth, accepted_media_types)
-            .await?)
-    }
-
-    pub(crate) async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
-        crate::artifact::validate_descriptor(d, true)?;
-        let output = tokio::fs::File::from_std(tempfile::tempfile()?);
-        let mut output = crate::streaming::ExpectedSizeWriter::new(
-            output,
-            (d.size >= 0).then_some(d.size as u64),
-        );
-        // AsLayerDescriptor for &str has no external URL fallback.
-        self.client
-            .pull_blob(reference, d.digest.as_str(), &mut output)
-            .await?;
-        // Pinned oci-client pull_blob verifies the descriptor digest and flushes the file.
-        // Only the encoded size and returned file position remain to be checked here.
-        let mut file = output.into_inner().into_std().await;
-        let size = file.metadata()?.len();
-        ensure!(
-            d.size == -1 || size == d.size as u64,
-            "blob identity mismatch"
-        );
-        file.seek(SeekFrom::Start(0))?;
-        Ok(file)
-    }
-
-    pub(crate) async fn upload_blob(
-        &self,
-        reference: &Reference,
-        mut file: File,
-        descriptor: &OciDescriptor,
-    ) -> Result<()> {
-        if self
-            .client
-            .blob_exists(reference, &descriptor.digest)
-            .await?
-        {
-            return Ok(());
-        }
-        file.seek(SeekFrom::Start(0))?;
-        let stream = ReaderStream::new(tokio::fs::File::from_std(file))
-            .map_err(oci_client::errors::OciDistributionError::IoError);
-        self.client
-            .push_blob_stream(
-                reference,
-                stream,
-                &descriptor.digest,
-                Some(descriptor.size.try_into()?),
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn blob_exists(&self, reference: &Reference, digest: &str) -> Result<bool> {
-        Ok(self.client.blob_exists(reference, digest).await?)
-    }
-
-    pub(crate) async fn push_blob(
-        &self,
-        reference: &Reference,
-        config: Vec<u8>,
-        digest: &str,
-    ) -> Result<()> {
-        self.client.push_blob(reference, config, digest).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn push_manifest_raw(
-        &self,
-        reference: &Reference,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
-        self.client
-            .push_manifest_raw(reference, bytes, MANIFEST.parse()?)
-            .await?;
-        Ok(())
-    }
+pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Transport> {
+    Transport::new(client_config(plaintext, settings)?)
 }
 
 fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
@@ -218,6 +101,6 @@ mod policy_tests {
             ca_file: "/nonexistent/strata-ca.pem".into(),
             ..Default::default()
         };
-        assert!(Transport::new(false, &settings).is_err());
+        assert!(new(false, &settings).is_err());
     }
 }

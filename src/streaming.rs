@@ -1,68 +1,13 @@
-//! File-backed NAR streaming, native identity and compression.
+//! Native NAR compression and decoded/encoded identity proof.
 use crate::artifact::Compression;
 use anyhow::Result;
-use base64::Engine;
 use oci_client::manifest::OciDescriptor;
-use sha2::{Digest, Sha256};
+use oci_transport::{FileIdentity, file_identity, reader_identity};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    pub(crate) hash: [u8; 32],
-    pub size: u64,
-}
-impl FileIdentity {
-    pub(crate) fn digest(&self) -> String {
-        format!(
-            "sha256:{}",
-            self.hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
-    }
-    pub fn sri(&self) -> String {
-        format!(
-            "sha256-{}",
-            base64::engine::general_purpose::STANDARD.encode(self.hash)
-        )
-    }
-    pub(crate) fn descriptor(&self, compression: Compression) -> Result<OciDescriptor> {
-        Ok(OciDescriptor {
-            media_type: compression.media_type().into(),
-            digest: self.digest(),
-            size: self.size.try_into()?,
-            ..Default::default()
-        })
-    }
-}
-struct HashWriter<'a>(&'a mut Sha256);
-impl Write for HashWriter<'_> {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-pub(crate) fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
-    let mut hash = Sha256::new();
-    let size = std::io::copy(reader, &mut HashWriter(&mut hash))?;
-    Ok(FileIdentity {
-        hash: hash.finalize().into(),
-        size,
-    })
-}
-pub fn file_identity(file: &mut File) -> Result<FileIdentity> {
-    file.seek(SeekFrom::Start(0))?;
-    let identity = reader_identity(file)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(identity)
-}
 pub(crate) fn decoded_reader(
     file: &mut File,
     compression: Compression,
@@ -99,12 +44,6 @@ pub(crate) fn encode(mut raw: File, compression: Compression) -> Result<File> {
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
-pub(crate) fn spool(reader: &mut dyn Read) -> Result<File> {
-    let mut file = tempfile::tempfile()?;
-    std::io::copy(reader, &mut file)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NarProof {
     pub(crate) encoded: FileIdentity,
@@ -127,93 +66,6 @@ impl NarProof {
         })
     }
     pub(crate) fn descriptor(&self) -> Result<OciDescriptor> {
-        self.encoded.descriptor(self.compression)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expected_size_writer_bounds_forwarded_bytes() {
-        use tokio::io::AsyncWriteExt;
-        crate::runtime().unwrap().block_on(async {
-            let mut writer = ExpectedSizeWriter::new(Vec::new(), Some(3));
-            writer.write_all(b"abc").await.unwrap();
-            assert!(writer.write_all(b"d").await.is_err());
-            assert_eq!(writer.into_inner(), b"abc");
-            let mut writer = ExpectedSizeWriter::new(Vec::new(), None);
-            writer.write_all(b"unknown native size").await.unwrap();
-            assert_eq!(writer.into_inner(), b"unknown native size");
-        });
-    }
-    #[test]
-    fn file_spools_are_rewound_for_streaming() {
-        let bytes = vec![13u8; 131_073];
-        let mut file = spool(&mut bytes.as_slice()).unwrap();
-        assert_eq!(file.stream_position().unwrap(), 0);
-        let identity = file_identity(&mut file).unwrap();
-        assert_eq!(identity.size, bytes.len() as u64);
-        assert_eq!(file.stream_position().unwrap(), 0);
-        let mut received = Vec::new();
-        file.read_to_end(&mut received).unwrap();
-        assert_eq!(received, bytes);
-    }
-}
-
-/// Refuse excess encoded bytes before forwarding any of them to the spool.
-/// Unknown native NAR sizes use no arbitrary payload cap.
-pub(crate) struct ExpectedSizeWriter<W> {
-    inner: W,
-    remaining: Option<u64>,
-}
-impl<W> ExpectedSizeWriter<W> {
-    pub(crate) fn new(inner: W, size: Option<u64>) -> Self {
-        Self {
-            inner,
-            remaining: size,
-        }
-    }
-    pub(crate) fn into_inner(self) -> W {
-        self.inner
-    }
-}
-impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ExpectedSizeWriter<W> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bytes: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        if self
-            .remaining
-            .is_some_and(|remaining| bytes.len() as u64 > remaining)
-        {
-            return std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "blob exceeds declared descriptor size",
-            )));
-        }
-        match std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes) {
-            std::task::Poll::Ready(Ok(count)) => {
-                if let Some(remaining) = &mut self.remaining {
-                    *remaining -= count as u64;
-                }
-                std::task::Poll::Ready(Ok(count))
-            }
-            other => other,
-        }
-    }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.encoded.descriptor(self.compression.media_type())
     }
 }
