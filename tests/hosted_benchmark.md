@@ -9,6 +9,12 @@ recipes, lock and existing benchmark scripts are identical.
 Each private Ubuntu runner executes one Nix variant and three trials per phase:
 60 cold/warm measurements across the same locked nixpkgs source and `gitMinimal`
 closure, HTTP cache, OCI cache and source-artifact routes. Variants run sequentially.
+Preparation uses the same pinned Hestia action as ordinary CI, in read-only mode
+with upstream cache filtering. Cached build outputs can avoid compilation on the
+standard runner; preparation may still use the existing bounded one-job/two-core
+fallback when an output is unavailable. Hestia never publishes cache outputs from
+this workflow. Preparation remains outside measured regions, and measured trials
+use only the fixture's loopback endpoints.
 The helper rejects local invocation and tmpfs scratch. It uses `$RUNNER_TEMP`,
 limits Nix preparation to one job/two cores, and monitors available memory, disk
 and inodes throughout preparation and measurement. It retains only allowlisted
@@ -40,6 +46,10 @@ An unexpectedly empty setting is recorded as unavailable rather than treated as
 an absolute-path assertion failure or replaced with the client's `TMPDIR`.
 Every closure root is counted with `lstat`, including top-level files/symlinks;
 directory walks count children once without following symlinks.
+Preparation resource samples and post-realization seed allocations, inode counts,
+required reserves and available resources are written before each admission gate.
+Thus a capacity rejection retains the measured reason in `result.json` as well as
+the final unavailable verdict, without beginning a smaller workload.
 
 If capacity is insufficient, `result.json` and the job summary say `unavailable`;
 that successful bookkeeping result does not qualify the benchmark. Other command

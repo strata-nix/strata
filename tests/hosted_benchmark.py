@@ -33,8 +33,8 @@ def snapshot(path):
             "free_disk_bytes": disk.f_bavail * disk.f_frsize, "free_inodes": disk.f_favail}
 
 
-def gate(path, disk=6 * GIB, memory=4 * GIB, inodes=200000):
-    state = snapshot(path)
+def gate(path, disk=6 * GIB, memory=4 * GIB, inodes=200000, state=None):
+    state = snapshot(path) if state is None else state
     if state["free_disk_bytes"] < disk or state["available_memory_bytes"] < memory or state["free_inodes"] < inodes:
         raise Unavailable("Hosted capacity gate: " + json.dumps(state))
     return state
@@ -113,7 +113,10 @@ def main():
         assert not read_command("git", "diff", BASE, CANDIDATE, "--", "flake.nix", "flake.lock", "nix", "src",
                                 "tests/benchmark.sh", "tests/benchmark.py")
         for label, commit in (("baseline", BASE), ("candidate", CANDIDATE)):
-            status["resource_samples"].append({"phase": label + "-prepare", **gate(runner_temp)})
+            state = snapshot(runner_temp)
+            status["resource_samples"].append({"phase": label + "-prepare", **state})
+            (results / "result.json").write_text(json.dumps(status, indent=2) + "\n")
+            gate(runner_temp, state=state)
             read_command("git", "checkout", "--detach", commit)
             manifest_output = owned / (label + "-manifest-path")
             expression = '''{ repo, variant }:
@@ -148,10 +151,14 @@ def main():
                     for name in directories + files:
                         allocated += os.lstat(Path(directory) / name).st_blocks * 512
                         inodes += 1
-            state = gate(runner_temp, disk=max(6 * GIB, 3 * allocated + 2 * GIB),
-                         inodes=max(200000, 3 * inodes + 50000))
+            required_disk = max(6 * GIB, 3 * allocated + 2 * GIB)
+            required_inodes = max(200000, 3 * inodes + 50000)
+            state = snapshot(runner_temp)
             status["resource_samples"].append({"phase": label + "-measure", "seed_allocated_bytes": allocated,
-                                               "seed_inodes": inodes, **state})
+                                               "seed_inodes": inodes, "required_disk_bytes": required_disk,
+                                               "required_inodes": required_inodes, **state})
+            (results / "result.json").write_text(json.dumps(status, indent=2) + "\n")
+            gate(runner_temp, disk=required_disk, inodes=required_inodes, state=state)
             phase_root = owned / label
             phase_root.mkdir()
             phase_results = results / label
