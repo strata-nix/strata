@@ -519,10 +519,17 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
+#ifdef __linux__
         auto result = strata_cache_read_session_get(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
             Transfer::write, &transfer, &errorRaw);
+#else
+        auto result = strata_cache_get(
+            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            &transport.value, path.c_str(),
+            Transfer::write, &transfer, &errorRaw);
+#endif
         RustString error(errorRaw, strata_free);
         if (transfer.error)
             std::rethrow_exception(transfer.error);
