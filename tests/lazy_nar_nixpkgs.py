@@ -93,9 +93,14 @@ def main():
     parser.add_argument("--variant", choices=("upstream", "determinate"), required=True)
     parser.add_argument("--trials", type=int)
     parser.add_argument("--profile-probe", type=Path)
+    parser.add_argument("--baseline-eager", type=Path)
+    parser.add_argument("--baseline-lazy", type=Path)
     args = parser.parse_args()
+    if (args.baseline_eager is None) != (args.baseline_lazy is None):
+        parser.error("--baseline-eager and --baseline-lazy must be supplied together")
+    paired_baseline = args.baseline_eager is not None
     if args.trials is None:
-        args.trials = 5 if args.variant == "determinate" else 4
+        args.trials = (5 if args.variant == "determinate" else 4) + (2 if paired_baseline else 0)
     if args.trials < 3:
         parser.error("at least three paired trials are required")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -117,6 +122,9 @@ def main():
     stack = contextlib.ExitStack()
     try:
         plugins = {name: Path(getattr(args, name)) / "lib/strata/libstrata-nix.so" for name in ("eager", "lazy")}
+        if paired_baseline:
+            plugins.update({"baseline-" + name: getattr(args, "baseline_" + name) / "lib/strata/libstrata-nix.so"
+                            for name in ("eager", "lazy")})
         producer = root / "producer"
         env = native_environment(producer, args, plugins["eager"])
         lock_path = Path(__file__).resolve().parents[1] / "flake.lock"
@@ -140,6 +148,12 @@ def main():
             report["identities"]["profile_harness_sha256"] = digest(Path(__file__).with_name("lazy_nar_profile.py"))
             report["warm_profiles"] = {}
         assert report["identities"]["plugins"]["eager"] != report["identities"]["plugins"]["lazy"]
+        if paired_baseline:
+            report["identities"]["baseline_paths"] = {
+                name: str(getattr(args, "baseline_" + name).resolve()) for name in ("eager", "lazy")}
+            for name in ("eager", "lazy"):
+                assert report["identities"]["plugins"][name] != report["identities"]["plugins"]["baseline-" + name], \
+                    "baseline and candidate plugins must differ"
         source_hash = run(["nix", "hash", "path", "--sri", str(source)], env, receipts)[0]
         assert source_hash == locked["narHash"], "host source does not match the repository's locked nixpkgs"
         source_path = run(["nix-store", "--print-fixed-path", "--recursive", "sha256", source_hash, "source"], env, receipts)[0]
@@ -224,7 +238,13 @@ http:
                       "oci-lazy": (plugins["lazy"], oci_attrs)}
             if args.variant == "determinate":
                 routes["native-git-lazy"] = (None, git_attrs)
+            if paired_baseline:
+                routes["oci-baseline-eager"] = (plugins["baseline-eager"], oci_attrs)
+                routes["oci-baseline-lazy"] = (plugins["baseline-lazy"], oci_attrs)
             report["routes"] = {name: {"input": attrs, "plugin": str(plugin) if plugin else None,
+                                      "version": ("baseline" if name.startswith("oci-baseline-") else
+                                                  "candidate" if name.startswith("oci-") and paired_baseline else
+                                                  "current" if name.startswith("oci-") else "native"),
                                       "timed_narHash_check": "narHash" in attrs,
                                       "lazy_locks": name == "native-git-lazy" if args.variant == "determinate" else None}
                                 for name, (plugin, attrs) in routes.items()}
@@ -256,7 +276,7 @@ http:
                         tar_counters = tar_meter.since(tar_start)
                         assert json.loads(output) == expected, "route differs from verified filesystem source"
                         if route.startswith("oci-"):
-                            assert physical.exists() == (route == "oci-eager"), "unexpected OCI root materialization"
+                            assert physical.exists() == route.endswith("-eager"), "unexpected OCI root materialization"
                         if route.startswith("oci-"):
                             counters = oci_counters
                             assert (counters["requests"] > 0) == (phase == "cold")
@@ -271,6 +291,7 @@ http:
                             if phase == "cold":
                                 assert counters["git_connections"] > 0, "cold Git fetch did not contact fixture"
                         measurements.append({"trial": trial, "route": route, "phase": phase,
+                                             "version": report["routes"][route]["version"],
                                              "wall_seconds": wall, "network": counters, "output": json.loads(output),
                                              "root_materialized": physical.exists(), "store": allocation(directory),
                                              "fetch_cache": disk_usage(directory / "cache")})
@@ -284,7 +305,7 @@ http:
                             directory, current, fetched, expression, expected, source_hash,
                             network_snapshot, root / "profiles" / route,
                             probe=args.profile_probe if route == "oci-lazy" else None)
-                        if route == "oci-lazy":
+                        if route.startswith("oci-") and route.endswith("-lazy"):
                             assert not physical.exists(), "warm diagnostics materialized the source root"
                     hash_expression = "(" + fetched + ").narHash"
                     checked = run(["nix", "eval", "--option", "pure-eval", "true", "--raw", "--store", store_uri(directory),
@@ -301,14 +322,15 @@ http:
                     (root / "result.json").write_text(json.dumps(report, indent=2) + "\n")
                 cold = [row for row in measurements if row["trial"] == trial and row["phase"] == "cold"
                         and row["route"].startswith("oci-")]
-                assert len(cold) == 2
-                assert cold[0]["network"]["response_body_bytes"] == cold[1]["network"]["response_body_bytes"], "paired OCI bytes differ"
+                assert len(cold) == (4 if paired_baseline else 2)
+                assert len({row["network"]["response_body_bytes"] for row in cold}) == 1, "paired OCI bytes differ"
         summaries = []
         for route in routes:
             for phase in ("cold", "warm"):
                 rows = [row for row in measurements if row["route"] == route and row["phase"] == phase]
                 assert len(rows) == args.trials
-                summaries.append({"route": route, "phase": phase, "samples": len(rows),
+                summaries.append({"route": route, "version": report["routes"][route]["version"],
+                                  "phase": phase, "samples": len(rows),
                                   "median_wall_seconds": statistics.median(row["wall_seconds"] for row in rows),
                                   "median_requests": statistics.median(row["network"]["requests"] for row in rows) if not route.startswith("native-git") else None,
                                   "median_response_body_bytes": statistics.median(row["network"]["response_body_bytes"] for row in rows) if not route.startswith("native-git") else None,

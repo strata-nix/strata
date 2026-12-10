@@ -124,6 +124,7 @@ def main():
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--variant", choices=("upstream", "determinate"), required=True)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--integrity-probe", action="store_true")
     args = parser.parse_args()
     if args.trials < 3:
         parser.error("at least three paired trials are required")
@@ -151,12 +152,22 @@ def main():
         assert report["identities"]["plugins"]["eager"] != report["identities"]["plugins"]["lazy"], "paired plugins must differ"
         tree = root / "tree"
         create_source(tree)
+        unread_marker = b"STRATA_UNREAD_VERIFICATION_MARKER"
+        if args.integrity_probe:
+            # Exercise a regular file crossing multiple read-ahead windows.
+            (tree / "zz-unused-large").write_bytes(
+                hashlib.shake_256(b"strata-large-file").digest(3 * 1024 * 1024) + unread_marker)
+            (tree / "zz-empty-file").touch()
+            (tree / "zz-Case").write_text("UPPER\n")
+            (tree / "zz-case").write_text("lower\n")
         source_hash = run(["nix", "hash", "path", "--sri", str(tree)], env, receipts)[0]
         source_path = run(["nix", "store", "add-path", "--name", "source", "--store", store_uri(producer), str(tree)], env, receipts)[0]
         expected_info = json.loads(run(["nix", "path-info", "--json", "--json-format", "1", "--store", store_uri(producer), source_path], env, receipts)[0])[source_path]
         assert expected_info["narHash"] == source_hash
         report["source"] = {"path": source_path, "narHash": source_hash, "narSize": expected_info["narSize"],
                             "payload_files": 1024, "payload_bytes": 16 * 1024 * 1024}
+        if args.integrity_probe:
+            report["source"]["extra_payload_bytes"] = (tree / "zz-unused-large").stat().st_size
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -258,9 +269,70 @@ in { inherit (tree) narHash; message = builtins.readFile (tree.outPath + "/messa
                 value = json.loads(run(["nix", "eval", "--impure", "--json", "--store", store_uri(directory), "--expr", codec_expression], current, receipts)[0])
                 assert value == {"narHash": codec_hash, "message": "STRATA_LAZY_CODEC\n"}
                 report["source_codecs"].append({"codec": codec, "narHash": codec_hash, "result": "PASS"})
+            if args.integrity_probe:
+                # Resolve a mutable tag before narHash is known, then reuse
+                # the same verified backing through the immutable reference.
+                tag_dir = root / "tag-resolution"
+                tag_env = environment(tag_dir, args, plugins["lazy"])
+                tag_uri = f"oci+http://127.0.0.1:{proxy_port}/source:fixture"
+                digest_uri = reference.split("?", 1)[0]
+
+                def read_only_source(uri, offline=False):
+                    expr = 'let tree = builtins.fetchTree { type = "oci"; url = ' + json.dumps(uri) + '; }; in { inherit (tree) narHash; message = builtins.readFile (tree.outPath + "/message"); }'
+                    return ["nix", "eval", "--impure", "--json", "--store", store_uri(tag_dir),
+                            *(["--offline"] if offline else []), "--expr", expr]
+
+                tag_value = json.loads(run(read_only_source(tag_uri), tag_env, receipts)[0])
+                assert tag_value == {"narHash": source_hash, "message": "STRATA_LAZY_NAR\n"}
+                assert not (tag_dir / "store" / source_path.lstrip("/")).exists()
             registry.terminate()
             registry.wait(timeout=10)
             registry = None
+            if args.integrity_probe:
+                start = meter.cursor()
+                assert json.loads(run(read_only_source(digest_uri, offline=True), tag_env, receipts)[0]) == tag_value
+                for case_hack in ("true", "false"):
+                    command = read_only_source(digest_uri, offline=True) + ["--option", "use-case-hack", case_hack]
+                    assert json.loads(run(command, tag_env, receipts)[0]) == tag_value
+                tag_backings = list((tag_dir / "store/nix/store").glob("*-strata-source-nar"))
+                assert len(tag_backings) == 1
+                backing = tag_backings[0]
+                assert backing.is_file() and not backing.is_symlink()
+                assert re.fullmatch(r"[0-9abcdfghijklmnpqrsvwxyz]{32}-strata-source-nar", backing.name)
+                # Simulate benign storage corruption in this disposable rooted
+                # store only. Alter an unread file, retaining the same length.
+                raw = backing.read_bytes()
+                offset = raw.find(unread_marker)
+                assert offset >= 0 and raw.find(unread_marker, offset + 1) == -1
+                mode = backing.stat().st_mode & 0o777
+                backing.chmod(mode | 0o200)
+                try:
+                    with backing.open("r+b") as file:
+                        file.seek(offset)
+                        file.write(b"X")
+                    run(read_only_source(digest_uri, offline=True), tag_env, receipts, expect_success=False)
+                    assert "do not match their native tree serialization" in receipts[-1]["stderr"]
+                finally:
+                    with backing.open("r+b") as file:
+                        file.seek(offset)
+                        file.write(raw[offset:offset + 1])
+                    backing.chmod(mode)
+                backing.chmod(mode | 0o200)
+                try:
+                    with backing.open("ab") as file:
+                        file.write(b"X")
+                    run(read_only_source(digest_uri, offline=True), tag_env, receipts, expect_success=False)
+                    assert "trailing bytes after its NAR" in receipts[-1]["stderr"]
+                finally:
+                    with backing.open("r+b") as file:
+                        file.truncate(len(raw))
+                    backing.chmod(mode)
+                assert json.loads(run(read_only_source(digest_uri, offline=True), tag_env, receipts)[0]) == tag_value
+                assert meter.since(start)["requests"] == 0
+                report["integrity_probe"] = {"result": "PASS", "tag_resolution": True,
+                                             "both_case_hack_modes": True, "trailing_bytes_rejected": True,
+                                             "unread_file_corruption_rejected": True,
+                                             "offline_reuse_after_restore": True}
             # Every offline operation is a separate Nix process with the backend stopped.
             for trial, route, directory, current, physical in contexts:
                 start = meter.cursor()
