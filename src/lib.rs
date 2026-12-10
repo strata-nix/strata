@@ -1,16 +1,21 @@
 use anyhow::{Context, Result, bail, ensure};
-use base64::Engine;
-use futures_util::TryStreamExt;
+mod artifact;
+mod streaming;
+mod transport;
+pub use artifact::{
+    CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
+};
+pub use streaming::{FileIdentity, file_identity};
+use streaming::{NarProof, decoded_reader, encode, spool};
+use transport::Transport;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
     Reference,
-    client::{Client, ClientConfig, ClientProtocol},
     manifest::{OciDescriptor, OciImageManifest},
     secrets::RegistryAuth,
     token_cache::RegistryOperation,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -19,172 +24,11 @@ use std::{
     path::Path,
     sync::{Mutex, OnceLock},
 };
-use tokio_util::io::ReaderStream;
 
-pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-pub const SOURCE: &str = "application/vnd.strata.source.v1";
-pub const SOURCE_CONFIG: &str = "application/vnd.strata.source.config.v1+json";
-pub const SOURCE_CONFIG_V2: &str = "application/vnd.strata.source.config.v2+json";
-pub const CACHE: &str = "application/vnd.strata.cache.v1";
-pub const NARINFO: &str = "application/vnd.strata.narinfo.v1";
-pub const NAR: &str = "application/vnd.nix.nar";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Compression {
-    None,
-    Zstd,
-    Xz,
-}
-impl Compression {
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "none" => Ok(Self::None),
-            "zstd" => Ok(Self::Zstd),
-            "xz" => Ok(Self::Xz),
-            _ => bail!("unsupported NAR compression; use zstd, none or xz"),
-        }
-    }
-    fn media_type(self) -> &'static str {
-        match self {
-            Self::None => NAR,
-            Self::Zstd => "application/vnd.nix.nar+zstd",
-            Self::Xz => "application/vnd.nix.nar+xz",
-        }
-    }
-    fn from_media_type(value: &str) -> Result<Self> {
-        match value {
-            NAR => Ok(Self::None),
-            "application/vnd.nix.nar+zstd" => Ok(Self::Zstd),
-            "application/vnd.nix.nar+xz" => Ok(Self::Xz),
-            _ => bail!("unsupported NAR layer media type"),
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    hash: [u8; 32],
-    pub size: u64,
-}
-impl FileIdentity {
-    fn digest(&self) -> String {
-        format!(
-            "sha256:{}",
-            self.hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
-    }
-    pub fn sri(&self) -> String {
-        format!(
-            "sha256-{}",
-            base64::engine::general_purpose::STANDARD.encode(self.hash)
-        )
-    }
-    fn descriptor(&self, compression: Compression) -> Result<OciDescriptor> {
-        Ok(OciDescriptor {
-            media_type: compression.media_type().into(),
-            digest: self.digest(),
-            size: self.size.try_into()?,
-            ..Default::default()
-        })
-    }
-}
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
-}
-pub fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
-struct HashWriter<'a>(&'a mut Sha256);
-impl Write for HashWriter<'_> {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
-    let mut hash = Sha256::new();
-    let size = std::io::copy(reader, &mut HashWriter(&mut hash))?;
-    Ok(FileIdentity {
-        hash: hash.finalize().into(),
-        size,
-    })
-}
-pub fn file_identity(file: &mut File) -> Result<FileIdentity> {
-    file.seek(SeekFrom::Start(0))?;
-    let identity = reader_identity(file)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(identity)
-}
-fn decoded_reader(file: &mut File, compression: Compression) -> Result<Box<dyn Read + '_>> {
-    file.seek(SeekFrom::Start(0))?;
-    Ok(match compression {
-        Compression::None => Box::new(file),
-        Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(file)?),
-        Compression::Xz => Box::new(xz2::read::XzDecoder::new_multi_decoder(file)),
-    })
-}
-fn decoded_identity(file: &mut File, compression: Compression) -> Result<FileIdentity> {
-    reader_identity(&mut decoded_reader(file, compression)?)
-}
-fn encode(mut raw: File, compression: Compression) -> Result<File> {
-    raw.seek(SeekFrom::Start(0))?;
-    if compression == Compression::None {
-        return Ok(raw);
-    }
-    let file = tempfile::tempfile()?;
-    let mut file = match compression {
-        Compression::None => unreachable!(),
-        Compression::Zstd => {
-            let mut encoder = zstd::stream::write::Encoder::new(file, 3)?;
-            std::io::copy(&mut raw, &mut encoder)?;
-            encoder.finish()?
-        }
-        Compression::Xz => {
-            let mut encoder = xz2::write::XzEncoder::new(file, 6);
-            std::io::copy(&mut raw, &mut encoder)?;
-            encoder.finish()?
-        }
-    };
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-fn spool(reader: &mut dyn Read) -> Result<File> {
-    let mut file = tempfile::tempfile()?;
-    std::io::copy(reader, &mut file)?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NarProof {
-    encoded: FileIdentity,
-    raw: FileIdentity,
-    compression: Compression,
-}
-impl NarProof {
-    fn inspect(file: &mut File, compression: Compression) -> Result<Self> {
-        let encoded = file_identity(file)?;
-        let raw = if compression == Compression::None {
-            encoded.clone()
-        } else {
-            decoded_identity(file, compression)?
-        };
-        file.seek(SeekFrom::Start(0))?;
-        Ok(Self {
-            encoded,
-            raw,
-            compression,
-        })
-    }
-    fn descriptor(&self) -> Result<OciDescriptor> {
-        self.encoded.descriptor(self.compression)
-    }
 }
 pub struct PreparedSource {
     file: File,
@@ -216,7 +60,7 @@ fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
     }
 }
 pub struct Registry {
-    pub client: Client,
+    transport: Transport,
     pub reference: Reference,
     pub auth: RegistryAuth,
     pub protocol: String,
@@ -244,18 +88,9 @@ impl Registry {
             "registry authority was normalized unexpectedly"
         );
         let auth = netrc::registry_auth(authority, netrc_file)?;
-        let client = Client::new(ClientConfig {
-            protocol: if plaintext {
-                ClientProtocol::Http
-            } else {
-                ClientProtocol::Https
-            },
-            platform_resolver: None,
-            use_monolithic_push: true,
-            ..Default::default()
-        });
+        let transport = Transport::new(plaintext);
         Ok(Self {
-            client,
+            transport,
             reference,
             auth,
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
@@ -267,30 +102,16 @@ impl Registry {
         configs: &[&str],
     ) -> Result<(OciImageManifest, String)> {
         let (bytes, claimed) = self
-            .client
+            .transport
             .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
             .await?;
-        let actual = digest(&bytes);
-        ensure!(
-            actual == claimed,
-            "manifest digest does not match received bytes"
-        );
-        if let Some(pin) = self.reference.digest() {
-            ensure!(pin == actual, "manifest does not match pinned digest");
-        }
-        let m: OciImageManifest = serde_json::from_slice(&bytes)?;
-        ensure!(
-            m.schema_version == 2 && m.media_type.as_deref() == Some(MANIFEST),
-            "unsupported OCI manifest"
-        );
-        ensure!(
-            m.artifact_type.as_deref() == Some(kind)
-                && configs.contains(&m.config.media_type.as_str()),
-            "unexpected Strata artifact type"
-        );
-        ensure!(m.layers.len() == 1, "expected one native NAR layer");
-        Compression::from_media_type(&m.layers[0].media_type)?;
-        Ok((m, actual))
+        artifact::decode_manifest(
+            bytes.as_ref(),
+            &claimed,
+            self.reference.digest(),
+            kind,
+            configs,
+        )
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(d.size >= 0, "negative OCI descriptor size");
@@ -301,41 +122,15 @@ impl Registry {
             d.digest.starts_with("sha256:") && d.size >= -1,
             "unsupported blob descriptor"
         );
-        let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
-        self.client
-            .pull_blob(&self.reference, d, &mut output)
-            .await?;
-        // Pinned oci-client pull_blob verifies the descriptor digest and flushes the file.
-        // Only the encoded size and returned file position remain to be checked here.
-        let mut file = output.into_std().await;
-        let size = file.metadata()?.len();
-        ensure!(d.size == -1 || size == d.size as u64, "blob identity mismatch");
-        file.seek(SeekFrom::Start(0))?;
-        Ok(file)
+        self.transport.pull_blob(&self.reference, d).await
     }
-    async fn upload_blob(&self, mut file: File, descriptor: &OciDescriptor) -> Result<()> {
-        if self
-            .client
-            .blob_exists(&self.reference, &descriptor.digest)
-            .await?
-        {
-            return Ok(());
-        }
-        file.seek(SeekFrom::Start(0))?;
-        let stream = ReaderStream::new(tokio::fs::File::from_std(file))
-            .map_err(oci_client::errors::OciDistributionError::IoError);
-        self.client
-            .push_blob_stream(
-                &self.reference,
-                stream,
-                &descriptor.digest,
-                Some(descriptor.size.try_into()?),
-            )
-            .await?;
-        Ok(())
+    async fn upload_blob(&self, file: File, descriptor: &OciDescriptor) -> Result<()> {
+        self.transport
+            .upload_blob(&self.reference, file, descriptor)
+            .await
     }
     pub async fn publish_source(&self, source: PreparedSource) -> Result<String> {
-        self.client
+        self.transport
             .auth(&self.reference, &self.auth, RegistryOperation::Push)
             .await?;
         let descriptor = source.proof.descriptor()?;
@@ -353,29 +148,19 @@ impl Registry {
         config: Vec<u8>,
         n: OciDescriptor,
     ) -> Result<String> {
-        let c = OciDescriptor {
-            media_type: config_type.into(),
-            digest: digest(&config),
-            size: config.len().try_into()?,
-            ..Default::default()
-        };
-        if !self.client.blob_exists(&self.reference, &c.digest).await? {
-            self.client
+        let c = artifact::config_descriptor(config_type, &config)?;
+        if !self
+            .transport
+            .blob_exists(&self.reference, &c.digest)
+            .await?
+        {
+            self.transport
                 .push_blob(&self.reference, config, &c.digest)
                 .await?;
         }
-        let m = OciImageManifest {
-            schema_version: 2,
-            media_type: Some(MANIFEST.into()),
-            artifact_type: Some(kind.into()),
-            config: c,
-            layers: vec![n],
-            ..Default::default()
-        };
-        let bytes = serde_json::to_vec(&m)?;
-        let id = digest(&bytes);
-        self.client
-            .push_manifest_raw(&self.reference, bytes, MANIFEST.parse()?)
+        let (bytes, id) = artifact::encode_manifest(kind, c, n)?;
+        self.transport
+            .push_manifest_raw(&self.reference, bytes)
             .await?;
         Ok(format!(
             "{}://{}/{}@{}",
@@ -650,7 +435,7 @@ pub async fn cache_put(
         );
     }
     let r = Registry::new(repository, netrc_file)?;
-    r.client
+    r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
     if key.starts_with("nar/") {
@@ -687,7 +472,7 @@ pub async fn cache_put(
     n.size = f.get("FileSize").context("missing FileSize")?.parse()?;
     ensure!(n.size >= 0, "invalid FileSize");
     ensure!(
-        r.client.blob_exists(&r.reference, &n.digest).await?,
+        r.transport.blob_exists(&r.reference, &n.digest).await?,
         "native NAR blob must be uploaded before narinfo"
     );
     let known = uploaded_nars()
@@ -709,7 +494,7 @@ pub async fn cache_put(
     check_narinfo(&rewritten, hash)?;
     let tagged = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
     tagged
-        .client
+        .transport
         .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
         .await?;
     tagged
@@ -721,10 +506,10 @@ pub async fn cache_has(repository: &str, netrc_file: &str, key: &str) -> Result<
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
         let r = Registry::new(repository, netrc_file)?;
-        r.client
+        r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
-        return Ok(r.client.blob_exists(&r.reference, &d.digest).await?);
+        return Ok(r.transport.blob_exists(&r.reference, &d.digest).await?);
     }
     match cache_get(repository, netrc_file, key).await {
         Ok(_) => Ok(true),
@@ -736,7 +521,7 @@ pub async fn cache_get(repository: &str, netrc_file: &str, key: &str) -> Result<
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
         let r = Registry::new(repository, netrc_file)?;
-        r.client
+        r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Pull)
             .await?;
         return r.blob_optional_size(&d).await;
@@ -868,7 +653,7 @@ pub async fn publish_cache(
             "cache payload changed after closure preflight"
         );
         let r = Registry::new(&format!("{repository}:{hash}"), netrc_file)?;
-        r.client
+        r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
             .await?;
         let descriptor = proof.descriptor()?;
@@ -1079,6 +864,8 @@ pub unsafe extern "C" fn strata_free(p: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use streaming::reader_identity;
     #[test]
     fn registry_missing_envelopes_are_cache_misses() {
         use oci_client::errors::OciDistributionError;
@@ -1302,7 +1089,7 @@ mod tests {
             assert_eq!(file_identity(&mut received).unwrap(), expected);
         }
         let registry = Registry::new(&format!("{repository}:source-legacy"), &netrc).unwrap();
-        rt.block_on(registry.client.auth(
+        rt.block_on(registry.transport.auth(
             &registry.reference,
             &registry.auth,
             RegistryOperation::Push,
