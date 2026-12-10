@@ -230,8 +230,8 @@ struct OCIInputScheme final : InputScheme {
             auto listing = parseNarListing(narSource);
             try {
                 char trailing;
-                if (narSource.read(&trailing, 1) != 0)
-                    throw Error("OCI source contains trailing bytes after its NAR");
+                narSource(&trailing, 1);
+                throw Error("OCI source contains trailing bytes after its NAR");
             } catch (EndOfFile &) {
             }
             auto accessor = makeLazyNarAccessor(std::move(listing), seekableGetNarBytes(*physical));
@@ -242,7 +242,12 @@ struct OCIInputScheme final : InputScheme {
             auto hash = accessor->hashPath(CanonPath::root);
             if (hash != info->ca->hash)
                 throw Error("OCI source NAR bytes do not match their native tree serialization");
-            return finishAccessor(accessor, hash);
+            auto output = finishAccessor(accessor, hash);
+            // lookupStorePath checks validity before reusing this path. Once
+            // Nix materializes the tree it can survive collection of its backing NAR.
+            settings.getCache()->upsert(
+                cacheKey(reference), store, output.second.attrs, output.second.computeStorePath(store));
+            return output;
         };
         if (localStore && pinned(reference))
             if (auto cached = settings.getCache()->lookupStorePath(narCacheKey(reference), store))

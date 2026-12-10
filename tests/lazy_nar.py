@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import statistics
 import subprocess
@@ -241,6 +242,22 @@ in (builtins.derivation {
                 derivations[route] = {"path": drv_path, "references": references, "sha256": digest(physical_drv)}
             assert derivations["eager"] == derivations["lazy"], "derivation identities differ"
             report["derivation"] = derivations
+            codec_tree = root / "codec-tree"
+            codec_tree.mkdir()
+            (codec_tree / "message").write_text("STRATA_LAZY_CODEC\n")
+            codec_hash = run(["nix", "hash", "path", "--sri", str(codec_tree)], env, receipts)[0]
+            report["source_codecs"] = []
+            for codec in ("none", "xz"):
+                codec_reference = run(["strata", "source", "publish", "--compression", codec, "--to",
+                                       f"oci+http://127.0.0.1:{port}/codec:{codec}", str(codec_tree)], env, receipts)[0]
+                codec_reference = codec_reference.replace(f"127.0.0.1:{port}", f"127.0.0.1:{proxy_port}", 1)
+                directory = root / ("codec-" + codec)
+                current = environment(directory, args, plugins["lazy"])
+                codec_expression = '''let tree = builtins.fetchTree { type = "oci"; url = %s; narHash = %s; };
+in { inherit (tree) narHash; message = builtins.readFile (tree.outPath + "/message"); }''' % (json.dumps(codec_reference), json.dumps(codec_hash))
+                value = json.loads(run(["nix", "eval", "--impure", "--json", "--store", store_uri(directory), "--expr", codec_expression], current, receipts)[0])
+                assert value == {"narHash": codec_hash, "message": "STRATA_LAZY_CODEC\n"}
+                report["source_codecs"].append({"codec": codec, "narHash": codec_hash, "result": "PASS"})
             registry.terminate()
             registry.wait(timeout=10)
             registry = None
@@ -289,6 +306,31 @@ in (builtins.derivation {
                 measurements.append({"trial": trial, "route": route, "phase": "materialize",
                                      "wall_seconds": wall, "network": counters,
                                      "root_materialized": True, "store": allocation(directory)})
+            # Delete only the one discovered experiment object, after timing is complete.
+            _, _, directory, current, physical = next(context for context in contexts if context[:2] == (0, "lazy"))
+            store_directory = directory / "store/nix/store"
+            backing_objects = list(store_directory.glob("*-strata-source-nar"))
+            assert len(backing_objects) == 1
+            backing = backing_objects[0]
+            assert directory.parent == root and backing.parent == store_directory
+            assert re.fullmatch(r"[0-9abcdfghijklmnpqrsvwxyz]{32}-strata-source-nar", backing.name)
+            assert backing.is_file() and not backing.is_symlink() and physical.is_dir()
+            backing_path = "/nix/store/" + backing.name
+            backing_info = json.loads(run(["nix", "path-info", "--json", "--json-format", "1", "--store", store_uri(directory), backing_path], current, receipts)[0])[backing_path]
+            assert backing_info["ca"] is not None and backing_info["narHash"] != source_hash
+            start = meter.cursor()
+            run(["nix-store", "--store", store_uri(directory), "--delete", backing_path], current, receipts)
+            assert not backing.exists() and physical.is_dir()
+            run(["nix-store", "--store", store_uri(directory), "--check-validity", source_path], current, receipts)
+            digest_reference = reference.split("?", 1)[0]
+            reuse_expression = '''let tree = builtins.fetchTree { type = "oci"; url = %s; };
+in { inherit (tree) narHash; message = builtins.readFile (tree.outPath + "/linked"); }''' % json.dumps(digest_reference)
+            reused = json.loads(run(["nix", "eval", "--offline", "--impure", "--json", "--store", store_uri(directory), "--expr", reuse_expression], current, receipts)[0])
+            assert reused == {"narHash": source_hash, "message": "STRATA_LAZY_NAR\n"}
+            counters = meter.since(start)
+            assert counters["requests"] == 0 and not backing.exists()
+            report["collected_backing_reuse"] = {"result": "PASS", "deleted_path": backing_path,
+                                                 "retained_source": source_path, "network": counters}
         summaries = []
         for route in ("eager", "lazy"):
             for phase in ("cold", "warm", "offline", "materialize"):

@@ -5,8 +5,14 @@ on:
     paths:
       - .github/workflows/lazy-nar.yml
       - flake.nix
-      - nix/plugin.nix
+      - flake.lock
+      - Cargo.toml
+      - Cargo.lock
+      - nix/**
+      - src/**
+      - include/**
       - plugin/**
+      - tests/benchmark.py
       - tests/lazy_nar.py
   workflow_dispatch:
 permissions:
