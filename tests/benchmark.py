@@ -48,15 +48,23 @@ class Meter:
         self.lock = threading.Condition()
         self.events = []
         self.active = 0
+        self.next_connection = 0
+
+    def connection(self):
+        with self.lock:
+            self.next_connection += 1
+            return self.next_connection
 
     def begin(self):
         with self.lock:
             self.active += 1
 
-    def record(self, method, path, status, count):
+    def record(self, method, path, status, count, downstream=None, upstream=None, error=None):
         with self.lock:
             self.events.append({"method": method, "path": path, "status": status,
-                                "response_body_bytes": count})
+                                "response_body_bytes": count,
+                                "downstream_connection": downstream, "upstream_connection": upstream,
+                                "proxy_error": error})
             self.active -= 1
             self.lock.notify_all()
 
@@ -69,12 +77,21 @@ class Meter:
         with self.lock:
             self.lock.wait_for(lambda: self.active == 0)
             events = self.events[start:]
+        errors = [row for row in events if row["proxy_error"] is not None]
+        if errors:
+            raise RuntimeError("benchmark proxy failed: " + json.dumps(errors))
         return {"requests": len(events), "response_body_bytes": sum(row["response_body_bytes"] for row in events),
+                "downstream_connections": len({row["downstream_connection"] for row in events
+                                               if row["downstream_connection"] is not None}),
+                "upstream_connections": len({row["upstream_connection"] for row in events
+                                             if row["upstream_connection"] is not None}),
                 "events": events}
 
 
 class CacheHandler(http.server.SimpleHTTPRequestHandler):
     """Count bytes actually written by the ordinary HTTP binary-cache server."""
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_):
         pass
 
@@ -104,38 +121,119 @@ class CacheHandler(http.server.SimpleHTTPRequestHandler):
             self.server.meter.record("HEAD", self.path, getattr(self, "status", 500), 0)
 
 
+def hop_headers(headers):
+    names = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+             "te", "trailer", "transfer-encoding", "upgrade"}
+    for key, value in headers:
+        if key.lower() == "connection":
+            names.update(token.strip().lower() for token in value.split(","))
+    return names
+
+
 class RegistryReader(http.server.BaseHTTPRequestHandler):
-    """Read-only transparent meter shared by HTTP cache and Distribution routes."""
+    """Read-only streaming meter; one upstream connection per downstream connection."""
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.downstream_id = self.server.meter.connection()
+        self.upstream = None
+        self.upstream_id = None
+        self.connection.settimeout(60)
+
+    def close_upstream(self):
+        if self.upstream is not None:
+            self.upstream.close()
+            self.upstream = None
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            self.close_upstream()
 
     def log_message(self, *_):
         pass
 
     def forward(self):
         self.server.meter.begin()
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port)
         count = 0
-        status = 500
+        status = 502
+        error = None
+        response_started = False
         try:
-            connection.request(self.command, self.path, headers={key: value for key, value in self.headers.items()
-                                                               if key.lower() not in ("host", "connection")})
-            response = connection.getresponse()
+            # Measured routes are bodyless GET/HEAD. Reject bodies instead of
+            # leaving unread bytes to corrupt the next persistent request.
+            if self.headers.get("Transfer-Encoding") or any(
+                    value.strip() != "0" for value in self.headers.get_all("Content-Length", [])):
+                raise ValueError("benchmark read request has a body")
+            if self.upstream is None:
+                self.upstream = http.client.HTTPConnection("127.0.0.1", self.server.upstream_port, timeout=60)
+                self.upstream_id = self.server.meter.connection()
+            request_headers = list(self.headers.items())
+            excluded = hop_headers(request_headers) | {"host"}
+            self.upstream.request(self.command, self.path,
+                                  headers={key: value for key, value in request_headers if key.lower() not in excluded})
+            response = self.upstream.getresponse()
             status = response.status
+            headers = response.getheaders()
+            excluded = hop_headers(headers) | {"server", "date", "content-length"}
+            no_body = self.command == "HEAD" or status < 200 or status in (204, 304)
+            length = response.length
+            chunked = not no_body and length is None
             self.send_response(status)
-            for key, value in response.getheaders():
-                if key.lower() not in ("transfer-encoding", "connection", "server", "date"):
+            for key, value in headers:
+                if key.lower() not in excluded:
                     self.send_header(key, value)
-            self.send_header("Connection", "close")
+            if not no_body:
+                self.send_header("Transfer-Encoding" if chunked else "Content-Length",
+                                 "chunked" if chunked else str(length))
+            elif self.command == "HEAD" or status == 304:
+                # These responses may advertise the representation length.
+                value = response.getheader("Content-Length")
+                if value is not None and "content-length" not in hop_headers(headers):
+                    self.send_header("Content-Length", value)
+            if status < 200:
+                # An upgrade is outside the read-only replay protocol.
+                raise ValueError("unexpected informational response")
             self.end_headers()
-            if self.command != "HEAD":
+            response_started = True
+            if not no_body:
                 for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                    if chunked:
+                        self.wfile.write((format(len(chunk), "x") + "\r\n").encode("ascii"))
                     self.wfile.write(chunk)
+                    if chunked:
+                        self.wfile.write(b"\r\n")
                     count += len(chunk)
+                # HTTPResponse.read(size) can return EOF without raising for a
+                # truncated Content-Length response; never certify that sample.
+                if response.length not in (None, 0):
+                    raise http.client.IncompleteRead(b"", response.length)
+                if chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+            else:
+                # Finalize HTTPResponse even for zero-body statuses/HEAD so
+                # http.client permits the next request on this connection.
+                response.read()
             self.wfile.flush()
-        finally:
-            self.server.meter.record(self.command, self.path, status, count)
-            connection.close()
+            if response.will_close:
+                self.close_upstream()
+        except Exception as exc:
+            error = type(exc).__name__ + ": " + str(exc)
             self.close_connection = True
+            self.close_upstream()
+            if not response_started:
+                # Discard any buffered upstream headers before a local error.
+                self._headers_buffer = []
+                status = 502
+                try:
+                    self.send_error(status, "benchmark proxy failed")
+                except OSError:
+                    pass
+        finally:
+            self.server.meter.record(self.command, self.path, status, count,
+                                     self.downstream_id, self.upstream_id, error)
 
     do_GET = forward
     do_HEAD = forward
@@ -200,6 +298,7 @@ def orchestrate(args):
         "package_attribute": json.loads((work / "inputs.json").read_text())["package"],
         "base_commit": (work / "base-commit").read_text().strip(),
         "candidate_diff_sha256": digest(work / "candidate.diff"),
+        "meter_protocol": "http11-keepalive-v1",
         "benchmark_script_sha256": digest(work / "benchmark.py"),
         "benchmark_launcher_sha256": digest(work / "benchmark.sh"),
         "source": args.source, "package_output": args.output,

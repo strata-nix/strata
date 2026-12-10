@@ -71,11 +71,27 @@ resource use, or general performance parity.
 
 All measured endpoints pass through the same read-only streaming HTTP meter.
 Counters include GET and HEAD requests and response body bytes, excluding HTTP
-headers, request bodies and transport overhead. The shared meter closes each
-proxied connection: measured times include Python forwarding and new-connection
-overhead rather than native persistent-connection behavior. Treat timing ratios
-as results of this instrumented loopback harness, not direct endpoint throughput. The registry remains an ordinary
-Distribution server. GNU time reports elapsed time and Linux maximum RSS,
+headers, request bodies and transport overhead. Instrumentation series
+`http11-keepalive-v1` supports HTTP/1.1 persistence on both transports: each
+client connection owns one serially reused upstream connection until the backend
+closes it. Fixed-length responses retain their length; decoded chunked or
+close-delimited responses are streamed with new chunk framing. Payload counters
+exclude that framing. Hop-by-hop headers and headers named by `Connection` are
+removed in each direction; end-to-end authentication and digest headers remain.
+Each request records downstream and upstream connection IDs, and each measured
+row counts distinct IDs used by its requests. Repeated IDs prove reuse within
+that row; zero-request warm rows have zero connection counts. IDs describe proxy
+connections, not a claim about native connection reuse without those receipts.
+Proxy errors, including truncated fixed-length bodies, invalidate a sample;
+read/connect timeouts are bounded to 60 seconds. No failed proxy sample can
+produce a successful benchmark receipt.
+
+This is a new timing series. Earlier receipts used a forced-close meter and
+cannot establish connection-pooling performance or be used as a timing baseline
+for this series. Run both baseline and candidate with the identical revised
+harness and workload before comparing timings. Times still include Python
+forwarding and loopback overhead, so they are not direct endpoint throughput.
+The registry remains an ordinary Distribution server. GNU time reports elapsed time and Linux maximum RSS,
 including waited children but not a concurrent process-tree sum. Parent wall time
 is also recorded. Server processes and setup/seeding are outside measurement.
 
