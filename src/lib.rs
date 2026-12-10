@@ -305,12 +305,12 @@ impl Registry {
         self.client
             .pull_blob(&self.reference, d, &mut output)
             .await?;
+        // Pinned oci-client pull_blob verifies the descriptor digest and flushes the file.
+        // Only the encoded size and returned file position remain to be checked here.
         let mut file = output.into_std().await;
-        let identity = file_identity(&mut file)?;
-        ensure!(
-            (d.size == -1 || identity.size == d.size as u64) && identity.digest() == d.digest,
-            "blob identity mismatch"
-        );
+        let size = file.metadata()?.len();
+        ensure!(d.size == -1 || size == d.size as u64, "blob identity mismatch");
+        file.seek(SeekFrom::Start(0))?;
         Ok(file)
     }
     async fn upload_blob(&self, mut file: File, descriptor: &OciDescriptor) -> Result<()> {
