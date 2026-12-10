@@ -13,14 +13,14 @@ normal Nix admission. No artifact is imported with that flag.
 
 The producer builds an OCI flake graph with a nested flake, `follows`, and
 non-flake source; substitutes a declared fixed-output input whose original
-URL is unavailable through a separate CLI cache-translation repository;
+URL is unavailable through a separate `strata cache publish` translation repository;
 runs `nix develop -c`; and signs and publishes a three-path closure using
 native `nix copy --to oci+http://…`. Native metadata queries compare NAR
 identities, references, content addresses, deriver and signatures. Repeating
 the native copy must reuse the same complete OCI blobs. Native
 `nix flake archive --json --no-update-lock-file` provides the locked root's
-snapshot path to the companion publisher. The local tree, archived snapshot,
-and published tree must share the native NAR hash and lock graph. A canonical
+snapshot path used by `strata flake publish`. The local tree, archived snapshot,
+and published tree must share the native NAR hash and lock graph. The returned metadata-qualified URI must remain fetchable as a NAR. The harness also exercises `source publish/fetch`, `cache import/get`, and local registry login/status/logout. Help and usage errors run with a Nix-call canary to prove parsing precedes configuration lookup. A canonical
 HTTPS reference is parsed without a network request.
 
 A fresh consumer checks the closure is absent, then runs ordinary `nix build`
@@ -38,7 +38,7 @@ through the OCI non-flake input.
 
 The test prints its disposable evidence directory and retains command
 receipts, registry logs, stores and generated fixture keys for diagnosis.
-Passwords are disposable fixture values. Client and daemon administrator
+Passwords are disposable fixture values passed to login through stdin. Client login/logout preserves an unrelated machine entry in a dedicated private directory; the administrator file remains unchanged. Client and daemon administrator
 configurations name separate mode-0600 netrc files and separate registry
 accounts. Native `nix config show netrc-file` confirms selection, and sanitized
 receipt counts confirm the daemon account performed registry reads. The test
@@ -53,5 +53,5 @@ runtime integration or performance parity.
 
 Native `nix flake publish` is unavailable on both exact tested releases:
 command validation precedes plugin loading. Source publishing uses
-`strata publish-source` with normal native `nix flake lock`, `archive`, and
+`strata flake publish` and `strata source publish` with normal native `nix flake lock`, `archive`, and
 evaluation commands.

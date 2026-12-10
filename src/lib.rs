@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 mod netrc;
+pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
     Reference,
     client::{Client, ClientConfig, ClientProtocol},

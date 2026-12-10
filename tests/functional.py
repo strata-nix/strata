@@ -9,6 +9,7 @@ import shutil
 import time
 import sys
 import urllib.request
+import urllib.parse
 
 root = Path.cwd()
 shared = Path(os.environ["STRATA_SHARED"])
@@ -17,12 +18,23 @@ Path(os.environ["HOME"]).mkdir()
 receipts = []
 
 
-def run(*args, env=None):
-    result = subprocess.run(args, text=True, capture_output=True, env=env)
+def run(*args, env=None, input_text=None, cwd=None):
+    result = subprocess.run(args, text=True, capture_output=True, env=env, input=input_text, cwd=cwd)
+    if input_text and input_text.strip() in result.stdout + result.stderr:
+        raise RuntimeError("CLI exposed credential input")
     receipts.append({"command": list(args), "stdout": result.stdout, "stderr": result.stderr})
+    if cwd is not None:
+        receipts[-1]["cwd"] = str(cwd)
     if result.returncode:
         raise RuntimeError(json.dumps(receipts[-1], indent=2))
     return result.stdout.strip()
+
+
+def source_fetch_matches(reference, path):
+    fetched = subprocess.run(["strata", "source", "fetch", reference], capture_output=True)
+    expected = subprocess.run(["nix-store", "--dump", str(path)], capture_output=True, check=True).stdout
+    assert fetched.returncode == 0 and fetched.stdout == expected
+    receipts.append({"source_fetch": {"reference": reference, "bytes": len(fetched.stdout), "sha256": hashlib.sha256(fetched.stdout).hexdigest()}})
 
 
 config = """experimental-features = nix-command flakes
@@ -71,17 +83,67 @@ auth:
     path: {passwords}
 """)
 auth = base64.b64encode(b"client:fixture-client").decode()
-client_netrc = root / "client.netrc"
-client_netrc.write_text("machine 127.0.0.1 login client password fixture-client\n")
+client_parent = root / "client-auth"
+admin_parent = root / "admin-auth"
+client_parent.mkdir(mode=0o700)
+admin_parent.mkdir(mode=0o700)
+client_netrc = client_parent / "registry.netrc"
+unrelated_entry = "# Preserve this unrelated host.\nmachine unrelated.example login retained password fixture-unrelated\n"
+client_netrc.write_text(unrelated_entry)
 client_netrc.chmod(0o600)
-admin_netrc = root / "administrator.netrc"
+admin_netrc = admin_parent / "registry.netrc"
 admin_netrc.write_text("machine 127.0.0.1 login daemon password fixture-daemon\n")
 admin_netrc.chmod(0o600)
+admin_digest = hashlib.sha256(admin_netrc.read_bytes()).hexdigest()
 assert client_netrc.stat().st_mode & 0o777 == 0o600
 assert admin_netrc.stat().st_mode & 0o777 == 0o600
 os.environ["NIX_CONFIG"] += "netrc-file = " + str(client_netrc) + "\n"
 assert run("nix", "config", "show", "netrc-file") == str(client_netrc)
 assert not (Path(os.environ["HOME"]) / ".docker").exists()
+
+# Help and usage validation must not invoke Nix or read credential settings.
+cli = shutil.which("strata")
+canary_bin = root / "canary-bin"
+canary_bin.mkdir()
+canary = root / "unexpected-nix-call"
+for executable in ("nix", "nix-store"):
+    probe = canary_bin / executable
+    probe.write_text("#!" + sys.executable + "\nfrom pathlib import Path\nPath(" + repr(str(canary)) + ").touch()\nraise SystemExit(99)\n")
+    probe.chmod(0o700)
+help_env = os.environ.copy()
+help_env["PATH"] = str(canary_bin)
+help_env["NIX_CONFIG"] = "netrc-file = " + str(root / "missing-credentials") + "\n"
+help_cases = [(), ("source",), ("flake",), ("cache",), ("registry",), ("registry", "login")]
+assert run(cli, "--version", env=help_env).startswith("strata ")
+for command in help_cases:
+    text = run(cli, *command, "--help", env=help_env)
+    assert "Usage:" in text
+for command in [(), ("unknown-command",), ("publish-source",), ("source", "publish"), ("cache", "publish"), ("registry", "logout")]:
+    result = subprocess.run([cli, *command], env=help_env, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert "Usage:" in result.stderr
+for options in [("--password-stdin",), ("--username", "client")]:
+    result = subprocess.run([cli, "registry", "login", "oci+http://127.0.0.1:15000", "--netrc-file", str(client_netrc), *options], env=help_env, input="", text=True, capture_output=True)
+    assert result.returncode == 1
+    assert result.stderr
+assert not canary.exists()
+assert not (root / "missing-credentials").exists()
+
+registry_host = "oci+http://127.0.0.1:15000"
+login_args = ("strata", "registry", "login", registry_host, "--netrc-file", str(client_netrc), "--username", "client", "--password-stdin")
+for cycle in range(2):
+    text = run(*login_args, input_text="fixture-client\n")
+    assert "fixture-client" not in text
+    assert client_netrc.stat().st_mode & 0o777 == 0o600
+    assert unrelated_entry in client_netrc.read_text()
+    status = run("strata", "registry", "status", registry_host)
+    assert "configured" in status.lower() and "fixture-client" not in status
+    if cycle == 0:
+        run("strata", "registry", "logout", registry_host, "--netrc-file", str(client_netrc))
+        assert unrelated_entry in client_netrc.read_text()
+        assert "absent" in run("strata", "registry", "status", registry_host).lower()
+assert hashlib.sha256(admin_netrc.read_bytes()).hexdigest() == admin_digest
+receipts.append({"cli_contract": {"help_without_config_access": True, "usage_errors_without_config_access": True, "noninteractive_errors_without_config_access": True, "private_login_logout_roundtrip": True, "unrelated_machine_preserved": True, "administrator_file_unchanged": True}})
 receipts.append({"auth_configuration": {"scope": "client", "netrc_file": str(client_netrc), "mode": "0600", "docker_config_absent": True}})
 repo = "oci+http://127.0.0.1:15000/prototype"
 source_repo = "oci+http://127.0.0.1:15000/source"
@@ -152,7 +214,7 @@ try:
         declared.write_text("FOD_OK")
         expected_hash = run("nix", "hash", "file", "--type", "sha256", "--base16", str(declared))
         fixed_path = run("nix-store", "--add-fixed", "sha256", str(declared))
-        fixed_ref = run("strata", "publish-path", translation_repo, fixed_path).splitlines()[-1]
+        fixed_ref = run("strata", "cache", "publish", "--to", translation_repo, fixed_path).splitlines()[-1]
         assert fixed_ref.startswith(translation_repo + "@sha256:")
         run("nix-store", "--delete", fixed_path)
         os.environ["NIX_CONFIG"] += "substituters = " + translation_repo + "\n"
@@ -163,11 +225,12 @@ try:
         shutil.copytree(Path(os.environ["STRATA_FIXTURE_TOOLS"]) / "bin", ordinary / "bin")
         (ordinary / "setup").write_text(":\n")
         (ordinary / "message").write_text("OCI_SOURCE_OK")
-        ordinary_ref = run("strata", "publish-source", source_repo + ":ordinary", str(ordinary)).splitlines()[-1]
-        duplicate_ref = run("strata", "publish-source", source_repo + ":ordinary-copy", str(ordinary)).splitlines()[-1]
+        ordinary_ref = run("strata", "source", "publish", "--to", source_repo + ":ordinary", str(ordinary)).splitlines()[-1]
+        duplicate_ref = run("strata", "source", "publish", "--to", source_repo + ":ordinary-copy", str(ordinary)).splitlines()[-1]
         assert duplicate_ref.split("@")[-1] == ordinary_ref.split("@")[-1]
         assert ordinary_ref.startswith(source_repo + "@sha256:")
         ordinary_uri = ordinary_ref
+        source_fetch_matches(ordinary_ref, ordinary)
         nested = root / "nested"
         nested.mkdir()
         (nested / "flake.nix").write_text('''{
@@ -183,7 +246,7 @@ try:
             };
           };
         }''' % ordinary_uri)
-        nested_ref = run("strata", "publish-source", source_repo + ":nested", str(nested)).splitlines()[-1]
+        nested_ref = run("strata", "source", "publish", "--to", source_repo + ":nested", str(nested)).splitlines()[-1]
         assert nested_ref.startswith(source_repo + "@sha256:")
         nested_uri = nested_ref
         source = root / "source"
@@ -213,6 +276,7 @@ try:
          args = [ "-c" "echo $(<${raw}/message):$(<${fixed}) > $out; echo ${raw} >> $out; echo ${fixed} >> $out" ];
        }; in {
          value = child.value + ":" + alias.value;
+         sourceLastModified = self.lastModified or 0;
          packages.x86_64-linux.default = package;
          devShells.x86_64-linux.default = package;
        };
@@ -222,9 +286,16 @@ try:
         snapshot_path = Path(snapshot["path"])
         source_hash = run("nix", "hash", "path", "--sri", str(source))
         assert run("nix", "hash", "path", "--sri", str(snapshot_path)) == source_hash
-        source_ref = run("strata", "publish-source", source_repo + ":root", str(snapshot_path)).splitlines()[-1]
+        source_ref = run("strata", "flake", "publish", "--to", source_repo + ":root", cwd=source).splitlines()[-1]
         assert source_ref.startswith(source_repo + "@sha256:")
         source_uri = source_ref
+        source_fetch_matches(source_ref, snapshot_path)
+        source_attrs = urllib.parse.parse_qs(urllib.parse.urlsplit(source_ref).query)
+        assert source_attrs.get("narHash") == [source_hash]
+        if "lastModified" in source_attrs:
+            local_modified = run("nix", "eval", "--json", "path:" + str(source) + "#sourceLastModified")
+            assert run("nix", "eval", "--json", source_ref + "#sourceLastModified") == local_modified
+        receipts.append({"source_metadata": {"native_narHash_bound": True, "lastModified_preserved": "lastModified" in source_attrs, "optional_metadata_requires_native_root_binding": True}})
         metadata = json.loads(run("nix", "flake", "metadata", "--json", source_repo + ":root"))
         assert metadata["locks"] == json.loads((source / "flake.lock").read_text())
         assert metadata["locked"]["narHash"] == source_hash
@@ -235,9 +306,16 @@ try:
         assert Path(output).read_text().splitlines()[0] == "OCI_SOURCE_OK:FOD_OK"
         run("nix", "flake", "archive", "--json", source_uri)
         assert run("nix", "develop", source_uri, "-c", os.environ["STRATA_BASH"], "-c", 'printf %s "$STRATA_DEV"') == "DEVELOP_OK"
-        stock_cache = "file://" + str(root / "stock-cache")
+        stock_cache_dir = root / "stock-cache"
+        stock_cache = "file://" + str(stock_cache_dir) + "?compression=none"
         run("nix", "copy", "--to", stock_cache, output)
         run("nix", "path-info", "--store", stock_cache, output)
+        imported_repo = "oci+http://127.0.0.1:15000/imported"
+        imported = run("strata", "cache", "import", "--to", imported_repo, str(stock_cache_dir)).splitlines()
+        assert imported and all(ref.startswith(imported_repo + "@sha256:") for ref in imported)
+        root_key = Path(output).name.split("-", 1)[0] + ".narinfo"
+        imported_info = run("strata", "cache", "get", imported_repo, root_key)
+        assert "StorePath: " + output in imported_info
         stock_flake = root / "stock-flake"
         stock_flake.mkdir()
         (stock_flake / "flake.nix").write_text('{ outputs = { self }: { value = "stock"; }; }')
@@ -285,6 +363,7 @@ finally:
         registry.wait()
     registry_log.close()
     (root / "receipts.json").write_text(json.dumps(receipts, indent=2))
+assert hashlib.sha256(admin_netrc.read_bytes()).hexdigest() == admin_digest
 client_source_requests = sum("auth.user.name=client" in line and "/v2/source/" in line for line in (root / "registry.log").read_text().splitlines())
 assert client_source_requests > 0
 receipts.append({"client_authentication": {"native_setting_source_requests": client_source_requests, "docker_configuration_used": False}})
