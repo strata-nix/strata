@@ -62,3 +62,19 @@ HTTP binary cache with native `nix copy` to transcode xz to OCI zstd. A bounded
 (KiB, Linux waited-child maximum rather than concurrent process-tree sum) for
 source publish/fetch, native copy, and xz import. Measurements and limits are
 embedded in receipts; no throughput or performance parity is claimed.
+
+`tests/metadata_cache.py` checks native narinfo caching against an already
+populated disposable Distribution registry. Run it with the matching Nix/plugin
+configuration, an isolated `XDG_CACHE_HOME`, and a signed fixture path:
+
+```sh
+python3 tests/metadata_cache.py --registry http://127.0.0.1:15001 \
+  --repository cache --store-path /nix/store/HASH-fixture --receipt /scratch/metadata.json
+```
+
+It compares native metadata across a first query, a separate-process warm query
+with zero registry requests, a `narinfo-cache-positive-ttl=0` refresh, and a
+second repository populated through ordinary `nix copy`. It records request
+counts and verifies that metadata reuse and repository isolation follow native
+Nix cache behavior. The caller owns the registry, plugin selection and disposable
+store; this script does not install or configure host services.

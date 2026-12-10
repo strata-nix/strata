@@ -6,6 +6,8 @@
 #include "nix/store/binary-cache-store.hh"
 #include "nix/store/filetransfer.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/nar-info-disk-cache.hh"
+#include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/source-accessor.hh"
@@ -269,7 +271,33 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
-    explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config) {}
+    explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
+    {
+        diskCache = NarInfoDiskCache::get(settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL});
+    }
+
+    void init() override
+    {
+        auto cacheKey = config->getReference().render(/*withParams=*/false);
+#ifdef STRATA_DETERMINATE
+        if (auto cacheInfo = diskCache->upToDateCacheExists(cacheKey)) {
+            applyCacheInfoFields(cacheInfo->fields);
+        } else {
+            auto fields = parseNixCacheInfo();
+            applyCacheInfoFields(fields);
+            diskCache->createCache(cacheKey, config->storeDir, {.fields = std::move(fields)});
+        }
+#else
+        if (auto cacheInfo = diskCache->upToDateCacheExists(cacheKey)) {
+            config->wantMassQuery.setDefault(cacheInfo->wantMassQuery);
+            config->priority.setDefault(cacheInfo->priority);
+        } else {
+            BinaryCacheStore::init();
+            diskCache->createCache(
+                cacheKey, config->storeDir, {.wantMassQuery = config->wantMassQuery, .priority = config->priority});
+        }
+#endif
+    }
 
     std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
