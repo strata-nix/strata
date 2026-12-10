@@ -2,6 +2,9 @@
   description = "OCI sources and binary caching for native Nix";
 
   inputs = {
+    crane.url = "github:ipetkov/crane/v0.24.0";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+    flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nix-upstream.url = "github:NixOS/nix/88907193c54fcd5184cf59d14b693188e2875168";
     nix-determinate.url = "github:DeterminateSystems/nix-src/90aa86e46c7837286517eb40248b9dd0f8803459";
@@ -10,18 +13,21 @@
   };
 
   outputs =
-    inputs@{ self, nixpkgs, ... }:
-    let
+    inputs@{ self, flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      forAllSystems = nixpkgs.lib.genAttrs systems;
       perSystem =
-        system:
+        { system, pkgs, ... }:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
+          mkTransport =
+            packageSet:
+            packageSet.callPackage ./nix/transport.nix {
+              craneLib = inputs.crane.mkLib packageSet;
+            };
           variants = {
             upstream = inputs.nix-upstream;
             determinate = inputs.nix-determinate;
@@ -30,14 +36,14 @@
             variant: input:
             let
               sdkPkgs = input.inputs.nixpkgs.legacyPackages.${system};
-              transport = sdkPkgs.callPackage ./nix/transport.nix { };
+              transport = mkTransport sdkPkgs;
             in
             sdkPkgs.callPackage ./nix/plugin.nix {
               inherit transport variant;
               nix = input.packages.${system}.nix;
             }
           ) variants;
-          transport = pkgs.callPackage ./nix/transport.nix { };
+          transport = mkTransport pkgs;
           checks = {
             scripts =
               pkgs.runCommand "strata-script-checks"
@@ -130,13 +136,7 @@
             ];
           };
         };
-      evaluated = forAllSystems perSystem;
-    in
-    {
-      packages = forAllSystems (system: evaluated.${system}.packages);
-      checks = forAllSystems (system: evaluated.${system}.checks);
-      devShells = forAllSystems (system: evaluated.${system}.devShells);
-      githubActions = inputs.nix-github-actions.lib.mkGithubMatrix {
+      flake.githubActions = inputs.nix-github-actions.lib.mkGithubMatrix {
         checks = self.checks;
         attrPrefix = "checks";
         platforms = inputs.nix-github-actions.lib.githubPlatforms // {
