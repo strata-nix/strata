@@ -1,0 +1,32 @@
+{
+  lib,
+  stdenv,
+  rustPlatform,
+  pkg-config,
+  aws-lc,
+}:
+rustPlatform.buildRustPackage {
+  pname = "strata";
+  version = "0.1.0";
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
+      ../include
+    ];
+  };
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ aws-lc ];
+  cargoLock.lockFile = ../Cargo.lock;
+  postInstall = ''
+    install -Dm644 target/${stdenv.hostPlatform.rust.rustcTarget}/release/libstrata.a $out/lib/libstrata.a
+    install -Dm644 include/strata.h $out/include/strata.h
+  '';
+  meta = {
+    description = "OCI transport and publisher for native Nix";
+    mainProgram = "strata";
+    platforms = [ "x86_64-linux" ];
+  };
+}

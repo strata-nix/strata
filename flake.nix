@@ -1,0 +1,107 @@
+{
+  description = "OCI sources and binary caching for native Nix";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nix-upstream.url = "github:NixOS/nix/88907193c54fcd5184cf59d14b693188e2875168";
+    nix-determinate.url = "github:DeterminateSystems/nix-src/90aa86e46c7837286517eb40248b9dd0f8803459";
+    nix-github-actions.url = "github:nix-community/nix-github-actions/f4158fa080ef4503c8f4c820967d946c2af31ec9";
+    nix-github-actions.inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs =
+    inputs@{ self, nixpkgs, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      variants = {
+        upstream = inputs.nix-upstream;
+        determinate = inputs.nix-determinate;
+      };
+      packages = pkgs.lib.mapAttrs (
+        variant: input:
+        let
+          sdkPkgs = input.inputs.nixpkgs.legacyPackages.${system};
+          transport = sdkPkgs.callPackage ./nix/transport.nix { };
+        in
+        sdkPkgs.callPackage ./nix/plugin.nix {
+          inherit transport variant;
+          nix = input.packages.${system}.nix;
+        }
+      ) variants;
+      transport = pkgs.callPackage ./nix/transport.nix { };
+      checks = {
+        scripts =
+          pkgs.runCommand "strata-script-checks"
+            {
+              nativeBuildInputs = [
+                pkgs.shellcheck
+                pkgs.python3
+              ];
+              src = ./tests;
+            }
+            ''
+              shellcheck $src/functional.sh
+              python -c 'import ast, pathlib; ast.parse(pathlib.Path("'"$src"'/functional.py").read_text())'
+              touch $out
+            '';
+        workflow =
+          pkgs.runCommand "strata-workflow-check"
+            {
+              nativeBuildInputs = [ pkgs.actionlint ];
+              src = ./.github/workflows;
+            }
+            ''
+              actionlint $src/ci.yml
+              touch $out
+            '';
+        inherit transport;
+        plugin-upstream = packages.upstream;
+        plugin-determinate = packages.determinate;
+      };
+    in
+    {
+      packages.${system} = {
+        default = transport;
+        strata = transport;
+        fixture-tools = pkgs.runCommand "strata-static-source-tools" { } ''
+          mkdir -p $out/bin
+          cp ${pkgs.pkgsStatic.bash}/bin/bash $out/bin/bash
+          cp ${pkgs.pkgsStatic.busybox}/bin/busybox $out/bin/busybox
+        '';
+        test-git = pkgs.gitMinimal;
+        test-tools = pkgs.buildEnv {
+          name = "strata-test-tools";
+          paths = with pkgs; [
+            bash
+            coreutils
+            python3
+            distribution
+            bubblewrap
+            apacheHttpd
+          ];
+        };
+        inherit (checks) plugin-upstream plugin-determinate;
+        nix-upstream = inputs.nix-upstream.packages.${system}.nix;
+        nix-determinate = inputs.nix-determinate.packages.${system}.nix;
+      };
+      checks.${system} = checks;
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [
+          cargo
+          rustc
+          pkg-config
+          clang-tools
+          actionlint
+          nixfmt
+          shellcheck
+          python3
+          distribution
+        ];
+      };
+      githubActions = inputs.nix-github-actions.lib.mkGithubMatrix {
+        checks.${system} = checks;
+        attrPrefix = "checks";
+      };
+    };
+}

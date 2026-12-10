@@ -1,0 +1,298 @@
+#include "strata.h"
+#include "nix/fetchers/cache.hh"
+#include "nix/fetchers/fetch-settings.hh"
+#include "nix/fetchers/fetch-to-store.hh"
+#include "nix/fetchers/fetchers.hh"
+#include "nix/store/binary-cache-store.hh"
+#include "nix/store/globals.hh"
+#include "nix/store/store-registration.hh"
+#include "nix/util/file-system.hh"
+#include "nix/util/source-accessor.hh"
+
+#include <exception>
+#include <fcntl.h>
+#include <memory>
+#include <unistd.h>
+
+#ifndef STRATA_NIX_VERSION
+#error Build Strata against an exact Nix package and define STRATA_NIX_VERSION
+#endif
+
+namespace {
+using namespace nix;
+using namespace nix::fetchers;
+
+using RustString = std::unique_ptr<char, decltype(&strata_free)>;
+
+// C++ exceptions must never cross the Rust callback boundary.
+struct Transfer {
+    Sink & sink;
+    std::exception_ptr error;
+
+    static int write(void * context, const unsigned char * bytes, size_t length) noexcept
+    {
+        auto & transfer = *static_cast<Transfer *>(context);
+        try {
+            transfer.sink(std::string_view(reinterpret_cast<const char *>(bytes), length));
+            return 0;
+        } catch (...) {
+            transfer.error = std::current_exception();
+            return -1;
+        }
+    }
+
+    void check(int status, const char * message) const
+    {
+        if (error)
+            std::rethrow_exception(error);
+        if (status != 0)
+            throw Error("Strata OCI transfer failed: %s", message ? message : "object unavailable");
+    }
+};
+
+bool supportedScheme(std::string_view scheme)
+{
+    return scheme == "oci" || scheme == "oci+http";
+}
+
+ParsedURL validateURL(const std::string & reference)
+{
+    auto url = parseURL(reference);
+    if (!supportedScheme(url.scheme) || !url.authority || url.authority->host.empty()
+        || url.authority->user || url.authority->password || !url.fragment.empty())
+        throw Error("Strata requires oci://registry/repository or explicit oci+http://registry/repository");
+    return url;
+}
+
+std::string transportURL(ParsedURL url)
+{
+    url.scheme = url.scheme == "oci+http" ? "http" : "https";
+    url.query.clear();
+    return url.to_string();
+}
+
+bool pinned(const std::string & reference)
+{
+    auto at = reference.rfind("@sha256:");
+    if (at == std::string::npos || reference.size() != at + 72)
+        return false;
+    return reference.find_first_not_of("0123456789abcdef", at + 8) == std::string::npos;
+}
+
+struct OCIInputScheme final : InputScheme {
+    std::string_view schemeName() const override { return "oci"; }
+    std::string schemeDescription() const override { return "OCI source trees with native NAR identity"; }
+
+    const std::map<std::string, AttributeInfo> & allowedAttrs() const override
+    {
+        static const std::map<std::string, AttributeInfo> attrs{
+            {"url", {}}, {"narHash", {}}, {"lastModified", {}}, {"rev", {}}, {"revCount", {}}};
+        return attrs;
+    }
+
+#ifdef STRATA_DETERMINATE
+    std::optional<Input> inputFromURL(const fetchers::Settings &, const ParsedURL & url, bool) const override
+#else
+    std::optional<Input> inputFromURL(const ParsedURL & url, bool) const override
+#endif
+    {
+        if (!supportedScheme(url.scheme))
+            return {};
+        auto base = url;
+        base.query.clear();
+        validateURL(base.to_string());
+        Input input;
+        input.attrs = {{"type", "oci"}, {"url", base.to_string()}};
+        for (const auto & [key, value] : url.query) {
+            if (key == "narHash" || key == "rev")
+                input.attrs[key] = value;
+            else if (key == "lastModified" || key == "revCount") {
+                auto number = string2Int<uint64_t>(value);
+                if (!number)
+                    throw Error("invalid OCI input parameter '%s'", key);
+                input.attrs[key] = *number;
+            } else
+                throw Error("unsupported OCI input parameter '%s'", key);
+        }
+        return input;
+    }
+
+#ifdef STRATA_DETERMINATE
+    std::optional<Input> inputFromAttrs(const fetchers::Settings &, const Attrs & attrs) const override
+#else
+    std::optional<Input> inputFromAttrs(const Attrs & attrs) const override
+#endif
+    {
+        if (maybeGetStrAttr(attrs, "type") != "oci")
+            return {};
+        auto url = validateURL(getStrAttr(attrs, "url"));
+        if (!url.query.empty())
+            throw Error("OCI input URL attributes must put query parameters in separate attributes");
+        Input input;
+        input.attrs = attrs;
+        return input;
+    }
+
+#ifdef STRATA_DETERMINATE
+    ParsedURL toURL(const Input & input, bool) const override
+#else
+    ParsedURL toURL(const Input & input) const override
+#endif
+    {
+        auto url = validateURL(getStrAttr(input.attrs, "url"));
+        url.query = attrsToQuery(input.attrs);
+        for (auto key : {"type", "url", "__final"})
+            url.query.erase(key);
+        return url;
+    }
+
+    bool isLocked(const fetchers::Settings &, const Input & input) const override
+    {
+        return pinned(getStrAttr(input.attrs, "url"));
+    }
+
+    std::pair<ref<SourceAccessor>, Input>
+    getAccessor(const fetchers::Settings & settings, Store & store, const Input & original) const override
+    {
+        Input input = original;
+        auto reference = getStrAttr(input.attrs, "url");
+        auto cacheKey = [](const std::string & ref) {
+            return Cache::Key{"strata-oci-source-v1", {{"url", ref}}};
+        };
+        auto finish = [&](const StorePath & path) {
+            store.addTempRoot(path);
+            auto hash = store.queryPathInfo(path)->narHash;
+            if (auto expected = original.getNarHash(); expected && *expected != hash)
+                throw Error("OCI source NAR hash does not match the locked narHash");
+            auto narHash = hash.to_string(HashFormat::SRI, true);
+            input.attrs["narHash"] = narHash;
+            auto accessor = store.requireStoreObjectAccessor(path);
+            accessor->fingerprint = "strata-oci:" + reference;
+            settings.getCache()->upsert(
+                makeSourcePathToHashCacheKey(
+                    *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
+                {{"hash", narHash}});
+            return std::make_pair(accessor, input);
+        };
+        if (pinned(reference))
+            if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
+                return finish(cached->storePath);
+
+        // Spool the verified transport to disk, keeping whole NARs out of memory.
+        // Native Nix owns decoding, content addressing and the store object lifetime.
+        AutoDelete temporary(createTempDir("", "strata-source", 0700));
+        AutoCloseFD fd(open((temporary.path() / "source.nar").c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+        if (!fd)
+            throw SysError("creating OCI source spool");
+        FdSink sink(fd.get());
+        Transfer transfer{sink, {}};
+        char * digestRaw = nullptr;
+        char * errorRaw = nullptr;
+        auto result = strata_source_get(
+            transportURL(validateURL(reference)).c_str(), Transfer::write, &transfer, &digestRaw, &errorRaw);
+        RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
+        transfer.check(result, error.get());
+        if (!digest)
+            throw Error("OCI source transport did not return a manifest digest");
+        auto url = validateURL(reference);
+        auto path = url.renderPath();
+        auto at = path.rfind('@');
+        auto colon = path.rfind(':');
+        auto slash = path.rfind('/');
+        if (at != std::string::npos)
+            path.erase(at);
+        else if (colon != std::string::npos && colon > slash)
+            path.erase(colon);
+        path += "@" + std::string(digest.get());
+        url.path = pathToUrlPath(std::filesystem::path(path));
+        reference = url.to_string();
+        if (!pinned(reference))
+            throw Error("OCI transport returned an invalid manifest SHA-256");
+        input.attrs["url"] = reference;
+        sink.flush();
+        if (lseek(fd.get(), 0, SEEK_SET) == -1)
+            throw SysError("rewinding OCI source spool");
+        FdSource source(fd.get());
+        auto storePath = store.addToStoreFromDump(source, "source");
+        auto output = finish(storePath);
+        settings.getCache()->upsert(cacheKey(reference), store, output.second.attrs, storePath);
+        return output;
+    }
+};
+
+struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virtual StoreConfig, BinaryCacheStoreConfig {
+    std::string scheme = "oci";
+    std::string authority;
+
+    OCIStoreConfig(const Params & params) : StoreConfig(params, FilePathType::Unix), BinaryCacheStoreConfig(params) {}
+    OCIStoreConfig(std::string_view scheme, std::string_view authority, const Params & params)
+        : OCIStoreConfig(params)
+    {
+        this->scheme = scheme;
+        this->authority = authority;
+        validateURL(std::string(scheme) + "://" + std::string(authority));
+    }
+    static std::string name() { return "Strata OCI Binary Cache"; }
+    static StringSet uriSchemes() { return {"oci", "oci+http"}; }
+    static std::string doc() { return "Read-only OCI cache with native Nix signatures and NAR admission."; }
+    StoreReference getReference() const override
+    {
+        return {.variant = StoreReference::Specified{.scheme = scheme, .authority = authority}, .params = getQueryParams()};
+    }
+    ref<Store> openStore() const override;
+};
+
+struct OCIStore final : virtual BinaryCacheStore {
+    ref<OCIStoreConfig> config;
+    explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config) {}
+
+    std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
+    void upsertFile(const std::string &, RestartableSource &, const std::string &, uint64_t) override
+    {
+        throw Error("Strata OCI cache is read-only; publish using strata publish-path or publish-cache");
+    }
+    bool fileExists(const std::string & path) override
+    {
+        try {
+            NullSink sink;
+            getFile(path, sink);
+            return true;
+        } catch (NoSuchBinaryCacheFile &) {
+            return false;
+        }
+    }
+    void getFile(const std::string & path, Sink & sink) override
+    {
+        if (path == "nix-cache-info") {
+            sink("StoreDir: " + storeDir + "\nWantMassQuery: 0\nPriority: 40\n");
+            return;
+        }
+        Transfer transfer{sink, {}};
+        char * errorRaw = nullptr;
+        auto result = strata_cache_get(
+            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(), path.c_str(),
+            Transfer::write, &transfer, &errorRaw);
+        RustString error(errorRaw, strata_free);
+        if (transfer.error)
+            std::rethrow_exception(transfer.error);
+        if (result == 1)
+            throw NoSuchBinaryCacheFile("OCI cache has no '%s'", path);
+        transfer.check(result, error.get());
+    }
+};
+
+ref<Store> OCIStoreConfig::openStore() const
+{
+    auto store = make_ref<OCIStore>(ref{std::const_pointer_cast<OCIStoreConfig>(shared_from_this())});
+    store->init();
+    return store;
+}
+} // namespace
+
+extern "C" void nix_plugin_entry()
+{
+    if (nix::nixVersion != STRATA_NIX_VERSION)
+        throw nix::Error("Strata plugin requires Nix %s, running %s", STRATA_NIX_VERSION, nix::nixVersion);
+    nix::fetchers::registerInputScheme(std::make_unique<OCIInputScheme>());
+    static nix::RegisterStoreImplementation<OCIStoreConfig> store;
+}

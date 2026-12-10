@@ -32,6 +32,17 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
+fn registry_auth(credential: DockerCredential) -> Result<RegistryAuth> {
+    match credential {
+        DockerCredential::UsernamePassword(username, password) => {
+            Ok(RegistryAuth::Basic(username, password))
+        }
+        DockerCredential::IdentityToken(_) => bail!(
+            "Docker identity/refresh token exchange is unsupported; configure a registry username and password or PAT in Docker credentials"
+        ),
+    }
+}
+
 pub struct Registry {
     pub client: Client,
     pub reference: Reference,
@@ -64,8 +75,7 @@ impl Registry {
             "registry authority was normalized unexpectedly"
         );
         let auth = match docker_credential::get_credential(authority) {
-            Ok(DockerCredential::UsernamePassword(u, p)) => RegistryAuth::Basic(u, p),
-            Ok(DockerCredential::IdentityToken(t)) => RegistryAuth::Bearer(t),
+            Ok(credential) => registry_auth(credential)?,
             Err(
                 CredentialRetrievalError::ConfigNotFound
                 | CredentialRetrievalError::NoCredentialConfigured,
@@ -502,6 +512,28 @@ fn transfer(mut file: File, sink: Sink, ctx: *mut c_void) -> Result<()> {
     }
     Ok(())
 }
+fn is_missing(error: &anyhow::Error) -> bool {
+    use oci_client::errors::{OciDistributionError, OciErrorCode};
+    match error.downcast_ref::<OciDistributionError>() {
+        Some(
+            OciDistributionError::ImageManifestNotFoundError(_)
+            | OciDistributionError::ServerError { code: 404, .. },
+        ) => true,
+        Some(OciDistributionError::RegistryError { envelope, .. }) => {
+            !envelope.errors.is_empty()
+                && envelope.errors.iter().all(|e| {
+                    matches!(
+                        e.code,
+                        OciErrorCode::ManifestUnknown
+                            | OciErrorCode::NameUnknown
+                            | OciErrorCode::BlobUnknown
+                            | OciErrorCode::NotFound
+                    )
+                })
+        }
+        _ => false,
+    }
+}
 fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_int {
     if !error.is_null() {
         unsafe {
@@ -511,18 +543,7 @@ fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_int {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
-            let missing = e
-                .downcast_ref::<oci_client::errors::OciDistributionError>()
-                .is_some_and(|e| {
-                    matches!(
-                        e,
-                        oci_client::errors::OciDistributionError::ImageManifestNotFoundError(_)
-                            | oci_client::errors::OciDistributionError::ServerError {
-                                code: 404,
-                                ..
-                            }
-                    )
-                });
+            let missing = is_missing(&e);
             unsafe {
                 set_string(error, format!("{e:#}"));
             }
@@ -589,6 +610,79 @@ pub unsafe extern "C" fn strata_free(p: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn docker_credentials_preserve_basic_and_reject_identity_tokens() {
+        let auth = registry_auth(DockerCredential::UsernamePassword(
+            "user".into(),
+            "pat".into(),
+        ))
+        .unwrap();
+        assert_eq!(auth, RegistryAuth::Basic("user".into(), "pat".into()));
+        let error = registry_auth(DockerCredential::IdentityToken("fixture-secret".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("identity/refresh token exchange is unsupported"));
+        assert!(error.contains("username and password or PAT"));
+        assert!(!error.contains("fixture-secret"));
+    }
+    #[test]
+    fn registry_missing_envelopes_are_cache_misses() {
+        use oci_client::errors::OciDistributionError;
+        for code in [
+            "MANIFEST_UNKNOWN",
+            "NAME_UNKNOWN",
+            "BLOB_UNKNOWN",
+            "NOT_FOUND",
+        ] {
+            let envelope =
+                serde_json::from_value(serde_json::json!({"errors":[{"code":code}]})).unwrap();
+            let error = OciDistributionError::RegistryError {
+                envelope,
+                url: "https://registry.example/v2/test".into(),
+            };
+            assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), 1);
+        }
+        for codes in [
+            vec!["UNAUTHORIZED"],
+            vec!["DENIED"],
+            vec!["MANIFEST_UNKNOWN", "DENIED"],
+            vec![],
+        ] {
+            let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();
+            let error = OciDistributionError::RegistryError {
+                envelope,
+                url: "https://registry.example/v2/test".into(),
+            };
+            assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+        }
+    }
+    #[test]
+    #[ignore = "requires disposable registry in STRATA_TEST_REGISTRY and isolated Docker credentials"]
+    fn registry_cache_miss() {
+        let repository = CString::new(std::env::var("STRATA_TEST_REGISTRY").unwrap()).unwrap();
+        let key = CString::new("00000000000000000000000000000000.narinfo").unwrap();
+        let mut error = std::ptr::null_mut();
+        let result = unsafe {
+            strata_cache_get(
+                repository.as_ptr(),
+                key.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                &mut error,
+            )
+        };
+        let message = if error.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        unsafe {
+            strata_free(error);
+        }
+        assert_eq!(result, 1, "{message}");
+    }
     #[test]
     fn explicit_reference() {
         let r: Reference = "example.com/team/source:latest".parse().unwrap();
