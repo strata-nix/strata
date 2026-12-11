@@ -323,8 +323,25 @@ fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Val
                 ) {
                     continue;
                 }
-                if key == "ref" && forge_ref_resolved(attrs, locked_value, replay) {
-                    continue;
+                if key == "ref" {
+                    // Native registry resolution may forward a ref from an
+                    // indirect alias to a concrete forge input. Validate the
+                    // concrete transition, not the unresolved alias identity.
+                    let concrete = if name == "original"
+                        && attrs.get("type").and_then(|value| value.as_str()) == Some("indirect")
+                        && !attrs.contains_key("rev")
+                    {
+                        metadata
+                            .get("resolved")
+                            .and_then(|value| value.as_object())
+                            .filter(|resolved| resolved.get("ref") == Some(value))
+                    } else {
+                        Some(attrs)
+                    };
+                    if concrete.is_some_and(|attrs| forge_ref_resolved(attrs, locked_value, replay))
+                    {
+                        continue;
+                    }
                 }
                 ensure!(
                     replay.get(key) == Some(value),
@@ -923,5 +940,26 @@ mod tests {
         });
         let replay = serde_json::json!({"type":"tarball","url":"https://example.invalid/tree.tar.gz","narHash":"tree"});
         assert!(verify_selector_replay(&metadata, &replay).is_err());
+    }
+    #[test]
+    fn native_indirect_forge_forwarded_ref_replay() {
+        let rev = "1111111111111111111111111111111111111111";
+        let resolved = serde_json::json!({"type":"github","owner":"team","repo":"project","host":"forge.example","ref":"stable"});
+        let locked = serde_json::json!({"type":"github","owner":"team","repo":"project","host":"forge.example","rev":rev,"narHash":"tree"});
+        let replay = locked.clone();
+        let metadata = serde_json::json!({
+            "original":{"type":"indirect","id":"alias","ref":"stable"},
+            "resolved":resolved,"locked":locked
+        });
+        verify_selector_replay(&metadata, &replay).unwrap();
+        let mut wrong_ref = metadata.clone();
+        wrong_ref["original"]["ref"] = serde_json::json!("other");
+        assert!(verify_selector_replay(&wrong_ref, &replay).is_err());
+        let mut wrong_host = metadata.clone();
+        wrong_host["resolved"]["host"] = serde_json::json!("other.example");
+        assert!(verify_selector_replay(&wrong_host, &replay).is_err());
+        let mut lost_option = metadata.clone();
+        lost_option["original"]["allRefs"] = serde_json::json!(true);
+        assert!(verify_selector_replay(&lost_option, &replay).is_err());
     }
 }
