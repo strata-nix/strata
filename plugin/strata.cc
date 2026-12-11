@@ -13,7 +13,6 @@
 #include "nix/util/source-accessor.hh"
 
 #include <exception>
-#include <fcntl.h>
 #include <memory>
 #include <unistd.h>
 
@@ -228,26 +227,25 @@ struct OCIInputScheme final : InputScheme {
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
                 return finish(cached->storePath);
 
-        // Spool the verified transport to disk, keeping whole NARs out of memory.
+        // Take ownership of the transport's fully verified, private NAR spool.
         // Native Nix owns decoding, content addressing and the store object lifetime.
         // OCI always returns a native materialized store object accessor, including
         // when the evaluator lazily handles other source trees.
-        AutoDelete temporary(createTempDir("", "strata-source", 0700));
-        AutoCloseFD fd(open((temporary.path() / "source.nar").c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
-        if (!fd)
-            throw SysError("creating OCI source spool");
-        FdSink sink(fd.get());
-        Transfer transfer{sink, {}};
+        int fdRaw = -1;
         char * digestRaw = nullptr;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        auto result = strata_source_get(
+        auto result = strata_source_get_fd(
             transportURL(validateURL(reference)).c_str(), &transport.value,
-            Transfer::write, &transfer, &digestRaw, &errorRaw);
+            &fdRaw, &digestRaw, &errorRaw);
+        AutoCloseFD fd(fdRaw);
         RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
-        transfer.check(result, error.get());
+        if (result != 0)
+            throw Error("Strata OCI transfer failed: %s", error ? error.get() : "object unavailable");
         if (!digest)
             throw Error("OCI source transport did not return a manifest digest");
+        if (!fd)
+            throw Error("OCI source transport did not return a file descriptor");
         auto url = validateURL(reference);
         auto path = url.renderPath();
         auto at = path.rfind('@');
@@ -263,7 +261,6 @@ struct OCIInputScheme final : InputScheme {
         if (!pinned(reference))
             throw Error("OCI transport returned an invalid manifest SHA-256");
         input.attrs["url"] = reference;
-        sink.flush();
         if (lseek(fd.get(), 0, SEEK_SET) == -1)
             throw SysError("rewinding OCI source spool");
         FdSource source(fd.get());

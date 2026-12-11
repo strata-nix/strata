@@ -19,7 +19,9 @@ typedef int (*strata_sink)(void *, const unsigned char *, size_t);
  * or native nar/<52-character-Nix32-SHA256>.nar[.zst|.xz]. NAR writes precede metadata.
  * Output strings belong to Rust; free each with strata_free. Calls are synchronous.
  * All input/output pointers must remain valid for the call. */
-int strata_source_get(const char *, const strata_transport_settings *settings, strata_sink, void *, char **resolved_digest, char **error);
+/* On success, owns and returns the already verified, rewound NAR file descriptor.
+ * The caller closes it exactly once. On failure *fd is -1; no file is transferred. */
+int strata_source_get_fd(const char *, const strata_transport_settings *settings, int *fd, char **resolved_digest, char **error);
 int strata_cache_get(const char *, const strata_transport_settings *settings, const char *, strata_sink, void *, char **error);
 /* Read session owns connection pool and runtime; only the HTTP transport is retained.
  * The caller must free it after all synchronous read operations have returned. */

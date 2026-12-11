@@ -23,6 +23,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    os::fd::IntoRawFd,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -953,30 +954,42 @@ unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<Tr
         stalled_download_timeout: value.stalled_download_timeout,
     })
 }
+/// Returns the owned, verified NAR file without copying its bytes.
 /// # Safety
 /// Pointers must be valid C strings/output pointers for the duration of this call.
+/// On success the caller owns the returned descriptor and must close it exactly once.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_source_get(
+pub unsafe extern "C" fn strata_source_get_fd(
     reference: *const c_char,
     settings: *const StrataTransportSettings,
-    sink: Option<Sink>,
-    ctx: *mut c_void,
+    fd: *mut c_int,
     resolved: *mut *mut c_char,
     error: *mut *mut c_char,
 ) -> c_int {
+    if !fd.is_null() {
+        unsafe {
+            *fd = -1;
+        }
+    }
     if !resolved.is_null() {
         unsafe {
             *resolved = std::ptr::null_mut();
         }
     }
     ffi(error, || {
+        ensure!(
+            !fd.is_null() && !resolved.is_null(),
+            "missing source output"
+        );
         let (file, id) = runtime()?
             .block_on(source_get(unsafe { input(reference)? }, &unsafe {
                 transport_settings(settings)?
             }))?;
-        transfer(file, sink.context("null sink")?, ctx)?;
+        // source_get returns the private tempfile at offset zero, only after
+        // every existing transport, decoded identity and size check succeeds.
         unsafe {
             set_string(resolved, id);
+            *fd = file.into_raw_fd();
         }
         Ok(())
     })
@@ -1204,6 +1217,33 @@ mod tests {
     use super::*;
     use oci_transport::reader_identity;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn source_fd_reports_failure_without_transferring_a_file() {
+        let settings = StrataTransportSettings {
+            netrc_file: c"/dev/null".as_ptr(),
+            ca_file: c"".as_ptr(),
+            connect_timeout: 2,
+            stalled_download_timeout: 2,
+        };
+        let mut fd = -2;
+        let mut resolved = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        let result = unsafe {
+            strata_source_get_fd(
+                c"not-an-oci-reference".as_ptr(),
+                &settings,
+                &mut fd,
+                &mut resolved,
+                &mut error,
+            )
+        };
+        assert_eq!(result, -1);
+        assert_eq!(fd, -1);
+        assert!(resolved.is_null());
+        assert!(!error.is_null());
+        unsafe { strata_free(error) };
+    }
+
     #[test]
     fn native_read_session_retains_one_runtime_across_callers() {
         let session = CacheReadSession::default();
