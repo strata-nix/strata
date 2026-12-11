@@ -7,7 +7,7 @@
   xz,
 }:
 let
-  ociClientRev = "82643c044289e045ea64999a6c98a734fa5d6dfe";
+  ociClientRev = "254dedcd6572000e13955e15eb2d8eaa174d77bd";
   commonArgs = {
     pname = "strata";
     version = "0.1.0";
@@ -30,7 +30,7 @@ let
     env.ZSTD_SYS_USE_PKG_CONFIG = "1";
     strictDeps = true;
     outputHashes."git+https://github.com/strata-nix/rust-oci-client.git?rev=${ociClientRev}#${ociClientRev}" =
-      "sha256-P6vMCmeoxidrZIdY5xDL9tJdFhytOWdr9RwTRNZX/kw=";
+      "sha256-AI4zlN8nPwd+YSQM6wP0I9F3nezHUSpHQ29+jJ8fNuo=";
   };
 in
 craneLib.buildPackage (

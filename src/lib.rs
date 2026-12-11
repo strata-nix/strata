@@ -670,9 +670,9 @@ async fn cache_has_read(
         let d = any_nar_descriptor(key)?;
         let r = Registry::new_read(repository, settings, pool)?;
         r.transport
-            .auth(&r.reference, &r.auth, RegistryOperation::Pull)
-            .await?;
-        return Ok(r.transport.blob_exists(&r.reference, &d.digest).await?);
+            .store_auth_if_needed(&r.reference, &r.auth)
+            .await;
+        return r.transport.blob_exists(&r.reference, &d.digest).await;
     }
     match cache_get_read(repository, settings, key, pool).await {
         Ok(_) => Ok(true),
@@ -697,8 +697,8 @@ async fn cache_get_read(
         let d = any_nar_descriptor(key)?;
         let r = Registry::new_read(repository, settings, pool)?;
         r.transport
-            .auth(&r.reference, &r.auth, RegistryOperation::Pull)
-            .await?;
+            .store_auth_if_needed(&r.reference, &r.auth)
+            .await;
         return r.blob_optional_size(&d).await;
     }
     let hash = key
@@ -1337,6 +1337,64 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repository = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+        let id = digest(b"blob");
+        let key = format!("nar/{}-4.nar", id.strip_prefix("sha256:").unwrap());
+        let server = std::thread::spawn(move || {
+            for method in ["HEAD", "GET"] {
+                for authorized in [false, true] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+                    assert_eq!(
+                        lines.next().unwrap(),
+                        format!("{method} /v2/cache/blobs/{id} HTTP/1.1")
+                    );
+                    let auth = lines
+                        .take_while(|s| !s.is_empty())
+                        .find(|s| s.to_ascii_lowercase().starts_with("authorization:"));
+                    assert_eq!(
+                        auth.as_deref().map(|s| s.split_once(':').unwrap().1.trim()),
+                        authorized.then_some("Basic dXNlcjpwYXNz")
+                    );
+                    let reply = if authorized {
+                        "200 OK\r\nContent-Length: 4"
+                    } else {
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"registry\"\r\nContent-Length: 0"
+                    };
+                    write!(stream, "HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n").unwrap();
+                    if authorized && method == "GET" {
+                        stream.write_all(b"blob").unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut netrc = tempfile::NamedTempFile::new().unwrap();
+        writeln!(netrc, "machine 127.0.0.1 login user password pass").unwrap();
+        let settings = TransportSettings {
+            netrc_file: netrc.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let rt = runtime().unwrap();
+        assert!(
+            rt.block_on(cache_has(&repository, &settings, &key))
+                .unwrap()
+        );
+        let mut blob = rt
+            .block_on(cache_get(&repository, &settings, &key))
+            .unwrap();
+        let mut bytes = Vec::new();
+        blob.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"blob");
+        server.join().unwrap();
     }
 
     #[test]

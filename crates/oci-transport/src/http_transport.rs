@@ -24,6 +24,7 @@ fn validate_policy(config: &ClientConfig) -> Result<()> {
 fn build_http(config: &ClientConfig) -> Result<reqwest::Client> {
     validate_policy(config)?;
     let mut builder = reqwest::Client::builder()
+        .redirect(oci_client::transport::registry_redirect_policy())
         .user_agent(config.user_agent)
         .https_only(matches!(config.protocol, ClientProtocol::Https));
     if !config.tls_certs_only.is_empty() {

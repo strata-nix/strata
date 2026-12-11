@@ -57,6 +57,13 @@ impl Transport {
         Ok(())
     }
 
+    /// Register credentials for a direct blob read without starting a separate exchange.
+    pub async fn store_auth_if_needed(&self, reference: &Reference, auth: &RegistryAuth) {
+        self.client
+            .store_auth_if_needed(reference.resolve_registry(), auth)
+            .await;
+    }
+
     pub async fn pull_manifest_raw(
         &self,
         reference: &Reference,

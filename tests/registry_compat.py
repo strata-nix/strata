@@ -147,7 +147,7 @@ def main(args):
     tls_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_server.load_cert_chain(tls_cert, tls_key)
     token_config = root / "token-registry.yml"
-    token_config.write_text(f"version: 0.1\nlog:\n  level: info\nstorage:\n  filesystem:\n    rootdirectory: {root}/token-registry\nhttp:\n  addr: 127.0.0.1:15003\n  tls:\n    certificate: {tls_cert}\n    key: {tls_key}\nauth:\n  token:\n    realm: https://localhost:15002/token\n    service: strata-disposable\n    issuer: strata-disposable\n    rootcertbundle: {certificate}\n    signingalgorithms: [RS256]\n")
+    token_config.write_text(f"version: 0.1\nlog:\n  level: info\nstorage:\n  filesystem:\n    rootdirectory: {root}/token-registry\nhttp:\n  addr: 127.0.0.1:15003\n  tls:\n    certificate: {tls_cert}\n    key: {tls_key}\nauth:\n  token:\n    realm: https://127.0.0.1:15002/token\n    service: strata-disposable\n    issuer: strata-disposable\n    rootcertbundle: {certificate}\n    signingalgorithms: [RS256]\n")
     http.server.ThreadingHTTPServer.request_queue_size = 128
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 15002), TokenFixture)
     server.socket = tls_server.wrap_socket(server.socket, server_side=True)
