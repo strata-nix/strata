@@ -9,11 +9,17 @@
 #include "nix/store/nar-info-disk-cache.hh"
 #include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
+#include "nix/util/config-global.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/source-accessor.hh"
 
+#include <nlohmann/json.hpp>
+
 #include <exception>
+#include <map>
 #include <memory>
+#include <regex>
+#include <vector>
 #include <unistd.h>
 
 #ifndef STRATA_NIX_VERSION
@@ -25,6 +31,18 @@ using namespace nix;
 using namespace nix::fetchers;
 
 using RustString = std::unique_ptr<char, decltype(&strata_free)>;
+
+struct StrataSettings : Config {
+    Setting<std::string> sourceMirrors{
+        this, "{}", "strata-source-mirrors",
+        "JSON map from OCI source prefixes to ordered mirror prefixes for digest-pinned inputs."};
+};
+
+StrataSettings & strataSettings()
+{
+    static StrataSettings settings;
+    return settings;
+}
 
 // Keep the backing strings alive for the complete synchronous Rust call.
 struct NativeTransportSettings {
@@ -109,6 +127,87 @@ bool pinned(const std::string & reference)
     if (at == std::string::npos || reference.size() != at + 72)
         return false;
     return reference.find_first_not_of("0123456789abcdef", at + 8) == std::string::npos;
+}
+
+void validateMirrorPrefix(const std::string & prefix)
+{
+    if (prefix.empty() || prefix.find_first_of("@%?#\\") != std::string::npos)
+        throw Error("strata-source-mirrors requires registry or registry/repository prefixes");
+    auto url = validateURL("oci://" + prefix);
+    if (url.renderAuthorityAndPath() != prefix)
+        throw Error("strata-source-mirrors requires canonical registry prefixes");
+    // OCI Distribution repository name grammar. A registry-only prefix is also valid.
+    static const std::regex repository(R"(/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*)");
+    auto path = url.renderPath();
+    if (!path.empty() && !std::regex_match(path, repository))
+        throw Error("strata-source-mirrors requires untagged OCI repository prefixes");
+}
+
+std::vector<std::string> sourceMirrorCandidates(const ParsedURL & origin, const std::string & transport)
+{
+    const auto & setting = strataSettings().sourceMirrors.get();
+    if (origin.scheme != "oci" || setting == "{}" || !pinned(transport))
+        return {};
+
+    auto reference = std::string_view(transport).substr(std::string_view("https://").size());
+    auto digest = reference.rfind('@');
+    auto repository = reference.substr(0, digest);
+    if (repository.find(':', repository.rfind('/')) != std::string_view::npos)
+        return {}; // A tag selector is outside the mirror policy.
+
+    using MirrorRules = std::map<std::string, std::vector<std::string>, std::less<>>;
+    MirrorRules rules;
+    try {
+        rules = nlohmann::json::parse(setting).get<MirrorRules>();
+    } catch (const nlohmann::json::exception &) {
+        throw Error("strata-source-mirrors must be a JSON object mapping prefixes to arrays of prefixes");
+    }
+    for (const auto & [prefix, mirrors] : rules) {
+        validateMirrorPrefix(prefix);
+        for (const auto & mirror : mirrors)
+            validateMirrorPrefix(mirror);
+    }
+
+    for (auto prefix = repository; ; prefix = prefix.substr(0, prefix.rfind('/'))) {
+        if (auto rule = rules.find(prefix); rule != rules.end()) {
+            std::vector<std::string> candidates;
+            for (const auto & mirror : rule->second)
+                candidates.push_back("https://" + mirror + std::string(reference.substr(prefix.size())));
+            return candidates;
+        }
+        if (!prefix.contains('/'))
+            return {};
+    }
+}
+
+std::pair<AutoCloseFD, RustString> fetchSource(const ParsedURL & origin)
+{
+    auto transportOrigin = transportURL(origin);
+    NativeTransportSettings transport;
+    auto attempt = [&](const std::string & candidate) -> std::pair<AutoCloseFD, RustString> {
+        int fdRaw = -1;
+        char * digestRaw = nullptr;
+        char * errorRaw = nullptr;
+        auto result = strata_source_get_fd(
+            candidate.c_str(), &transport.value, &fdRaw, &digestRaw, &errorRaw);
+        AutoCloseFD fd(fdRaw);
+        RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
+        if (result != 0)
+            throw Error("Strata OCI transfer failed: %s", error ? error.get() : "object unavailable");
+        if (!digest)
+            throw Error("OCI source transport did not return a manifest digest");
+        if (!fd)
+            throw Error("OCI source transport did not return a file descriptor");
+        return {std::move(fd), std::move(digest)};
+    };
+    for (const auto & candidate : sourceMirrorCandidates(origin, transportOrigin)) {
+        try {
+            return attempt(candidate);
+        } catch (const Error & error) {
+            debug("Strata OCI source mirror '%s' failed: %s", candidate, error.what());
+        }
+    }
+    return attempt(transportOrigin);
 }
 
 struct OCIInputScheme final : InputScheme {
@@ -231,33 +330,24 @@ struct OCIInputScheme final : InputScheme {
         // Native Nix owns decoding, content addressing and the store object lifetime.
         // OCI always returns a native materialized store object accessor, including
         // when the evaluator lazily handles other source trees.
-        int fdRaw = -1;
-        char * digestRaw = nullptr;
-        char * errorRaw = nullptr;
-        NativeTransportSettings transport;
-        auto result = strata_source_get_fd(
-            transportURL(validateURL(reference)).c_str(), &transport.value,
-            &fdRaw, &digestRaw, &errorRaw);
-        AutoCloseFD fd(fdRaw);
-        RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
-        if (result != 0)
-            throw Error("Strata OCI transfer failed: %s", error ? error.get() : "object unavailable");
-        if (!digest)
-            throw Error("OCI source transport did not return a manifest digest");
-        if (!fd)
-            throw Error("OCI source transport did not return a file descriptor");
         auto url = validateURL(reference);
-        auto path = url.renderPath();
-        auto at = path.rfind('@');
-        auto colon = path.rfind(':');
-        auto slash = path.rfind('/');
-        if (at != std::string::npos)
-            path.erase(at);
-        else if (colon != std::string::npos && colon > slash)
-            path.erase(colon);
-        path += "@" + std::string(digest.get());
-        url.path = pathToUrlPath(std::filesystem::path(path));
-        reference = url.to_string();
+        auto [fd, digest] = fetchSource(url);
+        if (pinned(reference)) {
+            if (reference.substr(reference.rfind('@') + 1) != digest.get())
+                throw Error("OCI transport returned a different manifest digest from the pinned source");
+        } else {
+            auto path = url.renderPath();
+            auto at = path.rfind('@');
+            auto colon = path.rfind(':');
+            auto slash = path.rfind('/');
+            if (at != std::string::npos)
+                path.erase(at);
+            else if (colon != std::string::npos && colon > slash)
+                path.erase(colon);
+            path += "@" + std::string(digest.get());
+            url.path = pathToUrlPath(std::filesystem::path(path));
+            reference = url.to_string();
+        }
         if (!pinned(reference))
             throw Error("OCI transport returned an invalid manifest SHA-256");
         input.attrs["url"] = reference;
@@ -415,6 +505,7 @@ extern "C" void nix_plugin_entry()
 {
     if (nix::nixVersion != STRATA_NIX_VERSION)
         throw nix::Error("Strata plugin requires Nix %s, running %s", STRATA_NIX_VERSION, nix::nixVersion);
+    static nix::GlobalConfig::Register config(&strataSettings());
     nix::fetchers::registerInputScheme(std::make_unique<OCIInputScheme>());
     static nix::RegisterStoreImplementation<OCIStoreConfig> store;
 }

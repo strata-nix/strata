@@ -99,3 +99,22 @@ second repository populated through ordinary `nix copy`. It records request
 counts and verifies that metadata reuse and repository isolation follow native
 Nix cache behavior. The caller owns the registry, plugin selection and disposable
 store; this script does not install or configure host services.
+
+`tests/source_mirrors.py` exercises the native source-mirror setting using tiny
+OCI source artifacts, loopback HTTPS registries, a disposable CA and host-scoped
+netrc entries. Each case uses a fresh rooted store, home and cache, with
+substituters and builders disabled. Supply an already-built matching runtime and
+plugin, so this check performs no package builds:
+
+```sh
+python3 tests/source_mirrors.py --root /scratch/empty-mirror-check \
+  --runtime /nix/store/HASH-nix --plugin /nix/store/HASH-strata-nix \
+  --openssl /path/to/openssl
+```
+
+The retained `result.json` records commands and registry requests for longest
+path-segment prefix matching, declared mirror order, origin fallback, corrupt
+manifest/layer rejection, TLS trust and host credentials. Native root flake,
+flake-input and `flake = false` reads check origin lock identity and byte-stable
+lock replay in fresh stores. Tag resolution remains at the origin. This bounded
+check qualifies the supplied runtime/plugin pair on the executing host.

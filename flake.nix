@@ -20,6 +20,7 @@
     inputs@{ self, flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [ inputs.nix-unit.modules.flake.default ];
+      flake.nixosModules.source-mirrors = import ./nix/source-mirrors.nix;
       systems = [
         "x86_64-linux"
         "aarch64-linux"

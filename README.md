@@ -90,6 +90,23 @@ Both `plugin-upstream` and `plugin-determinate` materialize OCI sources as ordin
 
 Verified immutable source mappings use Nix's fetcher cache and remain reusable while their store objects exist. Hydrate the complete graph with `nix flake archive`, retain its store paths with normal Nix GC roots, and verify your intended offline workflow before disconnecting. After GC removes a source, its digest alone cannot reconstruct it offline.
 
+### Source mirrors
+
+With the matching plugin loaded through `nix.settings.plugin-files`, import the Strata flake's NixOS module in your machine configuration:
+
+```nix
+{
+  imports = [ inputs.strata.nixosModules.source-mirrors ];
+  strata.sourceMirrors = {
+    "ghcr.io/acme" = [ "mirror.example/acme" "backup.example/sources" ];
+  };
+}
+```
+
+Use registry or registry/repository prefixes without a scheme, tag or digest. The longest match ends at a path-segment boundary, so `ghcr.io/acme` matches `ghcr.io/acme/tools` but not `ghcr.io/acme-tools`. Strata tries the matching rule's mirrors in list order, preserving the rest of the repository path and the manifest digest. If no mirror supplies the verified artifact, Strata tries the original registry. An empty list selects the origin directly, even when a broader prefix has mirrors. With no matching rule, Strata uses the origin directly.
+
+The module generates the native `strata-source-mirrors` setting in `nix.conf`. Mirror policy applies to native Nix reads of digest-pinned `oci://` root flakes, flake inputs and `flake = false` inputs. The lock retains the original URL, digest and `narHash`. Each attempt uses the selected host's netrc credentials and Nix's TLS settings. Tag selectors, `oci+http://`, Git and tarball inputs, publishing, and binary-cache operations continue to use their original endpoints.
+
 ## Publish native package closures
 
 Use native Nix signing before publishing input-addressed outputs:
