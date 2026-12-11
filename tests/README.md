@@ -2,8 +2,9 @@
 
 The flake's per-system `nix-unit` check evaluates package aliases, native SDK
 selection, platform fixtures, check outputs and test-tool configuration.
-Run it with `nix build --no-link path:.#checks.x86_64-linux.nix-unit`
-(substitute the local supported system). The `scripts` check validates script syntax,
+In a Git checkout, run it with `nix build --no-link .#checks.x86_64-linux.nix-unit`
+(substitute the local supported system). Use the normal Git flake reference so
+the source passed to nix-unit excludes `.git`. The `scripts` check validates script syntax,
 and `workflow` lints the retained workflows. The native portable launcher also
 runs the loopback benchmark meter regression outside the Nix build sandbox.
 

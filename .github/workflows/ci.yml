@@ -28,7 +28,7 @@ jobs:
             | jq -e '(.rev | type == "string") and (.narHash | startswith("sha256-"))'
       - id: matrix
         run: |
-          matrix=$(nix eval --json --no-update-lock-file path:.#githubActions.matrix)
+          matrix=$(nix eval --json --no-update-lock-file .#githubActions.matrix)
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
   checks:
     needs: matrix
@@ -50,7 +50,9 @@ jobs:
         with:
           version: v3.1.0
           upstream-cache-filter: true
-      - run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr }}"
+      # The Git flake fetcher snapshots tracked files without .git, so the
+      # nix-unit sandbox can reopen self as an ordinary store-path flake.
+      - run: nix build --no-link --no-update-lock-file --print-build-logs ".#${{ matrix.attr }}"
   functional:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

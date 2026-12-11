@@ -89,7 +89,7 @@ pub struct Registry {
     pub auth: RegistryAuth,
     pub protocol: String,
 }
-fn explicit_reference(rest: &str) -> Result<(&str, Reference)> {
+fn parse_explicit_reference(rest: &str) -> Result<(&str, Reference)> {
     ensure!(
         !rest.contains(['?', '#', '\\']),
         "invalid registry reference"
@@ -150,7 +150,7 @@ impl Registry {
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
         let plaintext = protocol_is_plaintext(protocol)?;
-        let (authority, reference) = explicit_reference(rest)?;
+        let (authority, reference) = parse_explicit_reference(rest)?;
         let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
         let transport = if let Some(pool) = pool {
             let scope = format!("{}/{}", reference.registry(), reference.repository());
@@ -1272,7 +1272,7 @@ mod tests {
                 ),
             ] {
                 let value = format!("{authority}/team/cache{suffix}");
-                let (selected, reference) = explicit_reference(&value).unwrap();
+                let (selected, reference) = parse_explicit_reference(&value).unwrap();
                 assert_eq!(selected, authority);
                 assert_eq!(reference.registry(), authority);
                 assert_eq!(reference.repository(), "team/cache");
@@ -1288,11 +1288,11 @@ mod tests {
             "registry:port",
         ] {
             assert!(
-                explicit_reference(&format!("{authority}/team/cache")).is_err(),
+                parse_explicit_reference(&format!("{authority}/team/cache")).is_err(),
                 "{authority}"
             );
         }
-        assert!(explicit_reference("registry/Team/cache").is_err());
+        assert!(parse_explicit_reference("registry/Team/cache").is_err());
     }
 
     #[test]
