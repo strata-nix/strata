@@ -73,7 +73,7 @@ results/raw missing bytes, and all native verification results.
 The workflow runs only by deliberate manual dispatch. Its fixed commit pair and
 source-identity checks reproduce the historical spool comparison; the result does
 not qualify the dispatch commit. Ordinary CI retains its full product matrix and
-runs the inexpensive meter regression through the script check. The workflow also
+runs the inexpensive loopback meter regression through the portable launcher. The workflow also
 checks the meter before installing Nix.
 Runner measurements use disk-backed loopback replay and the same
 HTTP/1.1 keepalive meter in both phases. Connection IDs/counts describe observed

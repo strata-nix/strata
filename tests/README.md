@@ -3,8 +3,9 @@
 The flake's per-system `nix-unit` check evaluates package aliases, native SDK
 selection, platform fixtures, check outputs and test-tool configuration.
 Run it with `nix build --no-link path:.#checks.x86_64-linux.nix-unit`
-(substitute the local supported system). The `scripts` check also runs the
-loopback benchmark meter regression, and `workflow` lints the retained workflows.
+(substitute the local supported system). The `scripts` check validates script syntax,
+and `workflow` lints the retained workflows. The native portable launcher also
+runs the loopback benchmark meter regression outside the Nix build sandbox.
 
 Run `tests/functional.sh upstream` and `tests/functional.sh determinate` on
 x86-64 Linux with Nix and working unprivileged user/network namespaces. CI

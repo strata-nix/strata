@@ -82,8 +82,8 @@ in
       ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap
     );
   };
-  testScriptChecksIncludeMeter = {
-    expr = pkgs.lib.hasInfix "python -B $src/benchmark_meter_test.py" checks.scripts.buildCommand;
+  testPortableChecksIncludeMeter = {
+    expr = pkgs.lib.hasInfix ''"$python" -B tests/benchmark_meter_test.py'' (builtins.readFile ./portable.sh);
     expected = true;
   };
   testAllWorkflowsAreLinted = {

@@ -74,7 +74,6 @@
                 ''
                   shellcheck $src/*.sh
                   python -c 'import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path("'"$src"'").glob("*.py")]'
-                  python -B $src/benchmark_meter_test.py
                   touch $out
                 '';
             workflow =
