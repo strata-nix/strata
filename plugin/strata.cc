@@ -13,6 +13,13 @@
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
+#if defined(__linux__) && !defined(STRATA_DETERMINATE)
+#include "nix/store/nar-info.hh"
+#include "nix/store/substituter.hh"
+#include "nix/util/archive.hh"
+#include "nix/util/compression.hh"
+#include <cstdlib>
+#endif
 #include <exception>
 #include <memory>
 #include <type_traits>
@@ -431,6 +438,61 @@ struct OCIStore final : virtual BinaryCacheStore {
         }
     }
 #endif
+#if defined(__linux__) && !defined(STRATA_DETERMINATE)
+    void narFromPath(const StorePath & path, Sink & sink) override
+    {
+        // Benchmark only, for native nix copy into a disposable local store.
+        auto stage = std::getenv("STRATA_BENCH_STAGE");
+        if (!stage || std::string_view(stage) != "1" || std::string_view(STRATA_NIX_VERSION) != "2.36.0")
+            return BinaryCacheStore::narFromPath(path, sink);
+
+        auto info = queryPathInfo(path).cast<const NarInfo>();
+        if (info->compression != CompressionAlgo::zstd || !info->url.starts_with("nar/")
+            || info->url.find('-') == std::string::npos)
+            return BinaryCacheStore::narFromPath(path, sink);
+
+        // Both copyNAR and restorePath parse exactly one NAR. Hold the last
+        // nonempty read *of that NAR*, even if more decoded data follows.
+        // Neither EOF on the destination nor a fresh NarSize lookup is a fence.
+        std::string pending;
+        LambdaSink defer([&](std::string_view data) {
+            if (!data.empty()) {
+                if (!pending.empty())
+                    sink(pending);
+                pending.assign(data);
+            }
+        });
+        bool complete = false;
+        auto gate = sourceToSink([&](Source & source) {
+            copyNAR(source, defer);
+            char extra;
+            try {
+                source.read(&extra, 1);
+            } catch (EndOfFile &) {
+                complete = true;
+                return;
+            }
+            throw Error("trailing decoded bytes after staged NAR");
+        });
+        auto decoder = makeDecompressionSink(CompressionAlgo::zstd, *gate);
+        Transfer transfer{*decoder, {}};
+        NativeTransportSettings transport;
+        char * errorRaw = nullptr;
+        auto result = strata_cache_read_session_stage(
+            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+            &transport.value, info->url.c_str(), Transfer::write, &transfer, &errorRaw);
+        RustString error(errorRaw, strata_free);
+        if (result == 1 && !transfer.error)
+            throw SubstituteGone("OCI cache has no '%s'", info->url);
+        transfer.check(result, error.get());
+        decoder->finish();
+        gate->finish();
+        if (!complete || pending.empty())
+            throw Error("incomplete staged NAR");
+        sink(pending);
+    }
+#endif
+
     void getFile(const std::string & path, Sink & sink) override
     {
         if (path == "nix-cache-info") {

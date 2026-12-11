@@ -11,6 +11,9 @@ impl<W> ExpectedSizeWriter<W> {
             remaining: size,
         }
     }
+    pub(crate) fn complete(&self) -> bool {
+        self.remaining == Some(0)
+    }
     pub(crate) fn into_inner(self) -> W {
         self.inner
     }

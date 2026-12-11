@@ -109,6 +109,35 @@ impl Transport {
         Ok(file)
     }
 
+    /// Experimental. The reader must keep the NAR incomplete until this returns Ok.
+    /// Dropping the consumer also cancels a stalled pull, including a wait for EOF.
+    pub async fn stage_blob(
+        &self,
+        reference: &Reference,
+        d: &OciDescriptor,
+        pipe: tokio::io::DuplexStream,
+    ) -> Result<()> {
+        use futures_util::future::{Either, select};
+        use tokio::io::AsyncReadExt;
+
+        crate::validate_descriptor(d, false)?;
+        let (mut cancel, writer) = tokio::io::split(pipe);
+        let mut output = streaming::ExpectedSizeWriter::new(writer, Some(d.size as u64));
+        // Only the producer writes. EOF in the reverse direction means the sink quit.
+        {
+            let mut byte = [0];
+            let pull = self
+                .client
+                .pull_blob(reference, d.digest.as_str(), &mut output);
+            match select(std::pin::pin!(pull), std::pin::pin!(cancel.read(&mut byte))).await {
+                Either::Left((result, _)) => result?,
+                Either::Right(_) => anyhow::bail!("staged consumer closed"),
+            }
+        }
+        ensure!(output.complete(), "blob identity mismatch");
+        Ok(())
+    }
+
     pub async fn upload_blob(
         &self,
         reference: &Reference,
