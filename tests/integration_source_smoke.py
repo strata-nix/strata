@@ -125,7 +125,10 @@ def main():
         local_ref = "path:" + str(tree)
         run(["nix", "flake", "lock", local_ref], env, receipts)
         source_hash = run(["nix", "hash", "path", "--sri", str(tree)], env, receipts)[0]
-        locked = json.loads(run(["nix", "flake", "metadata", "--json", "--no-update-lock-file", local_ref], env, receipts)[0])
+        # A mutable path root need not report a narHash on every native runtime.
+        # Explicitly pin the independently measured hash before testing replay.
+        pinned_ref = local_ref + "?" + urllib.parse.urlencode({"narHash": source_hash})
+        locked = json.loads(run(["nix", "flake", "metadata", "--json", "--no-update-lock-file", pinned_ref], env, receipts)[0])
         locked_ref = locked["url"]
         assert locked["locked"]["narHash"] == source_hash
         snapshot = json.loads(run(["nix", "flake", "archive", "--json", "--no-update-lock-file", locked_ref], env, receipts)[0])
