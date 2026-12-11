@@ -149,7 +149,7 @@ mod tests {
                 Some(&id),
                 kind,
                 &[config_type],
-                &["text/plain; charset=utf-8"]
+                &["text/plain"]
             )
             .is_err()
         );
