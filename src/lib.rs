@@ -8,8 +8,9 @@ pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
 pub use oci_transport::{FileIdentity, file_identity};
-use oci_transport::{ReadPool, Transport, spool};
+use oci_transport::{Transport, spool};
 use streaming::{NarProof, decoded_reader, encode, package_zstd};
+use transport::ReadPool;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
@@ -151,12 +152,11 @@ impl Registry {
         )?;
         let plaintext = protocol_is_plaintext(protocol)?;
         let (authority, reference) = parse_explicit_reference(rest)?;
-        let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-        let transport = if let Some(pool) = pool {
-            let scope = format!("{}/{}", reference.registry(), reference.repository());
-            transport::new_pooled(plaintext, settings, pool, &scope)?
+        let (transport, auth) = if let Some(pool) = pool {
+            pool.reader(plaintext, settings, &reference)?
         } else {
-            transport::new(plaintext, settings)?
+            let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
+            (transport::new(plaintext, settings)?, auth)
         };
         Ok(Self {
             transport,
@@ -1026,7 +1026,7 @@ pub unsafe extern "C" fn strata_source_get_fd(
         Ok(())
     })
 }
-/// Owns the HTTP-only read pool and its I/O runtime for one native store.
+/// Owns the OCI read client and its I/O runtime for one native store.
 #[derive(Default)]
 pub struct CacheReadSession {
     pool: ReadPool,

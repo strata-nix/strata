@@ -2,19 +2,70 @@
 use crate::TransportSettings;
 use anyhow::{Context, Result, ensure};
 use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
-use oci_transport::{ReadPool, Transport};
+use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
+use std::sync::Mutex;
 
 pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Transport> {
     Transport::new(client_config(plaintext, settings)?)
 }
 
-pub(crate) fn new_pooled(
-    plaintext: bool,
-    settings: &TransportSettings,
-    pool: &ReadPool,
-    scope: &str,
-) -> Result<Transport> {
-    Transport::new_pooled(client_config(plaintext, settings)?, pool, scope)
+// Only the native cache read session owns this entry. Writers and standalone
+// reads always use new(). Credentials live in the OCI client itself.
+#[derive(Default)]
+pub(crate) struct ReadPool {
+    entry: Mutex<Option<(ReadPolicy, Transport)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReadPolicy {
+    transport: PoolPolicy,
+    uid: rustix::process::Uid,
+    euid: rustix::process::Uid,
+    netrc_file: String,
+    ca_file: String,
+}
+
+impl ReadPool {
+    pub(crate) fn reader(
+        &self,
+        plaintext: bool,
+        settings: &TransportSettings,
+        reference: &Reference,
+    ) -> Result<(Transport, RegistryAuth)> {
+        let mut slot = self
+            .entry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("OCI read pool unavailable"))?;
+        // Dropping the entry on resolution errors prevents a later call
+        // from silently reviving the old policy. No request holds this lock.
+        let previous = slot.take();
+        let auth = crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?;
+        let config = client_config(plaintext, settings)?;
+        let scope = format!("{}/{}", reference.registry(), reference.repository());
+        let Some(transport) = PoolPolicy::resolved(&config, &scope) else {
+            return Ok((Transport::new(config)?, auth));
+        };
+        let key = ReadPolicy {
+            transport,
+            uid: rustix::process::getuid(),
+            euid: rustix::process::geteuid(),
+            netrc_file: settings.netrc_file.clone(),
+            ca_file: settings.ca_file.clone(),
+        };
+        if let Some((policy, client)) = previous
+            && policy == key
+            && let Some(reader) = client.try_clone_for_read(reference, &auth)
+        {
+            *slot = Some((policy, client));
+            return Ok((reader, auth));
+        }
+        let client = Transport::new(config)?;
+        let reader = client
+            .try_clone_for_read(reference, &auth)
+            .context("bind fresh OCI reader")?;
+        *slot = Some((key, client));
+        Ok((reader, auth))
+    }
 }
 
 fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {

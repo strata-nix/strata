@@ -19,8 +19,10 @@ retains upstream authentication and adds the
 generic metadata/error fixes. This is a wrapper, not a replacement registry
 client. The standard reqwest transport enforces the application TLS policy.
 
-Native cache reads can use a store-owned read pool with a retained I/O runtime.
-This reuses only the standard HTTP client and only for exactly matching resolved
-explicit CA policy on Linux without ambient or configured proxies. Other
-configurations use fresh standard client construction. The upstream OCI client
-and credential resolution remain per operation; no metadata results are cached.
+Strata's native cache read session retains one OCI client and its I/O runtime.
+It resolves netrc and CA settings on each read. Reuse requires the same user,
+registry origin, repository, credentials, configuration paths and resolved
+transport policy. Only explicit CA policy on Linux without ambient or configured
+proxies qualifies. Other configurations use fresh clients. Writes and standalone
+reads stay separate. The library's HTTP-only `Transport::new_pooled` still
+constructs a fresh OCI client for each call. Neither path caches metadata results.

@@ -89,8 +89,9 @@ pub struct ReadPool {
     entry: std::sync::Mutex<Option<(PoolPolicy, reqwest::Client)>>,
 }
 
+/// Comparable identity of an explicitly resolved HTTP transport and caller scope.
 #[derive(PartialEq, Eq)]
-struct PoolPolicy {
+pub struct PoolPolicy {
     scope: String,
     https: bool,
     user_agent: &'static str,
@@ -113,11 +114,13 @@ fn certificate_key(certificates: &[Certificate]) -> Vec<(bool, Vec<u8>)> {
 }
 
 impl PoolPolicy {
-    fn resolved(config: &ClientConfig, scope: &str) -> Option<Self> {
+    /// Returns no reusable identity for ambient trust or proxy settings.
+    pub fn resolved(config: &ClientConfig, scope: &str) -> Option<Self> {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
-        if !cfg!(target_os = "linux")
+        if validate_policy(config).is_err()
+            || !cfg!(target_os = "linux")
             || config.tls_certs_only.is_empty()
             || config.https_proxy.is_some()
             || config.http_proxy.is_some()

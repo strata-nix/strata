@@ -6,7 +6,7 @@ mod identity;
 mod streaming;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
-pub use http_transport::ReadPool;
+pub use http_transport::{PoolPolicy, ReadPool};
 pub use identity::{
     FileIdentity, config_descriptor, digest, file_identity, reader_identity, spool,
     validate_descriptor, verify_manifest_digest,
@@ -45,6 +45,16 @@ impl Transport {
     pub fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> Result<Self> {
         let client = http_transport::new_pooled(config, pool, scope)?;
         Ok(Self { client })
+    }
+
+    /// Share this client's HTTP and token state only if its registry
+    /// credentials match. A fresh client binds them before publication.
+    pub fn try_clone_for_read(&self, reference: &Reference, auth: &RegistryAuth) -> Option<Self> {
+        self.client
+            .try_bind_auth(reference.resolve_registry(), auth)
+            .then(|| Self {
+                client: self.client.clone(),
+            })
     }
 
     pub async fn auth(
@@ -145,5 +155,27 @@ impl Transport {
             .push_manifest_raw(reference, bytes, MANIFEST.parse()?)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_binding_matches_the_complete_credential_without_replacing_it() {
+        let reference: Reference = "registry.example/cache:latest".parse().unwrap();
+        let transport = Transport::new(ClientConfig::default()).unwrap();
+        let auth = RegistryAuth::Basic("fixture".into(), "first".into());
+        let reader = transport.try_clone_for_read(&reference, &auth).unwrap();
+        for other in [
+            RegistryAuth::Basic("fixture".into(), "second".into()),
+            RegistryAuth::Basic("other".into(), "first".into()),
+            RegistryAuth::Anonymous,
+            RegistryAuth::Bearer("first".into()),
+        ] {
+            assert!(reader.try_clone_for_read(&reference, &other).is_none());
+        }
+        assert!(transport.try_clone_for_read(&reference, &auth).is_some());
     }
 }

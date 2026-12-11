@@ -1,11 +1,11 @@
 //! Native binary-cache side files, carried unchanged in typed OCI artifacts.
+use crate::transport::ReadPool;
 use crate::{
     ExistingCacheArtifact, Registry, TransportSettings, artifact, file_identity, read_metadata,
     store_hash,
 };
 use anyhow::{Context, Result, ensure};
 use oci_client::token_cache::RegistryOperation;
-use oci_transport::ReadPool;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 
