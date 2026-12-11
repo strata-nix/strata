@@ -371,16 +371,115 @@ try:
         run("git", "init", str(stock_flake))
         run("git", "-C", str(stock_flake), "add", "flake.nix")
         run("git", "-C", str(stock_flake), "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture", "commit", "-m", "fixture")
-        # A flake selected inside a tree must never publish a URI for its parent.
-        subflake = stock_flake / "subflake"
-        subflake.mkdir()
-        (subflake / "flake.nix").write_text('{ outputs = { self }: { value = "subflake"; }; }')
-        selected = "path:" + str(stock_flake) + "?dir=subflake"
-        assert run("nix", "eval", "--raw", selected + "#value") == "subflake"
-        refused = subprocess.run(["strata", "flake", "publish", "--to", source_repo + ":subflake", selected],
-                                 text=True, capture_output=True)
-        assert refused.returncode != 0 and "selected flake has a subdirectory" in refused.stderr, refused.stderr
-        assert not refused.stdout.strip()
+        # Native dir= selection keeps the complete source root. The nested
+        # flake intentionally reads a tracked sibling outside its directory.
+        dir_selector = "apps/a b+c"
+        reserved_selector = "apps/x%&#"
+        subflake = stock_flake / dir_selector
+        subflake.mkdir(parents=True)
+        reserved_flake = stock_flake / reserved_selector
+        reserved_flake.mkdir(parents=True)
+        (stock_flake / "sibling").write_text("SUBFLAKE_SIBLING\n")
+        (subflake / "flake.nix").write_text('''{
+          outputs = { self }: {
+            value = builtins.readFile ../../sibling;
+            identity = {
+              value = builtins.readFile ../../sibling;
+              rev = self.rev or "";
+              shortRev = self.shortRev or "";
+              revCount = self.revCount or 0;
+              lastModified = self.lastModified or 0;
+            };
+          };
+        }''')
+        sublock = subflake / "flake.lock"
+        sublock.write_text('{"nodes":{"root":{}},"root":"root","version":7}\n')
+        sublock_before = sublock.read_bytes()
+        (reserved_flake / "flake.nix").write_text('{ outputs = { self }: { value = "reserved-selector"; }; }')
+        (reserved_flake / "flake.lock").write_bytes(sublock_before)
+        run("git", "-C", str(stock_flake), "add", "sibling", "apps")
+        run("git", "-C", str(stock_flake), "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture", "commit", "-m", "nested flake")
+        parent = run("git", "-C", str(stock_flake), "rev-parse", "HEAD")
+        tree_id = run("git", "-C", str(stock_flake), "rev-parse", "HEAD^{tree}")
+        git_env = os.environ.copy()
+        git_env.update({"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                        "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+                        "GIT_AUTHOR_DATE": "1700000100 +0000", "GIT_COMMITTER_DATE": "1700000100 +0000"})
+        published_subflakes = []
+        native_identities = []
+        for label in ("one", "two"):
+            # Sibling commits have the same tree, count and timestamp but
+            # distinct revisions, making evaluation-visible revision identity
+            # the only difference between the published native source URIs.
+            subrev = run("git", "-C", str(stock_flake), "commit-tree", tree_id, "-p", parent,
+                         env=git_env, input_text="revision " + label + "\n")
+            branch = "subflake-" + label
+            run("git", "-C", str(stock_flake), "update-ref", "refs/heads/" + branch, subrev)
+            root_selected = "git+file://" + str(stock_flake) + "?ref=" + branch + "&rev=" + subrev
+            selected = root_selected + "&dir=" + urllib.parse.quote(dir_selector, safe="")
+            native_metadata = json.loads(run("nix", "flake", "metadata", "--json", "--no-update-lock-file", selected))
+            native_archive = json.loads(run("nix", "flake", "archive", "--json", "--no-update-lock-file", selected))
+            native_root = Path(native_archive["path"])
+            native_hash = run("nix", "hash", "path", "--sri", str(native_root))
+            if "narHash" in native_metadata["locked"]:
+                assert native_metadata["locked"]["narHash"] == native_hash
+            native_identity = json.loads(run("nix", "eval", "--json", selected + "#identity"))
+            assert native_identity["value"] == "SUBFLAKE_SIBLING\n"
+            assert native_identity["rev"] == subrev
+            published = run("strata", "flake", "publish", "--to", source_repo + ":subflake-" + label, selected)
+            attrs = urllib.parse.parse_qs(urllib.parse.urlsplit(published).query)
+            assert attrs["dir"] == [dir_selector] and attrs["narHash"] == [native_hash]
+            assert "dir=apps%2Fa%20b%2Bc" in published
+            for field in ("rev", "revCount", "lastModified"):
+                if field in native_metadata["locked"]:
+                    assert attrs[field] == [str(native_metadata["locked"][field])]
+                else:
+                    assert field not in attrs
+            source_fetch_matches(published, native_root)
+            remote_metadata = json.loads(run("nix", "flake", "metadata", "--json", "--no-update-lock-file", published))
+            assert remote_metadata["locked"]["narHash"] == native_hash
+            assert remote_metadata["locked"]["dir"] == dir_selector
+            assert remote_metadata["locks"] == native_metadata["locks"]
+            remote_archive = json.loads(run("nix", "flake", "archive", "--json", "--no-update-lock-file", published))
+            assert run("nix", "hash", "path", "--sri", remote_archive["path"]) == native_hash
+            assert (Path(remote_archive["path"]) / dir_selector / "flake.nix").is_file()
+            if label == "one":
+                for root_input in (root_selected, root_selected + "&dir="):
+                    root_uri = run("strata", "flake", "publish", "--to", source_repo + ":whole-root", root_input)
+                    root_attrs = urllib.parse.parse_qs(urllib.parse.urlsplit(root_uri).query)
+                    assert "dir" not in root_attrs and root_attrs["narHash"] == [native_hash]
+                    assert root_uri.split("?", 1)[0].rsplit("@", 1)[1] == published.split("?", 1)[0].rsplit("@", 1)[1]
+                    assert run("nix", "eval", "--raw", root_uri + "#value") == "stock"
+                    source_fetch_matches(root_uri, native_root)
+                reserved_input = root_selected + "&dir=" + urllib.parse.quote(reserved_selector, safe="")
+                reserved_uri = run("strata", "flake", "publish", "--to", source_repo + ":reserved-selector", reserved_input)
+                assert urllib.parse.parse_qs(urllib.parse.urlsplit(reserved_uri).query)["dir"] == [reserved_selector]
+                assert reserved_uri.split("?", 1)[0].rsplit("@", 1)[1] == published.split("?", 1)[0].rsplit("@", 1)[1]
+                assert run("nix", "eval", "--raw", reserved_uri + "#value") == "reserved-selector"
+                source_fetch_matches(reserved_uri, native_root)
+            published_subflakes.append(published)
+            native_identities.append(native_identity)
+            assert sublock.read_bytes() == sublock_before
+            assert (reserved_flake / "flake.lock").read_bytes() == sublock_before
+        assert native_identities[0]["rev"] != native_identities[1]["rev"]
+        assert native_identities[0]["revCount"] == native_identities[1]["revCount"]
+        assert native_identities[0]["lastModified"] == native_identities[1]["lastModified"]
+        assert published_subflakes[0].split("?", 1)[0] == published_subflakes[1].split("?", 1)[0]
+        for index in (0, 1, 0):
+            assert json.loads(run("nix", "eval", "--json", published_subflakes[index] + "#identity")) == native_identities[index]
+        # Same native source and the same remaining metadata, with revision
+        # absent, is another ordinary input identity.
+        base, query = published_subflakes[0].split("?", 1)
+        no_rev = base + "?" + "&".join(pair for pair in query.split("&") if not pair.startswith("rev="))
+        no_rev_identity = native_identities[0] | {"rev": "", "shortRev": ""}
+        assert json.loads(run("nix", "eval", "--json", no_rev + "#identity")) == no_rev_identity
+        assert json.loads(run("nix", "eval", "--json", published_subflakes[0] + "#identity")) == native_identities[0]
+        assert sublock.read_bytes() == sublock_before
+        receipts.append({"native_subdirectory_publication": {
+            "references": published_subflakes, "source_root_hash": native_hash,
+            "dir": dir_selector, "reserved_dir": reserved_selector, "tracked_sibling_preserved": True,
+            "native_metadata_equal": True, "same_tree_distinct_revisions": True,
+            "source_lock_unchanged": True}})
         revision = run("git", "-C", str(stock_flake), "rev-parse", "HEAD")
         assert run("nix", "eval", "--raw", "git+file://" + str(stock_flake) + "?rev=" + revision + "#value") == "stock"
         closure = run("nix", "path-info", "--recursive", output).splitlines()

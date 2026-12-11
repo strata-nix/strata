@@ -25,5 +25,6 @@ clap = { version = "4.6", features = ["derive"] }
 rpassword = "7.5"
 rustix = { version = "1", features = ["fs", "process"] }
 url = "2"
+percent-encoding = "2"
 zstd = "0.13"
 xz2 = "0.1.7"

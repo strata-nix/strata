@@ -255,7 +255,14 @@ struct OCIInputScheme final : InputScheme {
         auto hash = input.getNarHash();
         if (!pinned(reference) || !hash)
             return std::nullopt;
-        return "source-v2:" + reference + ":" + hash->to_string(HashFormat::SRI, true);
+        auto fingerprint = "source-v3:" + reference + ":" + hash->to_string(HashFormat::SRI, true);
+        // The native flake fingerprint also includes dir, revCount and
+        // lastModified; revision identity belongs to this fetcher.
+        if (auto rev = input.getRev())
+            fingerprint += ";rev=" + rev->to_string(HashFormat::Base16, true);
+        else
+            fingerprint += ";no-rev";
+        return fingerprint;
     }
 
     std::pair<ref<SourceAccessor>, Input>

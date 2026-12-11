@@ -200,13 +200,108 @@ fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
     );
     serde_json::from_slice(&output.stdout).context("invalid native flake snapshot output")
 }
-fn require_root_flake(metadata: &serde_json::Value) -> Result<()> {
-    for key in ["resolved", "locked"] {
-        if let Some(dir) = metadata.get(key).and_then(|attrs| attrs.get("dir")) {
-            ensure!(
-                dir.as_str() == Some(""),
-                "flake publish supports the repository root only; the selected flake has a subdirectory"
-            );
+fn locked_flake_url(metadata: &serde_json::Value) -> Result<&str> {
+    metadata
+        .get("url")
+        .and_then(|url| url.as_str())
+        .filter(|url| !url.is_empty())
+        .context("native flake metadata omitted the locked reference")
+}
+fn flake_dir(attrs: &serde_json::Value) -> Result<Option<&str>> {
+    attrs
+        .get("dir")
+        .map(|dir| dir.as_str().context("invalid native flake directory"))
+        .transpose()
+        .map(|dir| dir.filter(|dir| !dir.is_empty()))
+}
+fn native_flake_ref(reference: &str) -> Result<serde_json::Value> {
+    // Native URL parsing is the authority for selector replay. Quote the
+    // literal as a Nix string, including its interpolation delimiter.
+    ensure!(
+        !reference.chars().any(char::is_control),
+        "invalid native locked flake reference"
+    );
+    let literal = serde_json::to_string(reference)?.replace("${", r"\${");
+    let expr = format!("builtins.parseFlakeRef {literal}");
+    let output = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "eval",
+            "--json",
+            "--expr",
+            &expr,
+        ])
+        .stderr(Stdio::inherit())
+        .output()
+        .context("parse native locked flake reference")?;
+    ensure!(
+        output.status.success(),
+        "unable to replay native locked flake reference"
+    );
+    serde_json::from_slice(&output.stdout).context("invalid native flake selector output")
+}
+fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Value) -> Result<()> {
+    let locked = metadata
+        .get("locked")
+        .and_then(|v| v.as_object())
+        .context("native flake metadata omitted locked attributes")?;
+    let locked_value = &metadata["locked"];
+    ensure!(
+        flake_dir(locked_value)? == flake_dir(replay)?,
+        "native locked reference does not preserve the selected directory"
+    );
+    for (key, value) in locked {
+        // These are observations about the fetched tree, not selectors.
+        // Check the NAR identity independently after native archival.
+        if matches!(
+            key.as_str(),
+            "dir"
+                | "narHash"
+                | "revCount"
+                | "lastModified"
+                | "dirtyRev"
+                | "dirtyShortRev"
+                | "__final"
+        ) {
+            continue;
+        }
+        ensure!(
+            replay.get(key) == Some(value),
+            "native locked URL cannot replay source attribute {key}; use an explicitly supported immutable reference"
+        );
+    }
+    // Supplied options are not optional observations. The native resolver
+    // may replace an indirect origin's identity fields, but the remaining
+    // input options must survive URL replay. Diagnose any lossy projection.
+    for name in ["original", "resolved"] {
+        if let Some(attrs) = metadata.get(name).and_then(|attrs| attrs.as_object()) {
+            for (key, value) in attrs {
+                if matches!(
+                    key.as_str(),
+                    "type" | "id" | "url" | "path" | "owner" | "repo" | "dir" | "__final"
+                ) {
+                    continue;
+                }
+                ensure!(
+                    replay.get(key) == Some(value),
+                    "native locked URL cannot preserve supplied source option {key}"
+                );
+            }
+        }
+    }
+    if flake_dir(locked_value)?.is_some() {
+        // Determinate's opt-in nix-219-compat mode retains dir inside the
+        // fetcher URL as well as the FlakeRef selector.
+        if let Some(url) = replay.get("url").and_then(|url| url.as_str()) {
+            if let Some((_, query)) = url.split_once('?') {
+                ensure!(
+                    !query
+                        .split('&')
+                        .any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == "dir")),
+                    "native subdirectory publication requires nix-219-compat disabled"
+                );
+            }
         }
     }
     Ok(())
@@ -219,30 +314,89 @@ fn snapshot_path(value: &serde_json::Value) -> Result<&Path> {
             .context("native flake snapshot omitted root path")?,
     ))
 }
+const URI_VALUE_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 fn uri_value(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    percent_encoding::utf8_percent_encode(value, URI_VALUE_ENCODE).to_string()
 }
-fn source_metadata(
-    reference: String,
+/// Verify any available native root binding, independently of the selector.
+/// A reported narHash must agree even when the path agrees.
+fn bind_source_metadata<'a>(
+    archive: &serde_json::Value,
+    metadata: &'a serde_json::Value,
+    replay: &serde_json::Value,
     nar_hash: &str,
+) -> Result<Option<&'a serde_json::Value>> {
+    let path_matches = if metadata.get("path").is_some() {
+        snapshot_path(archive)? == snapshot_path(metadata)?
+    } else {
+        false
+    };
+    let hash_matches = if let Some(value) = metadata.pointer("/locked/narHash") {
+        let expected = value.as_str().context("invalid native flake narHash")?;
+        ensure!(
+            expected == nar_hash,
+            "flake root changed while preparing its snapshot; retry with an immutable input"
+        );
+        true
+    } else {
+        false
+    };
+    ensure!(
+        metadata.get("path").is_none() || path_matches || hash_matches,
+        "flake root changed while preparing its snapshot; retry with an immutable input"
+    );
+    let locked = &metadata["locked"];
+    let clean_revision = locked.get("dirtyRev").is_none()
+        && locked.get("dirtyShortRev").is_none()
+        && locked
+            .get("rev")
+            .and_then(|value| value.as_str())
+            .is_some_and(|rev| !rev.is_empty())
+        && locked.get("rev") == replay.get("rev");
+    let git_origin = matches!(
+        locked.get("type").and_then(|value| value.as_str()),
+        Some("git" | "github" | "gitlab" | "sourcehut")
+    );
+    if git_origin {
+        // Matching bytes alone do not bind Git history. Replay of the exact
+        // clean revision with its original native options does.
+        return Ok(clean_revision.then_some(metadata));
+    }
+    // Non-Git metadata is a native declaration about the tree, not an
+    // authenticated commit history. Retain it only with exact tree evidence.
+    Ok((hash_matches || path_matches).then_some(metadata))
+}
+fn source_query(
+    nar_hash: &str,
+    dir: Option<&str>,
     metadata: Option<&serde_json::Value>,
-) -> String {
+) -> Result<String> {
     let mut attrs = vec![format!("narHash={}", uri_value(nar_hash))];
-    if let Some(locked) = metadata.and_then(|m| m.get("locked")) {
-        for name in ["rev", "revCount", "lastModified"] {
+    if let Some(dir) = dir.filter(|dir| !dir.is_empty()) {
+        attrs.push(format!("dir={}", uri_value(dir)));
+    }
+    if let Some(locked) = metadata.and_then(|metadata| metadata.get("locked")) {
+        if let Some(rev) = locked.get("rev") {
+            let rev = rev
+                .as_str()
+                .filter(|rev| !rev.is_empty())
+                .context("invalid native flake revision")?;
+            attrs.push(format!("rev={}", uri_value(rev)));
+        }
+        for name in ["revCount", "lastModified"] {
             if let Some(value) = locked.get(name) {
-                let value = match value {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    attrs.push(format!("{name}={}", uri_value(&value)));
-                }
+                let value = value
+                    .as_u64()
+                    .with_context(|| format!("invalid native flake {name}"))?;
+                attrs.push(format!("{name}={value}"));
             }
         }
     }
-    format!("{reference}?{}", attrs.join("&"))
+    Ok(attrs.join("&"))
 }
 fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     let Some((transport, query)) = reference.split_once('?') else {
@@ -250,11 +404,20 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     };
     let mut seen = std::collections::BTreeSet::new();
     let mut nar_hash = None;
-    for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+    for pair in query.split('&') {
+        let (name, value) = pair
+            .split_once('=')
+            .context("invalid source URI attribute")?;
+        let name = percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .context("invalid source URI attribute name")?;
+        let value = percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .context("invalid source URI attribute value")?;
         ensure!(
             matches!(
                 name.as_ref(),
-                "narHash" | "rev" | "revCount" | "lastModified"
+                "narHash" | "rev" | "revCount" | "lastModified" | "dir"
             ),
             "unsupported source URI attribute"
         );
@@ -385,26 +548,21 @@ fn main() -> Result<()> {
                     compression,
                 },
         } => {
-            let archive = flake_json("archive", &flake)?;
+            // Let native Nix choose and lock the flake, including its directory.
+            // Archive that exact reference, not a second resolution of a
+            // potentially mutable original reference.
             let metadata = flake_json("metadata", &flake)?;
-            require_root_flake(&metadata)?;
+            let locked_url = locked_flake_url(&metadata)?;
+            let replay = native_flake_ref(locked_url)?;
+            verify_selector_replay(&metadata, &replay)?;
+            let dir = flake_dir(&metadata["locked"])?;
+            let archive = flake_json("archive", locked_url)?;
             let source = PreparedSource::new(dump_tree(snapshot_path(&archive)?)?, compression)?;
             let hash = source.nar_hash();
-            let hash_matches =
-                metadata.pointer("/locked/narHash").and_then(|h| h.as_str()) == Some(hash.as_str());
-            let verified_metadata = if metadata.get("path").is_some() {
-                ensure!(
-                    snapshot_path(&archive)? == snapshot_path(&metadata)? || hash_matches,
-                    "flake root changed while preparing its snapshot; retry with an immutable input"
-                );
-                Some(&metadata)
-            } else if hash_matches {
-                Some(&metadata)
-            } else {
-                None
-            };
+            let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, &hash)?;
+            let query = source_query(&hash, dir, verified_metadata)?;
             let published = publish_nar(&to, source, &settings)?;
-            println!("{}", source_metadata(published, &hash, verified_metadata));
+            println!("{published}?{query}");
         }
         Commands::Cache {
             command: CacheCommand::Import { to, directory },
@@ -603,7 +761,7 @@ mod tests {
     #[test]
     fn returned_source_uri_attributes() {
         let (transport, hash) = source_reference(
-            "oci://example.com/tree@sha256:abc?narHash=sha256-a%2Bb%3D&revCount=3",
+            "oci://example.com/tree@sha256:abc?narHash=sha256-a%2Bb%3D&revCount=3&dir=apps%2Fa%20b%2Bc",
         )
         .unwrap();
         assert_eq!(transport, "oci://example.com/tree@sha256:abc");
@@ -612,27 +770,58 @@ mod tests {
     #[test]
     fn archived_root_and_metadata() {
         let archive = serde_json::json!({"path":"/nix/store/exact-source"});
+        let hash = "sha256-a+b=";
         assert_eq!(
-            source_metadata(
-                "oci://example.com/tree@sha256:abc".into(),
-                "sha256-a+b=",
-                None
-            ),
-            "oci://example.com/tree@sha256:abc?narHash=sha256-a%2Bb%3D"
+            source_query(hash, None, None).unwrap(),
+            "narHash=sha256-a%2Bb%3D"
         );
         assert_eq!(
             snapshot_path(&archive).unwrap(),
             Path::new("/nix/store/exact-source")
         );
+        let metadata = serde_json::json!({"path":"/nix/store/exact-source","locked":{
+            "type":"path","narHash":hash,"lastModified":0,"revCount":0,"dir":"apps/a b+c%&#"
+        }});
+        let replay = serde_json::json!({"type":"path","dir":"apps/a b+c%&#"});
+        verify_selector_replay(&metadata, &replay).unwrap();
+        let bound = bind_source_metadata(&archive, &metadata, &replay, hash).unwrap();
         assert_eq!(
-            source_metadata(
-                "oci://example.com/tree@sha256:abc".into(),
-                "sha256-a+b=",
-                Some(
-                    &serde_json::json!({"locked":{"narHash":"sha256-a+b=","lastModified":42,"rev":"abc"}})
-                )
-            ),
-            "oci://example.com/tree@sha256:abc?narHash=sha256-a%2Bb%3D&rev=abc&lastModified=42"
+            source_query(hash, flake_dir(&metadata["locked"]).unwrap(), bound).unwrap(),
+            "narHash=sha256-a%2Bb%3D&dir=apps%2Fa%20b%2Bc%25%26%23&revCount=0&lastModified=0"
         );
+        assert_eq!(
+            source_query(hash, Some(""), None).unwrap(),
+            "narHash=sha256-a%2Bb%3D"
+        );
+        let contradictory =
+            serde_json::json!({"path":"/nix/store/exact-source","locked":{"narHash":"different"}});
+        assert!(bind_source_metadata(&archive, &contradictory, &replay, hash).is_err());
+    }
+    #[test]
+    fn native_replay_and_optional_history_are_separate() {
+        let archive = serde_json::json!({"path":"/nix/store/exact-source"});
+        let hash = "sha256-a+b=";
+        let rev = "1111111111111111111111111111111111111111";
+        let replay = serde_json::json!({"type":"git","url":"file:///repo","rev":rev,"dir":"apps"});
+        let metadata = serde_json::json!({"locked":{"type":"git","url":"file:///repo","rev":rev,
+            "dir":"apps","revCount":0}});
+        verify_selector_replay(&metadata, &replay).unwrap();
+        let bound = bind_source_metadata(&archive, &metadata, &replay, hash).unwrap();
+        assert_eq!(
+            source_query(hash, Some("apps"), bound).unwrap(),
+            format!("narHash=sha256-a%2Bb%3D&dir=apps&rev={rev}&revCount=0")
+        );
+
+        let unbound = serde_json::json!({"locked":{"type":"path","path":"/mutable","lastModified":7,"dir":"apps"}});
+        let path_replay = serde_json::json!({"type":"path","path":"/mutable","dir":"apps"});
+        verify_selector_replay(&unbound, &path_replay).unwrap();
+        let optional = bind_source_metadata(&archive, &unbound, &path_replay, hash).unwrap();
+        assert_eq!(
+            source_query(hash, Some("apps"), optional).unwrap(),
+            "narHash=sha256-a%2Bb%3D&dir=apps"
+        );
+
+        let dropped = serde_json::json!({"resolved":{"allRefs":true},"locked":metadata["locked"]});
+        assert!(verify_selector_replay(&dropped, &replay).is_err());
     }
 }
