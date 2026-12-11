@@ -42,6 +42,36 @@ def source_fetch_matches(reference, path):
     receipts.append({"source_fetch": {"reference": reference, "bytes": len(fetched.stdout), "sha256": hashlib.sha256(fetched.stdout).hexdigest()}})
 
 
+def metadata_config(reference, embedded=True):
+    """Read standard OCI metadata and its independently published config blob."""
+    parsed = urllib.parse.urlsplit(reference)
+    path = parsed.path.lstrip("/")
+    repository, identifier = path.split("@", 1) if "@" in path else path.rsplit(":", 1)
+    base = "http://" + parsed.netloc + "/v2/" + repository
+    headers = {"Authorization": "Basic " + auth, "Accept": "application/vnd.oci.image.manifest.v1+json"}
+    with urllib.request.urlopen(urllib.request.Request(base + "/manifests/" + identifier, headers=headers)) as response:
+        raw = response.read()
+        manifest_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        if response.headers.get("Docker-Content-Digest"):
+            assert response.headers["Docker-Content-Digest"] == manifest_digest
+    if identifier.startswith("sha256:"):
+        assert identifier == manifest_digest
+    manifest = json.loads(raw)
+    descriptor = manifest["config"]
+    with urllib.request.urlopen(urllib.request.Request(base + "/blobs/" + descriptor["digest"], headers=headers)) as response:
+        config_bytes = response.read()
+    assert descriptor["size"] == len(config_bytes)
+    assert descriptor["digest"] == "sha256:" + hashlib.sha256(config_bytes).hexdigest()
+    assert ("data" in descriptor) == embedded
+    if embedded:
+        assert len(config_bytes) <= 32 * 1024
+        assert base64.b64decode(descriptor["data"], validate=True) == config_bytes
+    receipts.append({"metadata_config": {"reference": reference, "manifest_digest": manifest_digest,
+                    "config_digest": descriptor["digest"], "config_bytes": len(config_bytes),
+                    "embedded": embedded, "published_blob_verified": True}})
+    return manifest, config_bytes
+
+
 config = """experimental-features = nix-command flakes
 build-users-group =
 substituters =
@@ -233,6 +263,11 @@ try:
         fixed_path = run("nix-store", "--add-fixed", "sha256", str(declared))
         fixed_ref = run("strata", "cache", "publish", "--to", translation_repo, fixed_path).splitlines()[-1]
         assert fixed_ref.startswith(translation_repo + "@sha256:")
+        _, fixed_config = metadata_config(fixed_ref)
+        fixed_local = json.loads(run("nix", "path-info", "--json", "--json-format", "1", fixed_path))[fixed_path]
+        fixed_remote = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", translation_repo, fixed_path))[fixed_path]
+        assert fixed_local["ca"] is not None and fixed_local["ca"] == fixed_remote["ca"]
+        assert any(line.startswith(b"CA: ") for line in fixed_config.splitlines())
         run("nix-store", "--delete", fixed_path)
         os.environ["NIX_CONFIG"] += "substituters = " + translation_repo + "\n"
 
@@ -248,6 +283,24 @@ try:
         assert ordinary_ref.startswith(source_repo + "@sha256:")
         ordinary_uri = ordinary_ref
         source_layer = artifact(ordinary_ref, shared, auth, "zstd")
+        source_manifest, source_config = metadata_config(ordinary_ref)
+        # A normal older manifest still resolves the same published config blob.
+        legacy_manifest = json.loads(json.dumps(source_manifest))
+        del legacy_manifest["config"]["data"]
+        legacy_bytes = json.dumps(legacy_manifest, separators=(",", ":")).encode()
+        legacy_digest = "sha256:" + hashlib.sha256(legacy_bytes).hexdigest()
+        source_location = urllib.parse.urlsplit(source_repo)
+        legacy_url = "http://" + source_location.netloc + "/v2" + source_location.path
+        legacy_request = urllib.request.Request(legacy_url + "/manifests/ordinary-legacy", data=legacy_bytes, method="PUT",
+            headers={"Authorization": "Basic " + auth, "Content-Type": "application/vnd.oci.image.manifest.v1+json"})
+        with urllib.request.urlopen(legacy_request) as response:
+            assert response.status == 201
+        legacy_ref = source_repo + "@" + legacy_digest
+        legacy_read, legacy_config = metadata_config(legacy_ref, embedded=False)
+        assert legacy_config == source_config
+        assert legacy_read["config"] == {key: value for key, value in source_manifest["config"].items() if key != "data"}
+        assert legacy_read["layers"] == source_manifest["layers"]
+        source_fetch_matches(legacy_ref, ordinary)
         uncompressed_ref = run("strata", "source", "publish", "--compression", "none", "--to", source_repo + ":ordinary-none", str(ordinary)).splitlines()[-1]
         artifact(uncompressed_ref, shared, auth, "none")
         source_fetch_matches(uncompressed_ref, ordinary)
@@ -335,6 +388,9 @@ try:
         secret, public = root / "signing-secret", shared / "signing-public"
         run("nix-store", "--generate-binary-cache-key", "strata-functional", str(secret), str(public))
         run("nix", "store", "sign", "--recursive", "--key-file", str(secret), output)
+        second_secret, second_public = root / "second-signing-secret", root / "second-signing-public"
+        run("nix-store", "--generate-binary-cache-key", "strata-functional-second", str(second_secret), str(second_public))
+        run("nix", "store", "sign", "--recursive", "--key-file", str(second_secret), output)
         os.environ["NIX_CONFIG"] += "trusted-public-keys = " + public.read_text().strip() + "\n"
         stock_cache_dir = root / "stock-cache"
         stock_cache = "file://" + str(stock_cache_dir) + "?compression=xz"
@@ -529,6 +585,10 @@ try:
         remote_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert run("nix", "store", "cat", "--store", cache_uri, output) == Path(output).read_text().strip()
         primary_layer = cache_artifact(cache_uri, output, shared, auth, "zstd")
+        _, native_config = metadata_config(cache_uri + ":" + Path(output).name.split("-", 1)[0])
+        native_read = subprocess.run(["strata", "cache", "get", cache_uri, root_key], capture_output=True, check=True)
+        assert native_config == native_read.stdout
+        assert sum(line.startswith(b"Sig: ") for line in native_config.splitlines()) >= 2
         assert set(local_info) == set(remote_info) == set(closure)
         preserved = ("narHash", "narSize", "references", "signatures", "deriver", "ca")
         for path in closure:
@@ -554,6 +614,18 @@ try:
         run_streaming(root, shared, source_repo, registry_host, auth, os.environ["STRATA_TIME"], run, receipts)
         os.environ["NIX_CONFIG"] += "extra-experimental-features = ca-derivations\n"
         aux = publish_auxiliary(run, root, cache_uri, secret, os.environ["STRATA_FIXTURE_TOOLS"])
+        for key, kind, media in (
+            (aux["listing_key"], "nar-listing", "application/json"),
+            (aux["build_trace_key"], "realisation", "application/json"),
+            (aux["debug_key"], "debug-info", "application/json"),
+            ("log/" + Path(aux["drv"]).name, "build-log", "text/plain"),
+        ):
+            side_ref = cache_uri + ":cache-file-" + hashlib.sha256(key.encode()).hexdigest()
+            side_manifest, side_config = metadata_config(side_ref)
+            assert side_manifest["artifactType"] == "application/vnd.strata.cache-file.v1"
+            assert side_manifest["config"]["mediaType"] == "application/vnd.strata.cache-file.config.v1+json"
+            assert side_manifest["layers"][0]["mediaType"] == media
+            assert json.loads(side_config) == {"version": 1, "key": key, "kind": kind}
         receipts.append({"native_auxiliary": aux})
         (shared / "handoff.json").write_text(json.dumps({"source": source_uri, "output": output, "closure": closure,
                                                          "auxiliary": aux}))

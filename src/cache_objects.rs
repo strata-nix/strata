@@ -132,7 +132,7 @@ pub(crate) async fn get(
     pool: Option<&ReadPool>,
 ) -> Result<File> {
     let r = Registry::new_read(&reference(repository, key), settings, pool)?;
-    let (manifest, _) = r
+    let (manifest, _, data) = r
         .manifest_with_layer_types(ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;
     crate::ensure_metadata_size(&manifest.config)?;
@@ -143,7 +143,7 @@ pub(crate) async fn get(
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
     let metadata = read_metadata(
-        r.blob(&manifest.config)
+        r.config_blob(&manifest.config, data)
             .await
             .context(ExistingCacheArtifact)?,
     )?;
