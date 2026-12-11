@@ -1,7 +1,8 @@
-"""Hosted-only, capacity-gated comparison of two immutable transport commits.
+"""Manual historical spool comparison of two immutable transport commits.
 
-Invoke only in GitHub Actions. Both phases use the controller's identical
-keepalive meter; all fixture writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
+Invoke only by manual dispatch in GitHub Actions; this does not qualify current
+code. Both phases use the controller's identical keepalive meter. All fixture
+writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
 """
 import hashlib
 import json

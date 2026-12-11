@@ -1,5 +1,11 @@
 # Functional qualification
 
+The flake's per-system `nix-unit` check evaluates package aliases, native SDK
+selection, platform fixtures, check outputs and test-tool configuration.
+Run it with `nix build --no-link path:.#checks.x86_64-linux.nix-unit`
+(substitute the local supported system). The `scripts` check also runs the
+loopback benchmark meter regression, and `workflow` lints the retained workflows.
+
 Run `tests/functional.sh upstream` and `tests/functional.sh determinate` on
 x86-64 Linux with Nix and working unprivileged user/network namespaces. CI
 runs both variants outside the Nix build sandbox on a disposable runner.
@@ -17,7 +23,9 @@ URL is unavailable through a separate `strata cache publish` translation reposit
 runs `nix develop -c`; and signs and publishes a three-path closure using
 native `nix copy --to oci+http://…` with default zstd. Source/flake publication also defaults to zstd; explicit source none remains a positive control. Native package writes with xz/none are refused. Encoded descriptors and physical fixture blobs are hashed independently. Native metadata queries compare NAR
 identities, references, content addresses, deriver and signatures. Repeating
-the native copy must reuse the same complete OCI blobs. Native
+the native copy must reuse the same complete OCI blobs. Companion cache
+publication from a temporary directory containing reserved URL characters is
+also checked by admitting and verifying the signed closure in a fresh store. Native
 `nix flake archive --json --no-update-lock-file` provides the locked root's
 snapshot path used by `strata flake publish`. The local tree, archived snapshot,
 and published tree must share the native NAR hash and lock graph. The returned metadata-qualified URI must remain fetchable as a NAR. The harness also exercises `source publish/fetch`, `cache import/get`, and local registry login/status/logout. Help and usage errors run with a Nix-call canary to prove parsing precedes configuration lookup. A canonical
@@ -47,22 +55,23 @@ secrets are excluded from CI artifacts. HTTP is explicitly selected for this
 loopback test; production references default to HTTPS.
 
 The integration source smoke uses the single ordinary plugin on both pinned
-variants. On Determinate it runs with the native global `lazy-trees` option off
+variants. It publishes a locked source present only in a rooted producer store
+and compares the fetched NAR against the native store export. On Determinate it
+runs with the native global `lazy-trees` option off
 and on, in separate rooted stores and cache directories. It checks OCI
 materialization before archive, canonical NAR bytes and path, and a mixed
 Git/OCI flake with unchanged native lock data. The upstream pin has no
 `lazy-trees` option and runs its native default. Historical experiment
-receipts in `tests/results` are not current source qualification.
+receipts are indexed under [historical evidence](results/historical/README.md);
+they are not current source qualification.
 
-These tests qualify the executed Linux variant and workflows. They do not
-qualify TLS deployment policy, bearer identity providers, host daemon
-administrator deployment, macOS, ARM, container
-runtime integration or performance parity.
-
-Native `nix flake publish` is unavailable on both exact tested releases:
-command validation precedes plugin loading. Source publishing uses
-`strata flake publish` and `strata source publish` with normal native `nix flake lock`, `archive`, and
-evaluation commands.
+The full functional suite qualifies the executed x86-64 Linux variant and workflows.
+The separate [portability smoke](portable.md) covers native linking and selected
+rooted-store workflows on x86-64 Linux, ARM64 Linux and ARM64 macOS, without
+the untrusted daemon or sandboxed build coverage above. Neither suite qualifies
+production TLS policy, bearer identity providers, administrator deployment,
+container runtime integration or performance parity. See the [companion CLI
+documentation](../README.md#publish-and-consume-sources) for native command-loading limits.
 
 A native floating CA derivation supplies a signed mapping, a build log and a small build-ID fixture. The producer compares native file-cache listing, index and mapping bytes with the OCI keys and follows the index to its archive. A fresh consumer admits the build through the daemon with builders disabled and reads the log through the OCI store.
 

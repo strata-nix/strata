@@ -1,4 +1,8 @@
-# Embedded metadata candidate qualification
+# Historical embedded metadata qualification plan
+
+Archived candidate plan; the request counts below are projections, not measured
+results or qualification of the current source. Current format requirements are
+documented in [the project README](../../../README.md#streaming-and-resource-limits).
 
 The candidate starts at `20c4754ef7c77b6d68b5dc39e6998621fda97ad7` and adds
 standard OCI descriptor `data` for configs up to 32 KiB. The descriptor still

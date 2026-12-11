@@ -89,6 +89,53 @@ pub struct Registry {
     pub auth: RegistryAuth,
     pub protocol: String,
 }
+fn explicit_reference(rest: &str) -> Result<(&str, Reference)> {
+    ensure!(
+        !rest.contains(['?', '#', '\\']),
+        "invalid registry reference"
+    );
+    let (authority, path) = rest
+        .split_once('/')
+        .context("registry reference requires host and repository")?;
+    ensure!(
+        !authority.contains('@') && !authority.is_empty() && !path.is_empty(),
+        "invalid registry authority"
+    );
+    let reference = if !authority.contains(['.', ':']) && authority != "localhost" {
+        // A bare DNS label in an explicitly qualified URI is a registry, not
+        // a Docker Hub repository prefix. Validate the host and have the OCI
+        // parser validate the complete reference with an explicit dummy port.
+        ensure!(
+            matches!(url::Host::parse(authority), Ok(url::Host::Domain(host)) if host.eq_ignore_ascii_case(authority)),
+            "invalid registry authority"
+        );
+        let qualified = format!("{authority}:443");
+        let parsed: Reference = format!("{qualified}/{path}")
+            .parse()
+            .context("invalid OCI reference")?;
+        ensure!(parsed.registry() == qualified, "invalid registry authority");
+        let registry = authority.to_owned();
+        let repository = parsed.repository().to_owned();
+        match (parsed.tag(), parsed.digest()) {
+            (Some(tag), Some(digest)) => Reference::with_tag_and_digest(
+                registry,
+                repository,
+                tag.to_owned(),
+                digest.to_owned(),
+            ),
+            (None, Some(digest)) => Reference::with_digest(registry, repository, digest.to_owned()),
+            (Some(tag), None) => Reference::with_tag(registry, repository, tag.to_owned()),
+            (None, None) => bail!("invalid OCI reference"),
+        }
+    } else {
+        rest.parse().context("invalid OCI reference")?
+    };
+    ensure!(
+        reference.registry() == authority,
+        "registry authority was normalized unexpectedly"
+    );
+    Ok((authority, reference))
+}
 impl Registry {
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
         Self::new_read(value, settings, None)
@@ -103,22 +150,7 @@ impl Registry {
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
         let plaintext = protocol_is_plaintext(protocol)?;
-        ensure!(
-            !rest.contains(['?', '#', '\\']),
-            "invalid registry reference"
-        );
-        let (authority, path) = rest
-            .split_once('/')
-            .context("registry reference requires host and repository")?;
-        ensure!(
-            !authority.contains('@') && !authority.is_empty() && !path.is_empty(),
-            "invalid registry authority"
-        );
-        let reference: Reference = rest.parse().context("invalid OCI reference")?;
-        ensure!(
-            reference.registry() == authority,
-            "registry authority was normalized unexpectedly"
-        );
+        let (authority, reference) = explicit_reference(rest)?;
         let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
         let transport = if let Some(pool) = pool {
             let scope = format!("{}/{}", reference.registry(), reference.repository());
@@ -1217,6 +1249,52 @@ mod tests {
     use super::*;
     use oci_transport::reader_identity;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn explicit_registry_references_preserve_authority() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for authority in [
+            "registry",
+            "Registry",
+            "registry-1",
+            "registry:5000",
+            "registry:443",
+            "registry.example",
+            "localhost",
+        ] {
+            for (suffix, tag, hash) in [
+                ("".to_owned(), Some("latest"), None),
+                (":release".to_owned(), Some("release"), None),
+                (format!("@{digest}"), None, Some(digest.as_str())),
+                (
+                    format!(":release@{digest}"),
+                    Some("release"),
+                    Some(digest.as_str()),
+                ),
+            ] {
+                let value = format!("{authority}/team/cache{suffix}");
+                let (selected, reference) = explicit_reference(&value).unwrap();
+                assert_eq!(selected, authority);
+                assert_eq!(reference.registry(), authority);
+                assert_eq!(reference.repository(), "team/cache");
+                assert_eq!(reference.tag(), tag);
+                assert_eq!(reference.digest(), hash);
+            }
+        }
+        for authority in [
+            "",
+            "registry name",
+            "-registry",
+            "registry-",
+            "registry:port",
+        ] {
+            assert!(
+                explicit_reference(&format!("{authority}/team/cache")).is_err(),
+                "{authority}"
+            );
+        }
+        assert!(explicit_reference("registry/Team/cache").is_err());
+    }
+
     #[test]
     fn source_fd_reports_failure_without_transferring_a_file() {
         let settings = StrataTransportSettings {

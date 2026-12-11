@@ -1,9 +1,14 @@
-# PR #1 consolidation: source-bound review
+# Historical PR #1 consolidation review of `bfe6c2d`
+
+This retained report describes the historical checkpoint, including the discarded
+opt-in lazy variant and its then-outstanding gates. It does not describe current
+source materialization or qualify the current candidate. Receipt identities and
+hashes below are retained.
 
 The stacked PR #2 (`de4d4407ed1feb24d4dbf1e6def39f1c194b3cbb`) and PR #3
 (`493c8f8f960bf3c5c69fb4be8dce0db4db7c4dee`) are preserved as ancestors.
 The read-pool checkpoint `bde07d5be6879269e62d9c4d76ec7e8a5adae889`, its
-[matched measurement record](pr3-read-pool.md) (`c65b5ff`), and opt-in
+[matched measurement record](../pr3-read-pool.md) (`c65b5ff`), and opt-in
 verified lazy NAR checkpoint `7255892b591a3de62feb83c55f332e766cbb6bac`
 are also preserved as ancestors. The later rejected buffer experiments
 `18408b3` and `b232e09` are not ancestors.

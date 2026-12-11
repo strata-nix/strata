@@ -149,17 +149,36 @@ fn transport_settings() -> Result<TransportSettings> {
             .context("invalid Nix stalled-download-timeout")?,
     })
 }
-fn dump_tree(path: &Path) -> Result<std::fs::File> {
+fn dump_nar(command: &mut Command) -> Result<std::fs::File> {
     let mut file = tempfile::tempfile()?;
-    let status = Command::new("nix-store")
-        .arg("--dump")
-        .arg(path)
+    let status = command
         .stdout(Stdio::from(file.try_clone()?))
         .status()
-        .context("run native nix-store --dump")?;
+        .context("run native source NAR export")?;
     ensure!(status.success(), "native source NAR export failed");
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
+}
+fn dump_tree(path: &Path) -> Result<std::fs::File> {
+    dump_nar(Command::new("nix-store").arg("--dump").arg(path))
+}
+fn dump_store_path(path: &Path) -> Result<std::fs::File> {
+    dump_nar(
+        Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "dump-path",
+            ])
+            .arg(path),
+    )
+}
+fn file_cache_url(path: &Path) -> Result<url::Url> {
+    let mut url = url::Url::from_file_path(std::path::absolute(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid native file-cache path"))?;
+    url.query_pairs_mut().append_pair("compression", "zstd");
+    Ok(url)
 }
 fn publish_nar(
     reference: &str,
@@ -640,7 +659,8 @@ fn main() -> Result<()> {
             let replay = native_flake_ref(locked_url)?;
             verify_selector_replay(&metadata, &replay)?;
             let archive = flake_json("archive", locked_url)?;
-            let source = PreparedSource::new(dump_tree(snapshot_path(&archive)?)?, compression)?;
+            let source =
+                PreparedSource::new(dump_store_path(snapshot_path(&archive)?)?, compression)?;
             let hash = source.nar_hash();
             let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, &hash)?;
             let query = source_query(&hash, dir, verified_metadata)?;
@@ -658,14 +678,14 @@ fn main() -> Result<()> {
             command: CacheCommand::Publish { to, paths },
         } => {
             let directory = tempfile::tempdir()?;
-            let destination = format!("file://{}?compression=zstd", directory.path().display());
+            let destination = file_cache_url(directory.path())?;
             let status = Command::new("nix")
                 .args([
                     "--extra-experimental-features",
                     "nix-command",
                     "copy",
                     "--to",
-                    &destination,
+                    destination.as_str(),
                 ])
                 .args(paths)
                 .status()?;
@@ -733,6 +753,18 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_cache_url_encodes_path_separately_from_query() {
+        let path = Path::new("/tmp/ordinary?#%/cache");
+        let url = file_cache_url(path).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "file:///tmp/ordinary%3F%23%25/cache?compression=zstd"
+        );
+        assert_eq!(url.to_file_path().unwrap(), path);
+        assert_eq!(url.query(), Some("compression=zstd"));
+    }
+
     #[test]
     fn nix_resolved_netrc_path() {
         assert_eq!(

@@ -5,6 +5,10 @@
     crane.url = "github:ipetkov/crane/v0.24.0";
     flake-parts.url = "github:hercules-ci/flake-parts";
     flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
+    # nix-unit 2.35.1, with its Nix 2.35-compatible runner and flake-parts module.
+    nix-unit.url = "github:nix-community/nix-unit/b3d16367c54621fd073aa8c1dd510042f771f624";
+    nix-unit.inputs.nixpkgs.follows = "nixpkgs";
+    nix-unit.inputs.nix-github-actions.follows = "nix-github-actions";
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nix-upstream.url = "github:NixOS/nix/88907193c54fcd5184cf59d14b693188e2875168";
     nix-determinate.url = "github:DeterminateSystems/nix-src/90aa86e46c7837286517eb40248b9dd0f8803459";
@@ -15,13 +19,19 @@
   outputs =
     inputs@{ self, flake-parts, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ inputs.nix-unit.modules.flake.default ];
       systems = [
         "x86_64-linux"
         "aarch64-linux"
         "aarch64-darwin"
       ];
       perSystem =
-        { system, pkgs, ... }:
+        {
+          system,
+          pkgs,
+          config,
+          ...
+        }:
         let
           mkTransport =
             packageSet:
@@ -44,6 +54,13 @@
             }
           ) variants;
           transport = mkTransport pkgs;
+          testTools = with pkgs; [
+            bash
+            coreutils
+            python3
+            distribution
+            apacheHttpd
+          ];
           checks = {
             scripts =
               pkgs.runCommand "strata-script-checks"
@@ -57,6 +74,7 @@
                 ''
                   shellcheck $src/*.sh
                   python -c 'import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path("'"$src"'").glob("*.py")]'
+                  python -B $src/benchmark_meter_test.py
                   touch $out
                 '';
             workflow =
@@ -66,7 +84,7 @@
                   src = ./.github/workflows;
                 }
                 ''
-                  actionlint $src/ci.yml
+                  actionlint $src/*.yml
                   touch $out
                 '';
             inherit transport;
@@ -93,33 +111,36 @@
             '';
             portable-tools = pkgs.buildEnv {
               name = "strata-portable-test-tools";
-              paths = with pkgs; [
-                bash
-                coreutils
-                python3
-                distribution
-                apacheHttpd
-              ];
+              paths = testTools;
             };
             test-tools = pkgs.buildEnv {
               name = "strata-test-tools";
               paths =
-                with pkgs;
-                [
-                  bash
-                  coreutils
-                  python3
-                  distribution
-                  apacheHttpd
-                  time
-                ]
-                ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
+                testTools ++ [ pkgs.time ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
             };
             inherit (checks) plugin-upstream plugin-determinate;
             nix-upstream = inputs.nix-upstream.packages.${system}.nix;
             nix-determinate = inputs.nix-determinate.packages.${system}.nix;
           };
           inherit checks;
+          nix-unit = {
+            # Package outputs use the SDKs' own nixpkgs and Determinate GC source.
+            # Supply them to the sandbox without changing either SDK's inputs.
+            inputs = builtins.removeAttrs inputs [ "self" ] // {
+              "nix-upstream/nixpkgs" = inputs.nix-upstream.inputs.nixpkgs;
+              "nix-determinate/nixpkgs" = inputs.nix-determinate.inputs.nixpkgs;
+              "nix-determinate/bdwgc" = inputs.nix-determinate.inputs.bdwgc;
+            };
+            tests = import ./tests/nix-unit.nix {
+              inherit
+                config
+                inputs
+                pkgs
+                self
+                system
+                ;
+            };
+          };
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo

@@ -92,6 +92,7 @@ def main():
         plugin = Path(args.plugin) / "lib/strata/libstrata-nix.so"
         producer = root / "producer"
         env = environment(producer, args, plugin)
+        env["NIX_REMOTE"] = store_uri(producer)
         report["identities"] = {"runtime": run(["nix", "--version"], env, receipts)[0],
                                 "paths": {key: str(Path(getattr(args, key)).resolve()) for key in
                                           ("runtime", "strata", "tools", "plugin", "git")},
@@ -102,6 +103,9 @@ def main():
         tree.mkdir()
         (tree / "value.nix").write_text('"STRATA_INTEGRATION_VALUE"\n')
         (tree / "message").write_text("STRATA_INTEGRATION_SOURCE\n")
+        # Keep this fixture unique to the disposable producer, even across
+        # repeated smoke runs on a runner with an existing host store.
+        (tree / "producer-id").write_bytes(os.urandom(16))
         (tree / "linked").symlink_to("message")
         (tree / "empty").mkdir()
         executable = tree / "executable"
@@ -116,15 +120,21 @@ def main():
   };
 }
 ''')
-        # The companion publisher consumes the normal native archive path.
-        # Only the hosted runner's ordinary Nix store and this fixture are used.
+        # Archive and publish from the selected rooted producer store, not
+        # the runner's ordinary filesystem at the logical store path.
         local_ref = "path:" + str(tree)
         run(["nix", "flake", "lock", local_ref], env, receipts)
         source_hash = run(["nix", "hash", "path", "--sri", str(tree)], env, receipts)[0]
-        snapshot = json.loads(run(["nix", "flake", "archive", "--json", "--no-update-lock-file", local_ref], env, receipts)[0])
+        locked = json.loads(run(["nix", "flake", "metadata", "--json", "--no-update-lock-file", local_ref], env, receipts)[0])
+        locked_ref = locked["url"]
+        assert locked["locked"]["narHash"] == source_hash
+        snapshot = json.loads(run(["nix", "flake", "archive", "--json", "--no-update-lock-file", locked_ref], env, receipts)[0])
         source_path = snapshot["path"]
-        assert run(["nix", "hash", "path", "--sri", source_path], env, receipts)[0] == source_hash
+        physical_source = producer / "store" / source_path.lstrip("/")
+        assert physical_source.is_dir() and not Path(source_path).exists()
+        assert run(["nix", "hash", "path", "--sri", str(physical_source)], env, receipts)[0] == source_hash
         raw_nar = binary(["nix-store", "--dump", str(tree)], env, receipts)
+        assert binary(["nix", "store", "dump-path", source_path], env, receipts) == raw_nar
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -150,14 +160,15 @@ http:
         else:
             raise RuntimeError("disposable registry did not start")
         endpoint = f"oci+http://127.0.0.1:{port}"
-        reference = run(["strata", "flake", "publish", "--to", endpoint + "/flake:smoke", local_ref], env, receipts)[0]
+        reference = run(["strata", "flake", "publish", "--to", endpoint + "/flake:smoke", locked_ref], env, receipts)[0]
         assert reference.startswith(endpoint + "/flake@sha256:")
         assert urllib.parse.parse_qs(urllib.parse.urlsplit(reference).query)["narHash"] == [source_hash]
         source_reference = run(["strata", "source", "publish", "--to", endpoint + "/source:smoke", str(tree)], env, receipts)[0]
         for uri in (reference, source_reference):
             assert binary(["strata", "source", "fetch", uri], env, receipts) == raw_nar
         report["source"] = {"reference": reference, "source_reference": source_reference,
-                            "narHash": source_hash, "narSize": len(raw_nar)}
+                            "narHash": source_hash, "narSize": len(raw_nar),
+                            "producer_store": env["NIX_REMOTE"], "rooted_only": True}
         git_tree = root / "git-tree"
         git_tree.mkdir()
         (git_tree / "flake.nix").write_text('{ outputs = { self }: { value = "NATIVE_GIT"; }; }\n')

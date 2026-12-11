@@ -655,6 +655,27 @@ try:
         repeated_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert remote_info == repeated_info
         receipts.append({"native_copy": {"preserved_fields": preserved, "closure": closure, "repeat_blob_count": len(after), "repeat_reused_blobs": True}})
+        # Ordinary directory names may contain URL-reserved characters. Export
+        # through the companion CLI, then admit the entire signed closure into
+        # a fresh native store from the resulting OCI repository.
+        cache_tmp = root / "cache-tmp?#%"
+        cache_tmp.mkdir()
+        escaped_repo = registry_host + "/published-closure"
+        published = run("strata", "cache", "publish", "--to", escaped_repo, output,
+                        env=os.environ | {"TMPDIR": str(cache_tmp)}).splitlines()
+        assert len(published) == len(closure)
+        assert all(ref.startswith(escaped_repo + "@sha256:") for ref in published)
+        consumer_store = "local?root=" + str(root / "published-closure-store")
+        run("nix", "copy", "--from", escaped_repo, "--to", consumer_store, output)
+        admitted = json.loads(run("nix", "path-info", "--json", "--json-format", "1",
+                                  "--recursive", "--store", consumer_store, output))
+        assert set(admitted) == set(closure)
+        for path in closure:
+            for field in preserved:
+                assert admitted[path][field] == local_info[path][field], (path, field)
+        run("nix", "store", "verify", "--store", consumer_store, "--sigs-needed", "1", *closure)
+        receipts.append({"cache_publish": {"reserved_tmpdir": True, "signed_closure": closure,
+                                          "native_verification": True}})
         for codec in ("none", "xz"):
             target = registry_host + "/requested-" + codec + "?compression=" + codec
             rejected = subprocess.run(["nix", "copy", "--to", target, output], text=True, capture_output=True)

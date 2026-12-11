@@ -1,4 +1,4 @@
-"""Hosted-only, bounded checks of the benchmark's ordinary HTTP meter."""
+"""Bounded loopback checks of the benchmark's ordinary HTTP meter."""
 import contextlib
 import http.client
 import http.server

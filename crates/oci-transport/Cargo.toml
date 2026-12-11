@@ -10,7 +10,7 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 futures-util = "0.3"
-oci-client = { git = "https://github.com/strata-nix/rust-oci-client.git", rev = "82643c044289e045ea64999a6c98a734fa5d6dfe", default-features = false, features = ["rustls-tls"] }
+oci-client.workspace = true
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "io-util", "fs"] }

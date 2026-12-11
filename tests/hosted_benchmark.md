@@ -1,8 +1,9 @@
-# Hosted transport comparison
+# Manual historical spool comparison
 
-The separate `Hosted cache benchmark` workflow compares immutable commits
+The manually dispatched `Historical spool comparison (manual)` workflow reproduces
+a historical comparison of immutable commits
 `19fe133b1e9c5c3fe21f6869543950ff033355df` and
-`3fe8391d8bb3528eb15a4790909aae7523e85e5d`. The product change removes a redundant
+`3fe8391d8bb3528eb15a4790909aae7523e85e5d`. That historical product change removes a redundant
 encoded-blob spool reread after the pinned OCI client has verified its digest;
 completed-file size checking and rewind remain. The reviewed Rust source blob is
 checked explicitly. The only other differences are the corrected meter and its
@@ -69,15 +70,12 @@ count to obtain a pass. Compare `passed` results only after checking input/scrip
 identity, equal initially absent and preseeded dependency sets, equal per-row
 results/raw missing bytes, and all native verification results.
 
-The workflow runs when its own workflow/helper changes in a same-repository PR,
-or by manual dispatch after registration. A cheap gate before Nix installation
-compares each synchronization event's previous head with its new head. An opened
-PR compares base to head; missing previous commits and reopened events skip the
-heavy job safely and request deliberate manual dispatch. Thus unrelated pushes
-do not repeat a fixed benchmark merely because the PR's cumulative diff still
-contains its workflow. Ordinary CI runs its full product matrix on each PR update.
-A gated stdlib meter regression test runs on the hosted runner before Nix
-installation. Runner measurements use disk-backed loopback replay and the same
+The workflow runs only by deliberate manual dispatch. Its fixed commit pair and
+source-identity checks reproduce the historical spool comparison; the result does
+not qualify the dispatch commit. Ordinary CI retains its full product matrix and
+runs the inexpensive meter regression through the script check. The workflow also
+checks the meter before installing Nix.
+Runner measurements use disk-backed loopback replay and the same
 HTTP/1.1 keepalive meter in both phases. Connection IDs/counts describe observed
 reuse; the controller does not assert that OCI pooling exists. Absolute times
 must not be compared with previous connection-closing-meter or Tempest tmpfs
