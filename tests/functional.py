@@ -351,7 +351,7 @@ try:
          outputs = [ "out" ];
          STRATA_DEV = "DEVELOP_OK";
          stdenv = raw;
-         args = [ "-c" "echo $(<${raw}/message):$(<${fixed}) > $out; echo ${raw} >> $out; echo ${fixed} >> $out" ];
+         args = [ "-c" "echo $(<${raw}/message):$(<${fixed}) > $out; echo ${raw} >> $out; echo ${fixed} >> $out; echo $out >> $out" ];
        }; in {
          value = child.value + ":" + alias.value;
          sourceLastModified = self.lastModified or 0;
@@ -396,19 +396,69 @@ try:
         stock_cache = "file://" + str(stock_cache_dir) + "?compression=xz"
         run("nix", "copy", "--to", stock_cache, output)
         run("nix", "path-info", "--store", stock_cache, output)
+        root_key = Path(output).name.split("-", 1)[0] + ".narinfo"
+        root_info = stock_cache_dir / root_key
+        original_root = root_info.read_bytes()
+        references = next(line.removeprefix("References: ").split()
+                          for line in original_root.decode().splitlines()
+                          if line.startswith("References: "))
+        # The native builder writes its own output path and ordinary dependencies.
+        assert Path(output).name in references
+        dependency = next(ref for ref in references if ref != Path(output).name)
+        dependency_info = stock_cache_dir / (dependency.split("-", 1)[0] + ".narinfo")
+        assert dependency_info.is_file()
+        repositories = shared / "registry/docker/registry/v2/repositories"
+
+        def reject_import(name, diagnostic):
+            target = registry_host + "/" + name
+            rejected = subprocess.run(["strata", "cache", "import", "--to", target,
+                                       str(stock_cache_dir)], text=True, capture_output=True)
+            assert rejected.returncode != 0 and diagnostic in rejected.stderr, rejected.stderr
+            assert not rejected.stdout.strip()
+            assert not (repositories / name).exists(), "rejected import contacted the write path"
+            receipts.append({"checked_import_rejected": {"fixture": name,
+                             "returncode": rejected.returncode, "diagnostic": diagnostic,
+                             "no_repository_created": True}})
+
+        # An ordinary incomplete file-cache export lacks one dependency record.
+        held_dependency = root / "held-dependency.narinfo"
+        dependency_info.rename(held_dependency)
+        try:
+            reject_import("incomplete-cache", "cache closure is incomplete")
+        finally:
+            held_dependency.rename(dependency_info)
+        # A truncated metadata export missing a required field is also rejected.
+        root_info.write_bytes(b"".join(line for line in original_root.splitlines(keepends=True)
+                                      if not line.startswith(b"StorePath: ")))
+        try:
+            reject_import("incomplete-metadata", "missing StorePath")
+        finally:
+            root_info.write_bytes(original_root)
+
+        unsupported_dir = subprocess.run(["nix", "store", "info", "--store",
+                                          registry_host + "/other-store?store=/other/store"],
+                                         text=True, capture_output=True)
+        assert unsupported_dir.returncode != 0 and (
+            "requires logical store directory /nix/store" in unsupported_dir.stderr
+        ), unsupported_dir.stderr
+        receipts.append({"unsupported_logical_store_directory": {"rejected": True,
+                         "returncode": unsupported_dir.returncode}})
+
         imported_repo = "oci+http://127.0.0.1:15000/imported"
         imported = run("strata", "cache", "import", "--to", imported_repo, str(stock_cache_dir)).splitlines()
         assert imported and all(ref.startswith(imported_repo + "@sha256:") for ref in imported)
-        root_key = Path(output).name.split("-", 1)[0] + ".narinfo"
         imported_info = run("strata", "cache", "get", imported_repo, root_key)
         assert "StorePath: " + output in imported_info
         assert "Compression: zstd" in imported_info
         cache_artifact(imported_repo, output, shared, auth, "zstd")
         local_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", output))
         imported_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", imported_repo, output))
+        assert set(local_signed) == set(imported_signed) and len(imported) == len(local_signed)
         for path in local_signed:
             for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
                 assert local_signed[path][field] == imported_signed[path][field], (path, field)
+        receipts.append({"checked_import_closure": {"paths": sorted(imported_signed),
+                         "root_has_self_reference": True, "native_metadata_preserved": True}})
         http_requests = []
         class StockCacheHandler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):

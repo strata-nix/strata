@@ -132,14 +132,6 @@ impl Registry {
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
-    pub async fn manifest(
-        &self,
-        kind: &str,
-        configs: &[&str],
-    ) -> Result<(OciImageManifest, String)> {
-        let (manifest, id, _) = self.manifest_with_config(kind, configs).await?;
-        Ok((manifest, id))
-    }
     async fn manifest_with_config(
         &self,
         kind: &str,
@@ -289,6 +281,24 @@ pub fn store_hash(value: &str) -> Result<&str> {
     );
     Ok(value)
 }
+// Both pinned Nix SDKs require a 32-character hash and a 1..=211-byte
+// native name. Validate complete basenames for checked directory imports.
+fn native_store_path_hash(basename: &str) -> Result<&str> {
+    let (hash, name) = basename
+        .split_once('-')
+        .context("invalid native store path basename")?;
+    store_hash(hash)?;
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 211
+            && !matches!(name.split('-').next(), Some("." | ".."))
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)),
+        "invalid native store path name"
+    );
+    Ok(hash)
+}
 pub fn fields(text: &str) -> Result<BTreeMap<&str, &str>> {
     let mut fields = BTreeMap::new();
     for line in text.lines() {
@@ -304,8 +314,7 @@ fn hash_matches(value: &str, identity: &FileIdentity) -> bool {
         || value == identity.digest()
         || value == format!("sha256:{}", nix_base32(&identity.hash))
 }
-fn check_narinfo(text: &str, hash: &str) -> Result<Compression> {
-    let f = fields(text)?;
+fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
     let path = f.get("StorePath").context("missing StorePath")?;
     ensure!(
         path.starts_with(&format!("/nix/store/{hash}-")) && !path[11..].contains('/'),
@@ -603,7 +612,7 @@ pub async fn cache_put(
     );
     let rewritten = rewritten_metadata(&text, &descriptor);
     ensure_metadata_length(rewritten.len() as u64)?;
-    check_narinfo(&rewritten, hash)?;
+    check_narinfo(&fields(&rewritten)?, hash)?;
     let tagged = Registry::new(&format!("{repository}:{hash}"), settings)?;
     tagged
         .transport
@@ -671,18 +680,18 @@ async fn cache_get_read(
         .await
         .context(ExistingCacheArtifact)?;
     let text = read_metadata(config.try_clone()?)?;
-    let compression = check_narinfo(&text, hash)?;
+    let f = fields(&text)?;
+    let compression = check_narinfo(&f, hash)?;
     ensure!(
         compression == Compression::from_media_type(&m.layers[0].media_type)?,
         "cache layer compression mismatch"
     );
-    let f = fields(&text)?;
     ensure!(
         f.get("URL") == Some(&nar_key(&m.layers[0]).as_str()),
         "NAR URL does not match OCI descriptor"
     );
     let descriptor = &m.layers[0];
-    validate_cache_descriptor(&text, descriptor)?;
+    validate_cache_descriptor(&f, descriptor)?;
     config.seek(SeekFrom::Start(0))?;
     Ok(config)
 }
@@ -705,9 +714,8 @@ fn read_metadata(file: File) -> Result<String> {
     ensure_metadata_length(bytes.len() as u64)?;
     Ok(String::from_utf8(bytes)?)
 }
-fn validate_cache_descriptor(text: &str, descriptor: &OciDescriptor) -> Result<()> {
+fn validate_cache_descriptor(f: &BTreeMap<&str, &str>, descriptor: &OciDescriptor) -> Result<()> {
     artifact::validate_descriptor(descriptor, false)?;
-    let f = fields(text)?;
     if let Some(size) = f.get("FileSize") {
         ensure!(
             size.parse::<u64>()? == descriptor.size as u64,
@@ -767,40 +775,49 @@ pub async fn publish_cache(
         let path = nar_path.to_owned();
         let proof = NarProof::inspect(&mut files.open(&path)?, compression)?;
         validate_cache_fields(&text, &proof)?;
+        let basename = f
+            .get("StorePath")
+            .context("missing StorePath")?
+            .strip_prefix("/nix/store/")
+            .context("invalid native StorePath")?;
+        ensure!(
+            native_store_path_hash(basename)? == hash,
+            "narinfo store path mismatch"
+        );
         let references = f
             .get("References")
             .copied()
             .unwrap_or("")
-            .split_whitespace()
+            .split(' ')
+            .filter(|r| !r.is_empty())
             .map(|r| {
-                r.split_once('-')
-                    .context("invalid reference")
-                    .map(|(h, _)| h.to_owned())
+                native_store_path_hash(r).context("invalid native cache reference")?;
+                Ok(r.to_owned())
             })
             .collect::<Result<Vec<_>>>()?;
         let rewritten = rewritten_metadata(&text, &proof.descriptor()?);
         ensure_metadata_length(rewritten.len() as u64)?;
-        check_narinfo(&rewritten, &hash)?;
-        entries.insert(hash, (text, path, references, proof));
+        check_narinfo(&fields(&rewritten)?, &hash)?;
+        entries.insert(basename.to_owned(), (text, path, references, proof));
     }
     ensure!(!entries.is_empty(), "cache contains no narinfo files");
     let mut done = std::collections::BTreeSet::new();
     let mut order = vec![];
     while done.len() < entries.len() {
         let mut progressed = false;
-        for (hash, (_, _, refs, _)) in &entries {
-            if done.contains(hash) {
+        for (basename, (_, _, refs, _)) in &entries {
+            if done.contains(basename) {
                 continue;
             }
             ensure!(
-                refs.iter().all(|r| r == hash || entries.contains_key(r)),
+                refs.iter().all(|r| entries.contains_key(r)),
                 "cache closure is incomplete"
             );
-            if !refs.iter().all(|r| r == hash || done.contains(r)) {
+            if !refs.iter().all(|r| r == basename || done.contains(r)) {
                 continue;
             }
-            order.push(hash.clone());
-            done.insert(hash.clone());
+            order.push(basename.clone());
+            done.insert(basename.clone());
             progressed = true;
         }
         ensure!(
@@ -809,8 +826,9 @@ pub async fn publish_cache(
         );
     }
     let mut published = vec![];
-    for hash in order {
-        let (text, path, _, proof) = entries.remove(&hash).unwrap();
+    for basename in order {
+        let hash = native_store_path_hash(&basename)?;
+        let (text, path, _, proof) = entries.remove(&basename).unwrap();
         let mut file = spool(&mut files.open(&path)?)?;
         ensure!(
             NarProof::inspect(&mut file, proof.compression)? == proof,
@@ -819,7 +837,7 @@ pub async fn publish_cache(
         let (file, proof) = package_zstd(file, proof)?;
         let text = package_metadata(&text, &proof)?;
         ensure_metadata_length(text.len() as u64)?;
-        check_narinfo(&text, &hash)?;
+        check_narinfo(&fields(&text)?, hash)?;
         validate_cache_fields(&text, &proof)?;
         let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
         r.transport
@@ -1547,7 +1565,7 @@ mod tests {
                     assert_eq!(proof.encoded, original.encoded);
                 }
                 let normalized = package_metadata(&text, &proof).unwrap();
-                check_narinfo(&normalized, h).unwrap();
+                check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
                 validate_cache_fields(&normalized, &proof).unwrap();
                 let fields = fields(&normalized).unwrap();
                 assert_eq!(fields["Compression"], "zstd");
@@ -1596,8 +1614,8 @@ mod tests {
             validate_cache_fields(&original, &proof).unwrap();
             let descriptor = proof.descriptor().unwrap();
             let rewritten = rewritten_metadata(&original, &descriptor);
-            check_narinfo(&rewritten, h).unwrap();
-            validate_cache_descriptor(&rewritten, &descriptor).unwrap();
+            check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
+            validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
             assert_eq!(
                 original
                     .lines()
@@ -1614,7 +1632,13 @@ mod tests {
             );
         }
         assert!(validate_cache_fields(&format!("{text}FileSize: 1\n"), &proof).is_err());
-        assert!(validate_cache_descriptor("FileSize: 1\n", &proof.descriptor().unwrap()).is_err());
+        assert!(
+            validate_cache_descriptor(
+                &fields("FileSize: 1\n").unwrap(),
+                &proof.descriptor().unwrap()
+            )
+            .is_err()
+        );
     }
     #[test]
     fn config_missing_after_manifest_is_not_a_cache_miss() {
@@ -1641,12 +1665,19 @@ mod tests {
         assert!(read_metadata(file).is_err());
     }
     #[test]
+    fn native_cache_path_basename() {
+        let h = "00000000000000000000000000000000";
+        let basename = format!("{h}-hello-tools+1.0");
+        assert_eq!(native_store_path_hash(&basename).unwrap(), h);
+        assert!(native_store_path_hash("incomplete-store-path").is_err());
+    }
+    #[test]
     fn native_metadata() {
         let h = "00000000000000000000000000000000";
         let text = format!(
             "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
         );
-        check_narinfo(&text, h).unwrap();
+        check_narinfo(&fields(&text).unwrap(), h).unwrap();
         assert_eq!(store_hash(h).unwrap(), h);
     }
     #[test]

@@ -536,6 +536,8 @@ struct OCIStore final : virtual BinaryCacheStore {
 
 ref<Store> OCIStoreConfig::openStore() const
 {
+    if (storeDir != "/nix/store")
+        throw Error("Strata OCI cache requires logical store directory /nix/store (got '%s')", storeDir);
     if (compression != CompressionAlgo::zstd && compression != CompressionAlgo::none && compression != CompressionAlgo::xz)
         throw Error("Strata OCI cache supports compression=zstd, none or xz; publishing requires zstd");
     auto store = make_ref<OCIStore>(ref{std::const_pointer_cast<OCIStoreConfig>(shared_from_this())});
