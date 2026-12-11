@@ -136,6 +136,14 @@ impl Registry {
         kind: &str,
         configs: &[&str],
     ) -> Result<(OciImageManifest, String)> {
+        let (manifest, id, _) = self.manifest_with_config(kind, configs).await?;
+        Ok((manifest, id))
+    }
+    async fn manifest_with_config(
+        &self,
+        kind: &str,
+        configs: &[&str],
+    ) -> Result<(OciImageManifest, String, Option<String>)> {
         let (bytes, claimed) = self
             .transport
             .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
@@ -147,6 +155,15 @@ impl Registry {
             kind,
             configs,
         )
+    }
+    async fn config_blob(&self, d: &OciDescriptor, data: Option<String>) -> Result<File> {
+        ensure_metadata_size(d)?;
+        if let Some(data) = data {
+            let bytes = artifact::verify_embedded_config(d, &data)?;
+            spool(&mut bytes.as_slice())
+        } else {
+            self.blob(d).await
+        }
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(d.size >= 0, "negative OCI descriptor size");
@@ -185,6 +202,7 @@ impl Registry {
     ) -> Result<String> {
         let c = artifact::config_descriptor(config_type, &config)?;
         ensure_metadata_size(&c)?;
+        let (bytes, id) = artifact::encode_manifest(kind, c.clone(), n, &config)?;
         if !self
             .transport
             .blob_exists(&self.reference, &c.digest)
@@ -194,7 +212,6 @@ impl Registry {
                 .push_blob(&self.reference, config, &c.digest)
                 .await?;
         }
-        let (bytes, id) = artifact::encode_manifest(kind, c, n)?;
         self.transport
             .push_manifest_raw(&self.reference, bytes)
             .await?;
@@ -337,11 +354,10 @@ fn rewritten_metadata(text: &str, descriptor: &OciDescriptor) -> String {
 }
 pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result<(File, String)> {
     let r = Registry::new(reference, settings)?;
-    let (m, id) = r
-        .manifest(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
+    let (m, id, data) = r
+        .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
         .await?;
-    ensure_metadata_size(&m.config)?;
-    let config: serde_json::Value = serde_json::from_reader(r.blob(&m.config).await?)?;
+    let config: serde_json::Value = serde_json::from_reader(r.config_blob(&m.config, data).await?)?;
     let compression = Compression::from_media_type(&m.layers[0].media_type)?;
     let mut encoded = r.blob(&m.layers[0]).await?;
     if m.config.media_type == SOURCE_CONFIG {
@@ -593,9 +609,12 @@ async fn cache_get_read(
         .context("unsupported cache key")?;
     store_hash(hash)?;
     let r = Registry::new_read(&format!("{repository}:{hash}"), settings, pool)?;
-    let (m, _) = r.manifest(CACHE, &[NARINFO]).await?;
+    let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
     ensure_metadata_size(&m.config)?;
-    let mut config = r.blob(&m.config).await.context(ExistingCacheArtifact)?;
+    let mut config = r
+        .config_blob(&m.config, data)
+        .await
+        .context(ExistingCacheArtifact)?;
     let text = read_metadata(config.try_clone()?)?;
     let compression = check_narinfo(&text, hash)?;
     ensure!(

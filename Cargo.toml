@@ -14,8 +14,10 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 oci-transport = { path = "crates/oci-transport" }
 oci-client = { git = "https://github.com/strata-nix/rust-oci-client.git", rev = "82643c044289e045ea64999a6c98a734fa5d6dfe", default-features = false, features = ["rustls-tls"] }
+oci-spec = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

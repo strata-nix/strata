@@ -1706,8 +1706,10 @@ name = "strata"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "oci-client",
+ "oci-spec",
  "oci-transport",
  "rpassword",
  "rustix",
