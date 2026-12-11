@@ -70,7 +70,7 @@ enum FlakeCommand {
 }
 #[derive(Subcommand)]
 enum CacheCommand {
-    /// Import a standard none/zstd/xz binary-cache closure into OCI
+    /// Verify a none/zstd/xz cache closure and publish zstd OCI packages
     Import {
         #[arg(long, value_name = "OCI_REPOSITORY")]
         to: String,

@@ -1,6 +1,6 @@
 //! Native NAR compression and decoded/encoded identity proof.
 use crate::artifact::Compression;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use oci_client::manifest::OciDescriptor;
 use oci_transport::{FileIdentity, file_identity, reader_identity};
 use std::{
@@ -43,6 +43,23 @@ pub(crate) fn encode(mut raw: File, compression: Compression) -> Result<File> {
     };
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
+}
+pub(crate) fn package_zstd(mut file: File, proof: NarProof) -> Result<(File, NarProof)> {
+    if proof.compression == Compression::Zstd {
+        return Ok((file, proof));
+    }
+    let mut encoder = zstd::stream::write::Encoder::new(tempfile::tempfile()?, 3)?;
+    std::io::copy(
+        &mut decoded_reader(&mut file, proof.compression)?,
+        &mut encoder,
+    )?;
+    let mut encoded = encoder.finish()?;
+    let normalized = NarProof::inspect(&mut encoded, Compression::Zstd)?;
+    ensure!(
+        normalized.raw == proof.raw,
+        "transcoded package NAR identity mismatch"
+    );
+    Ok((encoded, normalized))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NarProof {

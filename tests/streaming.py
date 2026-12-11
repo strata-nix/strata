@@ -70,6 +70,47 @@ def cache_artifact(repository, store_path, shared, auth, codec):
     return artifact(reference, shared, auth, codec)
 
 
+def legacy_cache_fixture(repository, directory, auth):
+    """Publish previous-format bytes from a tiny native cache for reader coverage."""
+    parsed = urllib.parse.urlsplit(repository)
+    assert parsed.scheme == "oci+http" and parsed.hostname in ("127.0.0.1", "localhost")
+    base = "http://" + parsed.netloc + "/v2" + parsed.path
+    headers = {"Authorization": "Basic " + auth}
+
+    def upload(data, media_type):
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        request = urllib.request.Request(base + "/blobs/uploads/", data=b"", headers=headers, method="POST")
+        with urllib.request.urlopen(request) as response:
+            location = urllib.parse.urljoin(base + "/", response.headers["Location"])
+        assert urllib.parse.urlsplit(location).netloc == parsed.netloc
+        location += ("&" if "?" in location else "?") + urllib.parse.urlencode({"digest": digest})
+        request = urllib.request.Request(location, data=data, headers={**headers, "Content-Type": "application/octet-stream"}, method="PUT")
+        with urllib.request.urlopen(request) as response:
+            assert response.status == 201
+        return {"mediaType": media_type, "digest": digest, "size": len(data)}
+
+    references = []
+    for metadata in sorted(Path(directory).glob("*.narinfo")):
+        text = metadata.read_text()
+        fields = dict(line.split(": ", 1) for line in text.splitlines())
+        assert "Sig" in fields, "legacy reader fixture requires native signed metadata"
+        payload = (Path(directory) / fields["URL"]).read_bytes()
+        layer = upload(payload, MEDIA[fields["Compression"]])
+        key = "nar/" + layer["digest"].removeprefix("sha256:") + "-" + str(layer["size"]) + ".nar"
+        config = upload("".join("URL: " + key + "\n" if line.startswith("URL: ") else line + "\n"
+                                for line in text.splitlines()).encode(), "application/vnd.strata.narinfo.v1")
+        manifest = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                               "artifactType": "application/vnd.strata.cache.v1", "config": config,
+                               "layers": [layer]}, separators=(",", ":")).encode()
+        request = urllib.request.Request(base + "/manifests/" + metadata.stem, data=manifest,
+                                         headers={**headers, "Content-Type": "application/vnd.oci.image.manifest.v1+json"}, method="PUT")
+        with urllib.request.urlopen(request) as response:
+            assert response.status == 201
+        references.append(repository + "@sha256:" + hashlib.sha256(manifest).hexdigest())
+    assert references
+    return references
+
+
 def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run, receipts):
     measurements = []
 
@@ -132,8 +173,9 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
         assert fields["Compression"] == "xz" and int(fields["NarSize"]) == raw_size
         imported_repo = registry_host + "/stream-import-" + str(mib)
         _, imported = measured("cache-import-" + str(mib), ["strata", "cache", "import", "--to", imported_repo, str(file_cache)])
-        imported_encoded = cache_artifact(imported_repo, store_path, shared, auth, "xz")
-        assert imported_encoded["encoded_bytes"] == int(fields["FileSize"])
+        imported_encoded = cache_artifact(imported_repo, store_path, shared, auth, "zstd")
+        assert imported_encoded["raw_nar_bytes"] == raw_size
+        assert imported_encoded["native_nar_hash"] == fields["NarHash"]
         imported.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, **imported_encoded})
         before = json.loads(run("nix", "path-info", "--json", "--json-format", "1", store_path))[store_path]
         after = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", imported_repo, store_path))[store_path]

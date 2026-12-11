@@ -20,9 +20,9 @@ file; normal CLI login/status/logout must preserve an unrelated entry and file
 mode. No host configuration or installed tools are modified. Source publication,
 fetching and native `builtins.fetchTree` run with zstd, none and xz. The flake builds a small ordinary input-addressed `portable-fixture` on the
 selected native platform, then seeds it only into the disposable producer;
-its metadata must have `ca = null` and a native signature. Signed native
-`nix copy` publishes that output to three OCI caches, compares native NAR
-metadata and signatures, and copies it into fresh rooted local stores. Native
+its metadata must have `ca = null` and a native signature. Conventional plain, xz and zstd file caches feed checked imports and native
+`nix copy` into zstd OCI repositories. Previous-format fixtures retain their native
+signatures and codec settings. Each route is copied into a fresh rooted store. Native
 content and signature verification runs before and after registry shutdown.
 
 Receipts record the commands, source NAR identity, native platform, plugin and

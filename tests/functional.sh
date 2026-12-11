@@ -22,7 +22,7 @@ for phase in producer consumer; do
   if [[ $phase == producer ]]; then
     nix copy --no-check-sigs --to "local?root=$root/$phase-store" "$git_package" "$fixture_tools"
   fi
-  cp tests/functional.py tests/streaming.py "$root/$phase-work/"
+  cp tests/functional.py tests/native_cache.py tests/streaming.py "$root/$phase-work/"
 done
 for phase in producer consumer; do
   "$tools/bin/bwrap" --die-with-parent --unshare-user --unshare-net \

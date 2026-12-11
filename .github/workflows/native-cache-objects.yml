@@ -1,0 +1,55 @@
+name: Native OCI cache qualification
+on:
+  push:
+    branches: [feat/native-cache-objects]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      - name: Enable unprivileged test namespaces
+        if: matrix.os == 'ubuntu-24.04'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Exercise native cache writes and fresh daemon admission
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          TMPDIR: ${{ runner.temp }}
+          VARIANT: ${{ matrix.variant }}
+        run: tests/functional.sh "$VARIANT"
+      - name: Exercise signed imports, native transcoding and previous-format reads
+        env:
+          TMPDIR: ${{ runner.temp }}
+          VARIANT: ${{ matrix.variant }}
+        run: tests/portable.sh "$VARIANT"
+      - name: Retain command receipts and registry diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-cache-${{ matrix.os }}-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/strata-functional.*/*-work/receipts.json
+            ${{ runner.temp }}/strata-functional.*/*-work/registry.log
+            ${{ runner.temp }}/strata-functional.*/consumer-work/daemon.log
+            ${{ runner.temp }}/strata-functional.*/shared/handoff.json
+            ${{ runner.temp }}/strata-portable.*/receipts.json
+            ${{ runner.temp }}/strata-portable.*/registry.log
+          retention-days: 7

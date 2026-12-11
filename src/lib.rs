@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 mod artifact;
 mod cache_files;
+mod cache_objects;
 mod streaming;
 mod transport;
 pub use artifact::{
@@ -8,7 +9,7 @@ pub use artifact::{
 };
 pub use oci_transport::{FileIdentity, file_identity};
 use oci_transport::{ReadPool, Transport, spool};
-use streaming::{NarProof, decoded_reader, encode};
+use streaming::{NarProof, decoded_reader, encode, package_zstd};
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
@@ -136,6 +137,23 @@ impl Registry {
         kind: &str,
         configs: &[&str],
     ) -> Result<(OciImageManifest, String)> {
+        self.manifest_with_layer_types(
+            kind,
+            configs,
+            &[
+                NAR,
+                "application/vnd.nix.nar+zstd",
+                "application/vnd.nix.nar+xz",
+            ],
+        )
+        .await
+    }
+    async fn manifest_with_layer_types(
+        &self,
+        kind: &str,
+        configs: &[&str],
+        layers: &[&str],
+    ) -> Result<(OciImageManifest, String)> {
         let (bytes, claimed) = self
             .transport
             .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
@@ -146,6 +164,7 @@ impl Registry {
             self.reference.digest(),
             kind,
             configs,
+            layers,
         )
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
@@ -335,6 +354,28 @@ fn rewritten_metadata(text: &str, descriptor: &OciDescriptor) -> String {
         .join("\n")
         + "\n"
 }
+fn package_metadata(text: &str, proof: &NarProof) -> Result<String> {
+    let rewritten = rewritten_metadata(text, &proof.descriptor()?);
+    if fields(text)?.get("Compression") == Some(&"zstd") {
+        return Ok(rewritten);
+    }
+    Ok(rewritten
+        .lines()
+        .map(|line| {
+            if line.starts_with("Compression: ") {
+                "Compression: zstd".to_owned()
+            } else if line.starts_with("FileHash: ") {
+                format!("FileHash: sha256:{}", nix_base32(&proof.encoded.hash))
+            } else if line.starts_with("FileSize: ") {
+                format!("FileSize: {}", proof.encoded.size)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n")
+}
 pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result<(File, String)> {
     let r = Registry::new(reference, settings)?;
     let (m, id) = r
@@ -476,12 +517,19 @@ pub async fn cache_put(
             "native cache write size mismatch"
         );
     }
+    if let Some(kind) = cache_objects::kind(key) {
+        return cache_objects::put(repository, settings, key, kind, file).await;
+    }
     let r = Registry::new(repository, settings)?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
     if key.starts_with("nar/") {
         let expected = native_nar_descriptor(key)?;
+        ensure!(
+            Compression::from_media_type(&expected.media_type)? == Compression::Zstd,
+            "package OCI writes require zstd; use native nix copy to transcode the input cache"
+        );
         let proof = NarProof::inspect(
             &mut file,
             Compression::from_media_type(&expected.media_type)?,
@@ -508,6 +556,10 @@ pub async fn cache_put(
     let text = read_metadata(file)?;
     let f = fields(&text)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
+    ensure!(
+        compression == Compression::Zstd,
+        "package OCI writes require zstd; use native nix copy to transcode the input cache"
+    );
     let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
     n.media_type = compression.media_type().into();
     if let Some(size) = f.get("FileSize") {
@@ -580,6 +632,9 @@ async fn cache_get_read(
     key: &str,
     pool: Option<&ReadPool>,
 ) -> Result<File> {
+    if let Some(kind) = cache_objects::kind(key) {
+        return cache_objects::get(repository, settings, key, kind, pool).await;
+    }
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
         let r = Registry::new_read(repository, settings, pool)?;
@@ -707,7 +762,7 @@ pub async fn publish_cache(
         let rewritten = rewritten_metadata(&text, &proof.descriptor()?);
         ensure_metadata_length(rewritten.len() as u64)?;
         check_narinfo(&rewritten, &hash)?;
-        entries.insert(hash, (rewritten, path, references, proof));
+        entries.insert(hash, (text, path, references, proof));
     }
     ensure!(!entries.is_empty(), "cache contains no narinfo files");
     let mut done = std::collections::BTreeSet::new();
@@ -742,6 +797,11 @@ pub async fn publish_cache(
             NarProof::inspect(&mut file, proof.compression)? == proof,
             "cache payload changed after closure preflight"
         );
+        let (file, proof) = package_zstd(file, proof)?;
+        let text = package_metadata(&text, &proof)?;
+        ensure_metadata_length(text.len() as u64)?;
+        check_narinfo(&text, &hash)?;
+        validate_cache_fields(&text, &proof)?;
         let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
@@ -783,7 +843,7 @@ fn transfer(mut file: File, sink: Sink, ctx: *mut c_void) -> Result<()> {
 struct ExistingCacheArtifact;
 impl std::fmt::Display for ExistingCacheArtifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("existing cache artifact config could not be read")
+        f.write_str("existing cache artifact blob could not be read")
     }
 }
 impl std::error::Error for ExistingCacheArtifact {}
@@ -1051,11 +1111,19 @@ pub unsafe extern "C" fn strata_cache_put(
 ) -> c_int {
     ffi(error, || {
         let key = unsafe { input(key)? };
-        ensure!(
-            key.starts_with("nar/") || key.ends_with(".narinfo"),
-            "unsupported native cache write key"
-        );
-        let bytes = read_source(source, ctx, size_hint, key.ends_with(".narinfo"))?;
+        let metadata = if let Some(kind) = cache_objects::kind(key) {
+            kind.is_metadata()
+        } else if key.starts_with("nar/") {
+            native_nar_descriptor(key)?;
+            false
+        } else {
+            let hash = key
+                .strip_suffix(".narinfo")
+                .context("unsupported native cache write key")?;
+            store_hash(hash)?;
+            true
+        };
+        let bytes = read_source(source, ctx, size_hint, metadata)?;
         runtime()?.block_on(cache_put(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
@@ -1421,6 +1489,71 @@ mod tests {
         let r: Reference = "example.com/team/source:latest".parse().unwrap();
         assert_eq!(r.repository(), "team/source");
         assert!(Registry::new("example.com/source:tag", &TransportSettings::default()).is_err());
+    }
+    #[test]
+    fn package_transcoding_preserves_native_identity_and_optional_metadata() {
+        let h = "00000000000000000000000000000000";
+        for compression in [Compression::None, Compression::Xz, Compression::Zstd] {
+            for (with_file_hash, with_file_size) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let raw = spool(&mut b"ordinary package NAR payload".as_slice()).unwrap();
+                let mut input = encode(raw, compression).unwrap();
+                let original = NarProof::inspect(&mut input, compression).unwrap();
+                let mut text = format!(
+                    "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: {}\nNarHash: {}\nNarSize: {}\nReferences: \nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:test\nProvenance: example\n",
+                    match compression {
+                        Compression::None => "none",
+                        Compression::Xz => "xz",
+                        Compression::Zstd => "zstd",
+                    },
+                    original.raw.sri(),
+                    original.raw.size,
+                );
+                if with_file_hash {
+                    text.push_str(&format!("FileHash: {}\n", original.encoded.sri()));
+                }
+                if with_file_size {
+                    text.push_str(&format!("FileSize: {}\n", original.encoded.size));
+                }
+                validate_cache_fields(&text, &original).unwrap();
+                let (mut output, proof) = package_zstd(input, original.clone()).unwrap();
+                assert_eq!(proof.raw, original.raw);
+                assert_eq!(proof.compression, Compression::Zstd);
+                assert_eq!(
+                    NarProof::inspect(&mut output, Compression::Zstd).unwrap(),
+                    proof
+                );
+                if compression == Compression::Zstd {
+                    assert_eq!(proof.encoded, original.encoded);
+                }
+                let normalized = package_metadata(&text, &proof).unwrap();
+                check_narinfo(&normalized, h).unwrap();
+                validate_cache_fields(&normalized, &proof).unwrap();
+                let fields = fields(&normalized).unwrap();
+                assert_eq!(fields["Compression"], "zstd");
+                assert_eq!(fields.contains_key("FileHash"), with_file_hash);
+                assert_eq!(fields.contains_key("FileSize"), with_file_size);
+                if with_file_hash && compression != Compression::Zstd {
+                    assert_eq!(
+                        fields["FileHash"],
+                        format!("sha256:{}", nix_base32(&proof.encoded.hash))
+                    );
+                }
+                let native_fields = |value: &str| {
+                    value
+                        .lines()
+                        .filter(|line| {
+                            !["URL: ", "Compression: ", "FileHash: ", "FileSize: "]
+                                .iter()
+                                .any(|prefix| line.starts_with(prefix))
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(native_fields(&text), native_fields(&normalized));
+            }
+        }
     }
     #[test]
     fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
