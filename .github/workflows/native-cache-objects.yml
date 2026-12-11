@@ -6,12 +6,13 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       max-parallel: 1
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
         variant: [upstream, determinate]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,19 +27,24 @@ jobs:
           version: v3.1.0
           upstream-cache-filter: true
       - name: Enable unprivileged test namespaces
+        if: matrix.os == 'ubuntu-24.04'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Exercise native cache writes, fresh-store admission and checked imports
+      - name: Exercise native cache writes and fresh daemon admission
+        if: matrix.os == 'ubuntu-24.04'
         env:
           TMPDIR: ${{ runner.temp }}
           VARIANT: ${{ matrix.variant }}
-        run: |
-          tests/functional.sh "$VARIANT"
-          tests/portable.sh "$VARIANT"
+        run: tests/functional.sh "$VARIANT"
+      - name: Exercise signed imports, native transcoding and previous-format reads
+        env:
+          TMPDIR: ${{ runner.temp }}
+          VARIANT: ${{ matrix.variant }}
+        run: tests/portable.sh "$VARIANT"
       - name: Retain command receipts and registry diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: native-cache-${{ matrix.variant }}
+          name: native-cache-${{ matrix.os }}-${{ matrix.variant }}
           path: |
             ${{ runner.temp }}/strata-functional.*/*-work/receipts.json
             ${{ runner.temp }}/strata-functional.*/*-work/registry.log
