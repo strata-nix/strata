@@ -46,6 +46,14 @@ creates no Docker credential configuration. Credential files and signing
 secrets are excluded from CI artifacts. HTTP is explicitly selected for this
 loopback test; production references default to HTTPS.
 
+The integration source smoke uses the single ordinary plugin on both pinned
+variants. On Determinate it runs with the native global `lazy-trees` option off
+and on, in separate rooted stores and cache directories. It checks OCI
+materialization before archive, canonical NAR bytes and path, and a mixed
+Git/OCI flake with unchanged native lock data. The upstream pin has no
+`lazy-trees` option and runs its native default. Historical experiment
+receipts in `tests/results` are not current source qualification.
+
 These tests qualify the executed Linux variant and workflows. They do not
 qualify TLS deployment policy, bearer identity providers, host daemon
 administrator deployment, macOS, ARM, container

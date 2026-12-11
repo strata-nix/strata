@@ -1,4 +1,4 @@
-"""Positive CLI and native eager/lazy source smoke for the combined PR head."""
+"""Native materialized OCI source smoke, including Determinate global lazy trees."""
 
 import argparse
 import hashlib
@@ -12,8 +12,53 @@ import time
 import urllib.parse
 import urllib.request
 
-from benchmark import digest
-from lazy_nar import environment, run, store_uri
+CONFIG = """experimental-features = nix-command flakes
+build-users-group =
+substituters =
+builders =
+flake-registry =
+require-sigs = true
+netrc-file = /dev/null
+connect-timeout = 2
+download-attempts = 1
+"""
+
+
+def digest(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def environment(directory, args, plugin, lazy_trees=None):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("NIX_")}
+    for name in ("home", "cache", "conf", "tmp"):
+        (directory / name).mkdir(parents=True, mode=0o700)
+    env.update({"HOME": str(directory / "home"), "XDG_CACHE_HOME": str(directory / "cache"),
+                "TMPDIR": str(directory / "tmp"), "NIX_CONF_DIR": str(directory / "conf"),
+                "NIX_USER_CONF_FILES": "/dev/null",
+                "PATH": os.pathsep.join(str(Path(p) / "bin") for p in
+                                        (args.runtime, args.strata, args.tools, args.git)),
+                "NIX_CONFIG": CONFIG + "plugin-files = " + str(plugin) + "\n"})
+    # Upstream has no lazy-trees setting at the pinned revision.
+    if args.variant == "determinate":
+        env["NIX_CONFIG"] += "lazy-trees = " + str(bool(lazy_trees)).lower() + "\nlazy-locks = false\n"
+    return env
+
+
+def run(command, env, receipts):
+    start = time.monotonic()
+    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=180)
+    record = {"command": command, "returncode": result.returncode,
+              "wall_seconds": time.monotonic() - start,
+              "stdout": result.stdout, "stderr": result.stderr}
+    receipts.append(record)
+    if result.returncode:
+        raise RuntimeError(json.dumps(record))
+    return result.stdout.strip(), record["wall_seconds"]
+
+
+def store_uri(directory):
+    return "local?root=" + str(directory / "store")
 
 
 def binary(command, env, receipts):
@@ -29,7 +74,7 @@ def binary(command, env, receipts):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "runtime", "strata", "tools", "eager", "lazy"):
+    for name in ("root", "runtime", "strata", "tools", "plugin", "git"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--variant", choices=("upstream", "determinate"), required=True)
     args = parser.parse_args()
@@ -44,24 +89,25 @@ def main():
                              ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_OS", "RUNNER_ARCH")}}
     registry = None
     try:
-        plugins = {route: Path(getattr(args, route)) / "lib/strata/libstrata-nix.so"
-                   for route in ("eager", "lazy")}
+        plugin = Path(args.plugin) / "lib/strata/libstrata-nix.so"
         producer = root / "producer"
-        env = environment(producer, args, plugins["eager"])
+        env = environment(producer, args, plugin)
         report["identities"] = {"runtime": run(["nix", "--version"], env, receipts)[0],
                                 "paths": {key: str(Path(getattr(args, key)).resolve()) for key in
-                                          ("runtime", "strata", "tools", "eager", "lazy")},
-                                "plugins": {route: digest(path) for route, path in plugins.items()},
+                                          ("runtime", "strata", "tools", "plugin", "git")},
+                                "plugin_sha256": digest(plugin),
                                 "strata_sha256": digest(Path(args.strata) / "bin/strata"),
                                 "harness_sha256": digest(__file__)}
-        assert report["identities"]["plugins"]["eager"] != report["identities"]["plugins"]["lazy"]
         tree = root / "tree"
         tree.mkdir()
         (tree / "value.nix").write_text('"STRATA_INTEGRATION_VALUE"\n')
         (tree / "message").write_text("STRATA_INTEGRATION_SOURCE\n")
         (tree / "linked").symlink_to("message")
         (tree / "empty").mkdir()
-        # Ordinary source data spanning the verified reader's read-ahead window.
+        executable = tree / "executable"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        # Include an unread ordinary payload in the native full-tree identity.
         (tree / "payload").write_bytes(hashlib.shake_256(b"strata-source-smoke").digest(1152 * 1024))
         (tree / "flake.nix").write_text('''{
   outputs = { self }: {
@@ -112,11 +158,25 @@ http:
             assert binary(["strata", "source", "fetch", uri], env, receipts) == raw_nar
         report["source"] = {"reference": reference, "source_reference": source_reference,
                             "narHash": source_hash, "narSize": len(raw_nar)}
+        git_tree = root / "git-tree"
+        git_tree.mkdir()
+        (git_tree / "flake.nix").write_text('{ outputs = { self }: { value = "NATIVE_GIT"; }; }\n')
+        run(["git", "-C", str(git_tree), "init", "--quiet", "-b", "main"], env, receipts)
+        run(["git", "-C", str(git_tree), "add", "flake.nix"], env, receipts)
+        run(["git", "-C", str(git_tree), "-c", "user.name=Strata fixture",
+             "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture"], env, receipts)
+        git_rev = run(["git", "-C", str(git_tree), "rev-parse", "HEAD"], env, receipts)[0]
+        git_ref = "git+" + git_tree.as_uri() + "?rev=" + git_rev
         report["routes"] = {}
-        for route in ("eager", "lazy"):
+        modes = ((("lazy-trees-off", False), ("lazy-trees-on", True))
+                 if args.variant == "determinate" else (("upstream-default", None),))
+        offline = []
+        for route, lazy_trees in modes:
             directory = root / route
-            current = environment(directory, args, plugins[route])
+            current = environment(directory, args, plugin, lazy_trees)
             store = store_uri(directory)
+            if lazy_trees is not None:
+                assert run(["nix", "config", "show", "lazy-trees"], current, receipts)[0] == str(lazy_trees).lower()
             expr = '''let tree = builtins.fetchTree (builtins.parseFlakeRef %s); in {
   inherit (tree) narHash;
   value = import (tree.outPath + "/value.nix");
@@ -131,7 +191,7 @@ http:
             for _ in range(2):
                 assert run(["nix", "eval", "--raw", "--store", store, reference + "#value"], current, receipts)[0] == output["value"]
             physical = directory / "store" / source_path.lstrip("/")
-            assert physical.exists() == (route == "eager"), "unexpected eager/lazy evaluation materialization"
+            assert physical.is_dir(), "OCI source must be materialized before native archive"
             metadata = json.loads(run(["nix", "flake", "metadata", "--json", "--store", store, reference], current, receipts)[0])
             assert metadata["locked"]["narHash"] == source_hash
             archived = json.loads(run(["nix", "flake", "archive", "--json", "--store", store, reference], current, receipts)[0])
@@ -139,12 +199,54 @@ http:
             assert path == source_path
             assert physical.is_dir() and (physical / "linked").is_symlink()
             assert (physical / "empty").is_dir()
+            assert (physical / "executable").stat().st_mode & 0o100
+            assert binary(["nix-store", "--dump", str(physical)], current, receipts) == raw_nar
             info = json.loads(run(["nix", "path-info", "--json", "--json-format", "1", "--store", store, path], current, receipts)[0])[path]
             assert info["narHash"] == source_hash and info["narSize"] == len(raw_nar)
             assert run(["nix", "hash", "path", "--sri", str(physical)], current, receipts)[0] == source_hash
-            report["routes"][route] = {"evaluation": output, "path": path,
-                                       "narHash": info["narHash"], "narSize": info["narSize"]}
-        assert report["routes"]["eager"] == report["routes"]["lazy"]
+            # The same native evaluator handles a regular Git flake and OCI
+            # inputs together; the root's native lock graph stays untouched.
+            mixed = directory / "mixed"
+            mixed.mkdir()
+            (mixed / "flake.nix").write_text("""{
+  inputs.native.url = %s;
+  inputs.oci.url = %s;
+  outputs = { self, native, oci }: {
+    value = native.value + ":" + oci.value;
+    revision = native.rev;
+  };
+}
+""" % (json.dumps(git_ref), json.dumps(reference)))
+            mixed_ref = "path:" + str(mixed)
+            run(["nix", "flake", "lock", "--store", store, mixed_ref], current, receipts)
+            lock_bytes = (mixed / "flake.lock").read_bytes()
+            locks = json.loads(lock_bytes)
+            inputs = locks["nodes"][locks["root"]]["inputs"]
+            git_locked = locks["nodes"][inputs["native"]]["locked"]
+            oci_locked = locks["nodes"][inputs["oci"]]["locked"]
+            assert git_locked["type"] == "git" and git_locked["rev"] == git_rev
+            assert git_locked["narHash"].startswith("sha256-")
+            assert oci_locked["type"] == "oci" and oci_locked["narHash"] == source_hash
+            assert run(["nix", "eval", "--raw", "--store", store, "--no-update-lock-file",
+                        mixed_ref + "#value"], current, receipts)[0] == "NATIVE_GIT:" + output["value"]
+            assert run(["nix", "eval", "--raw", "--store", store, "--no-update-lock-file",
+                        mixed_ref + "#revision"], current, receipts)[0] == git_rev
+            assert (mixed / "flake.lock").read_bytes() == lock_bytes
+            report["routes"][route] = {"global_lazy_trees": lazy_trees, "evaluation": output, "path": path,
+                                       "narHash": info["narHash"], "narSize": info["narSize"],
+                                       "materialized_before_archive": True, "git_rev": git_rev,
+                                       "git_narHash": git_locked["narHash"], "mixed_lock_unchanged": True}
+            offline.append((route, current, store))
+        identities = [{key: data[key] for key in ("evaluation", "path", "narHash", "narSize", "git_rev", "git_narHash")}
+                      for data in report["routes"].values()]
+        assert all(identity == identities[0] for identity in identities)
+        registry.terminate()
+        registry.wait(timeout=10)
+        registry = None
+        for route, current, store in offline:
+            assert run(["nix", "eval", "--offline", "--raw", "--store", store, reference + "#value"],
+                       current, receipts)[0] == "STRATA_INTEGRATION_VALUE"
+            report["routes"][route]["offline_verified"] = True
         report["result"] = "PASS"
         report["limits"] = "Positive small-source CLI smoke on loopback HTTP; no package builds, performance claim, daemon/GC or external registry qualification."
         print(json.dumps({"result": "PASS", "variant": args.variant, "narHash": source_hash}))

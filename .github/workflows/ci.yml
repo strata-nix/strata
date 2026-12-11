@@ -51,9 +51,6 @@ jobs:
           version: v3.1.0
           upstream-cache-filter: true
       - run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.attr }}"
-      - name: Build and load the opt-in lazy plugin on Darwin
-        if: matrix.system == 'aarch64-darwin' && (matrix.name == 'plugin-upstream' || matrix.name == 'plugin-determinate')
-        run: nix build --no-link --no-update-lock-file --print-build-logs "path:.#${{ matrix.name }}-lazy-nar"
   functional:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -186,7 +183,7 @@ jobs:
         with:
           version: v3.1.0
           upstream-cache-filter: true
-      - name: Build paired plugins and exercise ordinary source CLI
+      - name: Exercise materialized OCI source CLI with native evaluator modes
         env:
           VARIANT: ${{ matrix.variant }}
           TMPDIR: ${{ runner.temp }}
@@ -195,14 +192,14 @@ jobs:
           set -euo pipefail
           deps=$RUNNER_TEMP/integration-source-deps
           mkdir -p "$deps"
-          for attr in "plugin-$VARIANT" "plugin-$VARIANT-lazy-nar" "nix-$VARIANT" strata portable-tools; do
+          for attr in "plugin-$VARIANT" "nix-$VARIANT" strata portable-tools test-git; do
             nix build --no-update-lock-file --out-link "$deps/$attr" "path:.#$attr"
           done
           "$deps/portable-tools/bin/python3" -B tests/integration_source_smoke.py \
             --root "$RUNNER_TEMP/integration-source-smoke" --variant "$VARIANT" \
             --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
-            --eager "$deps/plugin-$VARIANT" --lazy "$deps/plugin-$VARIANT-lazy-nar"
-      - name: Retain eager and lazy source CLI receipts
+            --plugin "$deps/plugin-$VARIANT" --git "$deps/test-git"
+      - name: Retain materialized source CLI receipts
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
