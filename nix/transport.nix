@@ -3,6 +3,7 @@
   craneLib,
   pkg-config,
   aws-lc,
+  cacert,
   zstd,
   xz,
 }:
@@ -37,6 +38,10 @@ craneLib.buildPackage (
   commonArgs
   // {
     cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+    # The loopback registry regression constructs the regular TLS-capable client.
+    preCheck = ''
+      export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+    '';
     postInstall = ''
       install -Dm644 include/strata.h $out/include/strata.h
     '';
