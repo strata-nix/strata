@@ -30,6 +30,9 @@ typedef struct strata_cache_read_session strata_cache_read_session;
 strata_cache_read_session *strata_cache_read_session_new(void);
 void strata_cache_read_session_free(strata_cache_read_session *);
 int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
+/* Benchmark only. Bytes are provisional until success. Use only behind the
+ * native parser completion gate, never with an ordinary getFile sink. */
+int strata_cache_read_session_stage(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
 int strata_cache_read_session_has(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, char **);
 /* Async narinfo only. Inputs are copied before return. Ownership of context
  * passes on entry, including on rejection. The non-null, non-throwing callback

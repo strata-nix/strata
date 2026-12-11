@@ -1121,6 +1121,63 @@ pub unsafe extern "C" fn strata_cache_read_session_get(
     })
 }
 
+/// Benchmark only. Do not expose the staged prefix to an ordinary cache reader.
+/// # Safety
+/// Same pointer lifetimes as session_get. The caller must block NAR completion
+/// until success and discard staged output on any other return value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_stage(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    sink: Option<Sink>,
+    ctx: *mut c_void,
+    error: *mut *mut c_char,
+) -> c_int {
+    use tokio::io::AsyncReadExt;
+    ffi(error, || {
+        let session = unsafe { session.as_ref() }.context("null read session")?;
+        let runtime = session.runtime()?;
+        let sink = sink.context("null sink")?;
+        let d = parse_nar_key(unsafe { input(key)? })?;
+        let r = Registry::new_read(
+            unsafe { input(repository)? },
+            &unsafe { transport_settings(settings)? },
+            Some(&session.pool),
+        )?;
+        let (mut reader, writer) = tokio::io::duplex(1024 * 1024);
+        std::thread::scope(|scope| {
+            let producer = std::thread::Builder::new().spawn_scoped(scope, || {
+                runtime.block_on(async {
+                    r.transport
+                        .store_auth_if_needed(&r.reference, &r.auth)
+                        .await;
+                    r.transport.stage_blob(&r.reference, &d, writer).await
+                })
+            })?;
+
+            // Keep the borrowed Nix coroutine on the calling thread, outside Tokio.
+            let delivery = (|| -> Result<()> {
+                let mut buf = vec![0; 64 * 1024];
+                loop {
+                    let n = runtime.block_on(reader.read(&mut buf))?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    ensure!(sink(ctx, buf.as_ptr(), n) == 0, "Nix sink rejected bytes");
+                }
+            })();
+            drop(reader);
+            let verified = producer
+                .join()
+                .map_err(|_| anyhow::anyhow!("staged worker panicked"))?;
+            delivery?;
+            verified
+        })
+    })
+}
+
 /// # Safety
 /// Session and other input/output pointers remain valid for the synchronous call.
 #[unsafe(no_mangle)]
