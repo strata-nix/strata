@@ -13,6 +13,7 @@ import urllib.parse
 import functools
 import http.server
 import threading
+from native_cache import publish_auxiliary
 from streaming import artifact, cache_artifact, run_streaming
 
 root = Path.cwd()
@@ -179,6 +180,7 @@ try:
         assert not Path(output).exists()
         assert all(not Path(path).exists() for path in handoff["closure"])
         os.environ["NIX_CONFIG"] += "substituters = " + cache_uri + "\ntrusted-public-keys = " + (shared / "signing-public").read_text().strip() + "\nmax-jobs = 0\n"
+        os.environ["NIX_CONFIG"] += "extra-experimental-features = ca-derivations\n"
         daemon_log = open(root / "daemon.log", "w")
         socket = root / "daemon.sock"
         daemon_command = ["nix", "--store", "local"]
@@ -204,6 +206,17 @@ try:
         assert Path(output).read_text().splitlines()[0] == "OCI_SOURCE_OK:FOD_OK"
         closure = run("nix", "path-info", "--recursive", output).splitlines()
         assert sorted(closure) == sorted(handoff["closure"])
+        aux = handoff["auxiliary"]
+        assert not Path(aux["output"]).exists() and not Path(aux["drv"]).exists()
+        run("nix", "copy", "--from", cache_uri, aux["drv"])
+        assert not Path(aux["output"]).exists()
+        assert run("nix", "build", "--no-link", "--print-out-paths", aux["drv"] + "^out") == aux["output"]
+        assert Path(aux["output"], aux["member"]).read_text() == "STRATA_DEBUG_MEMBER\n"
+        trace = run("nix", "store", "build-trace", "info", aux["drv"] + "^out")
+        assert Path(aux["output"]).name in trace
+        assert "STRATA_BUILD_LOG" in run("nix", "log", "--store", cache_uri, aux["drv"])
+        receipts.append({"floating_ca": {"fresh_store": True, "builders": 0, "output": aux["output"],
+                                         "registered_trace": trace, "signed_mapping_required": True}})
         run("nix", "flake", "archive", "--json", source_uri)
         registry.terminate()
         registry.wait()
@@ -333,8 +346,8 @@ try:
         root_key = Path(output).name.split("-", 1)[0] + ".narinfo"
         imported_info = run("strata", "cache", "get", imported_repo, root_key)
         assert "StorePath: " + output in imported_info
-        assert "Compression: xz" in imported_info
-        cache_artifact(imported_repo, output, shared, auth, "xz")
+        assert "Compression: zstd" in imported_info
+        cache_artifact(imported_repo, output, shared, auth, "zstd")
         local_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", output))
         imported_signed = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", imported_repo, output))
         for path in local_signed:
@@ -408,23 +421,17 @@ try:
         assert remote_info == repeated_info
         receipts.append({"native_copy": {"preserved_fields": preserved, "closure": closure, "repeat_blob_count": len(after), "repeat_reused_blobs": True}})
         for codec in ("none", "xz"):
-            codec_repo = registry_host + "/native-" + codec
-            run("nix", "copy", "--to", codec_repo + "?compression=" + codec, output)
-            cache_artifact(codec_repo, output, shared, auth, codec)
-            codec_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", codec_repo, output))
-            assert run("nix", "store", "cat", "--store", codec_repo, output) == Path(output).read_text().strip()
-            for path in closure:
-                for field in preserved:
-                    assert local_info[path][field] == codec_info[path][field], (codec, path, field)
-            run("nix-store", "--delete", output)
-            assert not Path(output).exists()
-            run("nix", "copy", "--from", codec_repo, output)
-            assert Path(output).read_text().strip() == run("nix", "store", "cat", "--store", codec_repo, output)
-            run("nix", "store", "verify", "--sigs-needed", "1", output)
-            receipts.append({"optional_codec_native_admission": {"codec": codec, "path_was_absent": True, "require_sigs": True, "native_signature_verified": True, "reference_paths_already_present": True}})
-        receipts.append({"compression_contract": {"source_default": source_layer, "cache_default": primary_layer, "source_none_native_fetch": True, "native_cache_codecs": ["zstd", "none", "xz"], "xz_import_metadata_preserved": True}})
+            target = registry_host + "/requested-" + codec + "?compression=" + codec
+            rejected = subprocess.run(["nix", "copy", "--to", target, output], text=True, capture_output=True)
+            assert rejected.returncode and "zstd" in rejected.stderr, rejected.stderr
+        receipts.append({"package_compression": {"destination": "zstd", "checked_import_source": "xz",
+                                                 "unsupported_destination_codecs_rejected": ["none", "xz"]}})
         run_streaming(root, shared, source_repo, registry_host, auth, os.environ["STRATA_TIME"], run, receipts)
-        (shared / "handoff.json").write_text(json.dumps({"source": source_uri, "output": output, "closure": closure}))
+        os.environ["NIX_CONFIG"] += "extra-experimental-features = ca-derivations\n"
+        aux = publish_auxiliary(run, root, cache_uri, secret, os.environ["STRATA_FIXTURE_TOOLS"])
+        receipts.append({"native_auxiliary": aux})
+        (shared / "handoff.json").write_text(json.dumps({"source": source_uri, "output": output, "closure": closure,
+                                                         "auxiliary": aux}))
 finally:
     if daemon is not None and daemon.poll() is None:
         daemon.terminate()

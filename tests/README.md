@@ -15,7 +15,7 @@ The producer builds an OCI flake graph with a nested flake, `follows`, and
 non-flake source; substitutes a declared fixed-output input whose original
 URL is unavailable through a separate `strata cache publish` translation repository;
 runs `nix develop -c`; and signs and publishes a three-path closure using
-native `nix copy --to oci+http://…` with default zstd. Source/flake publication also defaults to zstd; explicit source none and native cache none/xz remain positive controls. Encoded descriptors and physical fixture blobs are hashed independently. Native metadata queries compare NAR
+native `nix copy --to oci+http://…` with default zstd. Source/flake publication also defaults to zstd; explicit source none remains a positive control. Native package writes with xz/none are refused. Encoded descriptors and physical fixture blobs are hashed independently. Native metadata queries compare NAR
 identities, references, content addresses, deriver and signatures. Repeating
 the native copy must reuse the same complete OCI blobs. Native
 `nix flake archive --json --no-update-lock-file` provides the locked root's
@@ -48,13 +48,15 @@ loopback test; production references default to HTTPS.
 
 These tests qualify the executed Linux variant and workflows. They do not
 qualify TLS deployment policy, bearer identity providers, host daemon
-administrator deployment, macOS, ARM, floating CA realisations, container
+administrator deployment, macOS, ARM, container
 runtime integration or performance parity.
 
 Native `nix flake publish` is unavailable on both exact tested releases:
 command validation precedes plugin loading. Source publishing uses
 `strata flake publish` and `strata source publish` with normal native `nix flake lock`, `archive`, and
 evaluation commands.
+
+A native floating CA derivation supplies a signed mapping, a build log and a small build-ID fixture. The producer compares native file-cache listing, index and mapping bytes with the OCI keys and follows the index to its archive. A fresh consumer admits the build through the daemon with builders disabled and reads the log through the OCI store.
 
 The producer imports a signed ordinary xz file cache and uses an ordinary
 HTTP binary cache with native `nix copy` to transcode xz to OCI zstd. A bounded

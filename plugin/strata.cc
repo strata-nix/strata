@@ -461,10 +461,10 @@ struct OCIStore final : virtual BinaryCacheStore {
     std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
-        bool nar = path.starts_with("nar/")
-                   && (path.ends_with(".nar") || path.ends_with(".nar.zst") || path.ends_with(".nar.xz"));
-        if (!path.ends_with(".narinfo") && !nar)
-            throw Error("Strata OCI cache does not support writing '%s'", path);
+        if (config->compression != CompressionAlgo::zstd)
+            throw Error("Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches");
+        // Rust validates the native key and binds it to the OCI artifact.
+        // BinaryCacheStore owns the optional metadata formats and their writers.
         Upload upload{source, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
@@ -498,18 +498,6 @@ struct OCIStore final : virtual BinaryCacheStore {
             return result == 0;
         throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
     }
-#ifdef STRATA_DETERMINATE
-    void registerDrvOutput(const Realisation &) override
-#else
-    void registerDrvOutputUnchecked(const Realisation &) override
-#endif
-    {
-        throw Error("Strata OCI cache does not support floating content-addressed realisation writes");
-    }
-    void addBuildLog(const StorePath &, std::string_view) override
-    {
-        throw Error("Strata OCI cache does not support build log writes");
-    }
     void getFile(const std::string & path, Sink & sink) override
     {
         if (path == "nix-cache-info") {
@@ -542,9 +530,7 @@ struct OCIStore final : virtual BinaryCacheStore {
 ref<Store> OCIStoreConfig::openStore() const
 {
     if (compression != CompressionAlgo::zstd && compression != CompressionAlgo::none && compression != CompressionAlgo::xz)
-        throw Error("Strata OCI cache supports compression=zstd, none or xz");
-    if (writeNARListing || writeDebugInfo)
-        throw Error("Strata OCI cache does not support NAR listings or debug indexes");
+        throw Error("Strata OCI cache supports compression=zstd, none or xz; publishing requires zstd");
     auto store = make_ref<OCIStore>(ref{std::const_pointer_cast<OCIStoreConfig>(shared_from_this())});
     store->init();
     return store;

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+from streaming import artifact, cache_artifact, legacy_cache_fixture
 
 parser = argparse.ArgumentParser()
 for name in ("root", "variant", "system", "outputs"):
@@ -140,21 +141,48 @@ auth:
     import_uri = endpoint + "/file-cache"
     run("strata", "cache", "import", "--to", import_uri, str(local_cache))
     imported = run("strata", "cache", "get", import_uri, info_file.name).splitlines()
+    assert "Compression: zstd" in imported
     assert all(not line.startswith(("FileSize:", "FileHash:", "References:")) for line in imported)
     assert [line for line in imported if line.startswith("Sig:")] == [
         line for line in info_lines if line.startswith("Sig:")]
     run("nix", "copy", "--from", import_uri, "--to", store("import"), output)
     run("nix", "store", "verify", "--store", store("import"), "--sigs-needed", "1", output)
+    consumers = []
+    direct = endpoint + "/native-zstd"
+    run("nix", "copy", "--from", producer, "--to", direct, output)
+    cache_artifact(direct, output, root, auth, "zstd")
     for codec in ("zstd", "none", "xz"):
-        repository = endpoint + "/cache-" + codec
-        run("nix", "copy", "--from", producer, "--to", repository + "?compression=" + codec, output)
-        after = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", repository, output))[output]
-        for field in ("narHash", "narSize", "references", "signatures", "ca", "deriver"):
-            assert before[field] == after[field], field
-        consumer = store("consumer-" + codec)
-        assert not (root / ("consumer-" + codec + "-store") / output.lstrip("/")).exists()
-        run("nix", "copy", "--from", repository, "--to", consumer, output)
-        run("nix", "store", "verify", "--store", consumer, "--sigs-needed", "1", output)
+        conventional = root / ("conventional-" + codec)
+        conventional_uri = conventional.as_uri() + "?compression=" + codec
+        run("nix", "copy", "--from", producer, "--to", conventional_uri, output)
+        original_info, = conventional.glob("*.narinfo")
+        original = dict(line.split(": ", 1) for line in original_info.read_text().splitlines())
+        original_encoded = hashlib.sha256((conventional / original["URL"]).read_bytes()).hexdigest()
+        checked = endpoint + "/checked-" + codec
+        reference = run("strata", "cache", "import", "--to", checked, str(conventional))
+        encoded = artifact(reference, root, auth, "zstd")
+        if codec == "zstd":
+            assert encoded["digest"] == "sha256:" + original_encoded
+        rewritten = dict(line.split(": ", 1) for line in run("strata", "cache", "get", checked, original_info.name).splitlines())
+        for field in ("StorePath", "NarHash", "NarSize", "References", "Deriver", "Sig", "CA"):
+            assert original.get(field) == rewritten.get(field), field
+        transcoded = endpoint + "/native-transcoded-" + codec
+        run("nix", "copy", "--from", conventional_uri, "--to", transcoded, output)
+        cache_artifact(transcoded, output, root, auth, "zstd")
+        legacy = endpoint + "/legacy-" + codec
+        for reference in legacy_cache_fixture(legacy, conventional, auth):
+            artifact(reference, root, auth, codec)
+        for kind, repository in (("checked", checked), ("native", transcoded), ("legacy", legacy + "?compression=" + codec)):
+            after = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", repository, output))[output]
+            for field in ("narHash", "narSize", "references", "signatures", "ca", "deriver"):
+                assert before[field] == after[field], field
+            consumer = store("consumer-" + kind + "-" + codec)
+            run("nix", "copy", "--from", repository, "--to", consumer, output)
+            run("nix", "store", "verify", "--store", consumer, "--sigs-needed", "1", output)
+            consumers.append(consumer)
+        receipts.append({"package_codec": {"conventional_input": codec, "new_oci_output": "zstd",
+                         "native_transcoding": True, "checked_import": True,
+                         "legacy_signed_oci_read": True, "zstd_encoded_bytes_retained": codec == "zstd"}})
     run("strata", "registry", "logout", endpoint, "--netrc-file", str(netrc))
     assert "absent" in run("strata", "registry", "status", endpoint).lower()
     remaining = netrc.read_text()
@@ -165,8 +193,8 @@ auth:
     registry.terminate()
     registry.wait(timeout=10)
     registry = None
-    for codec in ("zstd", "none", "xz"):
-        run("nix", "store", "verify", "--store", store("consumer-" + codec), "--sigs-needed", "1", output)
+    for consumer in consumers:
+        run("nix", "store", "verify", "--store", consumer, "--sigs-needed", "1", output)
     receipts.append({"result": "PASS", "scope": "native rooted-store source codecs, authenticated Distribution, private credential edits, signed OCI cache publication/admission and offline verification", "source_nar_hash": source_hash,
                      "limits": "No namespace isolation or untrusted daemon proof; Linux full functional suite provides that separately. Loopback HTTP only; no external registry publishing."})
     print(json.dumps({"result": "PASS", "system": actual_system, "variant": args.variant, "operations": len(receipts)}))

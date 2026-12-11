@@ -49,6 +49,7 @@ pub(crate) fn decode_manifest(
     pin: Option<&str>,
     kind: &str,
     configs: &[&str],
+    layers: &[&str],
 ) -> Result<(OciImageManifest, String)> {
     let actual = verify_manifest_digest(bytes, claimed, pin)?;
     let m: OciImageManifest = serde_json::from_slice(bytes)?;
@@ -60,10 +61,13 @@ pub(crate) fn decode_manifest(
         m.artifact_type.as_deref() == Some(kind) && configs.contains(&m.config.media_type.as_str()),
         "unexpected Strata artifact type"
     );
-    ensure!(m.layers.len() == 1, "expected one native NAR layer");
+    ensure!(m.layers.len() == 1, "expected one artifact layer");
     validate_descriptor(&m.config, false)?;
     validate_descriptor(&m.layers[0], false)?;
-    Compression::from_media_type(&m.layers[0].media_type)?;
+    ensure!(
+        layers.contains(&m.layers[0].media_type.as_str()),
+        "unexpected artifact layer media type"
+    );
     Ok((m, actual))
 }
 
@@ -112,12 +116,53 @@ mod tests {
             let (bytes, id) = encode_manifest(kind, config.clone(), layer.clone()).unwrap();
             assert_eq!(id, digest(&bytes));
             let (manifest, actual) =
-                decode_manifest(&bytes, &id, Some(&id), kind, &[config_type]).unwrap();
+                decode_manifest(&bytes, &id, Some(&id), kind, &[config_type], &[NAR]).unwrap();
             assert_eq!(actual, id);
             assert_eq!(manifest.config.digest, config.digest);
             assert_eq!(manifest.config.size, config.size);
             assert_eq!(manifest.layers[0].digest, layer.digest);
             assert_eq!(manifest.layers[0].size, layer.size);
         }
+    }
+
+    #[test]
+    fn cache_side_files_use_the_same_typed_manifest_checks() {
+        let kind = "application/vnd.strata.cache-file.v1";
+        let config_type = "application/vnd.strata.cache-file.config.v1+json";
+        let config = config_descriptor(config_type, b"metadata").unwrap();
+        let layer = config_descriptor("application/json", b"native listing").unwrap();
+        let (bytes, id) = encode_manifest(kind, config, layer).unwrap();
+        decode_manifest(
+            &bytes,
+            &id,
+            Some(&id),
+            kind,
+            &[config_type],
+            &["application/json"],
+        )
+        .unwrap();
+        assert!(decode_manifest(&bytes, &id, Some(&id), CACHE, &[NARINFO], &[NAR]).is_err());
+        assert!(
+            decode_manifest(
+                &bytes,
+                &id,
+                Some(&id),
+                kind,
+                &[config_type],
+                &["text/plain; charset=utf-8"]
+            )
+            .is_err()
+        );
+        assert!(
+            decode_manifest(
+                &bytes,
+                &digest(b"other bytes"),
+                None,
+                kind,
+                &[config_type],
+                &["application/json"]
+            )
+            .is_err()
+        );
     }
 }
