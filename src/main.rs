@@ -241,6 +241,46 @@ fn native_flake_ref(reference: &str) -> Result<serde_json::Value> {
     );
     serde_json::from_slice(&output.stdout).context("invalid native flake selector output")
 }
+/// The pinned forge schemes replace a named ref with a full commit during
+/// native locking. Only this exact origin-preserving transition may drop ref.
+fn forge_ref_resolved(
+    attrs: &serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Value,
+    replay: &serde_json::Value,
+) -> bool {
+    let scheme = attrs.get("type").and_then(|value| value.as_str());
+    if !matches!(scheme, Some("github" | "gitlab" | "sourcehut"))
+        || locked.get("type").and_then(|value| value.as_str()) != scheme
+        || replay.get("type").and_then(|value| value.as_str()) != scheme
+        || attrs
+            .get("ref")
+            .and_then(|value| value.as_str())
+            .is_none_or(str::is_empty)
+        || attrs.contains_key("rev")
+        || locked.get("ref").is_some()
+        || replay.get("ref").is_some()
+    {
+        return false;
+    }
+    let rev = locked.get("rev").and_then(|value| value.as_str());
+    if rev.is_none_or(|rev| rev.len() != 40 || !rev.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || replay.get("rev") != locked.get("rev")
+    {
+        return false;
+    }
+    for key in ["owner", "repo"] {
+        if attrs
+            .get(key)
+            .and_then(|value| value.as_str())
+            .is_none_or(str::is_empty)
+            || attrs.get(key) != locked.get(key)
+            || locked.get(key) != replay.get(key)
+        {
+            return false;
+        }
+    }
+    attrs.get("host") == locked.get("host") && locked.get("host") == replay.get("host")
+}
 fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Value) -> Result<()> {
     let locked = metadata
         .get("locked")
@@ -283,6 +323,9 @@ fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Val
                 ) {
                     continue;
                 }
+                if key == "ref" && forge_ref_resolved(attrs, locked_value, replay) {
+                    continue;
+                }
                 ensure!(
                     replay.get(key) == Some(value),
                     "native locked URL cannot preserve supplied source option {key}"
@@ -290,19 +333,41 @@ fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Val
             }
         }
     }
-    if flake_dir(locked_value)?.is_some() {
-        // Determinate's opt-in nix-219-compat mode retains dir inside the
-        // fetcher URL as well as the FlakeRef selector.
-        if let Some(url) = replay.get("url").and_then(|url| url.as_str()) {
-            if let Some((_, query)) = url.split_once('?') {
-                ensure!(
-                    !query
-                        .split('&')
-                        .any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == "dir")),
-                    "native subdirectory publication requires nix-219-compat disabled"
-                );
-            }
-        }
+    Ok(())
+}
+fn check_subdirectory_mode(dir: Option<&str>) -> Result<()> {
+    if dir.is_none() {
+        return Ok(());
+    }
+    // Check native effective configuration rather than the origin scheme:
+    // any selected subdirectory will eventually be carried by an OCI URL.
+    // Capture the native config without logging it or exposing other settings.
+    let output = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "config",
+            "show",
+            "--json",
+        ])
+        .stderr(Stdio::inherit())
+        .output()
+        .context("resolve native subdirectory compatibility mode")?;
+    ensure!(
+        output.status.success(),
+        "unable to resolve native subdirectory compatibility mode"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("invalid native configuration output")?;
+    if let Some(setting) = config.get("nix-219-compat") {
+        let enabled = setting
+            .get("value")
+            .and_then(|value| value.as_bool())
+            .context("invalid native nix-219-compat setting")?;
+        ensure!(
+            !enabled,
+            "native subdirectory publication requires nix-219-compat disabled"
+        );
     }
     Ok(())
 }
@@ -553,9 +618,10 @@ fn main() -> Result<()> {
             // potentially mutable original reference.
             let metadata = flake_json("metadata", &flake)?;
             let locked_url = locked_flake_url(&metadata)?;
+            let dir = flake_dir(&metadata["locked"])?;
+            check_subdirectory_mode(dir)?;
             let replay = native_flake_ref(locked_url)?;
             verify_selector_replay(&metadata, &replay)?;
-            let dir = flake_dir(&metadata["locked"])?;
             let archive = flake_json("archive", locked_url)?;
             let source = PreparedSource::new(dump_tree(snapshot_path(&archive)?)?, compression)?;
             let hash = source.nar_hash();
@@ -823,5 +889,39 @@ mod tests {
 
         let dropped = serde_json::json!({"resolved":{"allRefs":true},"locked":metadata["locked"]});
         assert!(verify_selector_replay(&dropped, &replay).is_err());
+    }
+    #[test]
+    fn native_forge_ref_to_revision_replay() {
+        let rev = "1111111111111111111111111111111111111111";
+        for scheme in ["github", "gitlab", "sourcehut"] {
+            let original = serde_json::json!({"type":scheme,"owner":"team","repo":"project","host":"forge.example","ref":"stable"});
+            let locked = serde_json::json!({"type":scheme,"owner":"team","repo":"project","host":"forge.example","rev":rev,"narHash":"tree-hash"});
+            let replay = locked.clone();
+            let metadata =
+                serde_json::json!({"original":original,"resolved":original,"locked":locked});
+            verify_selector_replay(&metadata, &replay).unwrap();
+            let mut default_host = metadata.clone();
+            for name in ["original", "resolved", "locked"] {
+                default_host[name].as_object_mut().unwrap().remove("host");
+            }
+            let mut default_replay = replay.clone();
+            default_replay.as_object_mut().unwrap().remove("host");
+            verify_selector_replay(&default_host, &default_replay).unwrap();
+            let mut changed = metadata.clone();
+            changed["resolved"]["host"] = serde_json::json!("other.example");
+            assert!(verify_selector_replay(&changed, &replay).is_err());
+            let mut dropped = metadata.clone();
+            dropped["original"]["allRefs"] = serde_json::json!(true);
+            assert!(verify_selector_replay(&dropped, &replay).is_err());
+        }
+    }
+    #[test]
+    fn declared_tarball_metadata_requires_replayable_constraints() {
+        let metadata = serde_json::json!({
+            "original":{"type":"tarball","url":"https://example.invalid/tree.tar.gz","rev":"1111111111111111111111111111111111111111"},
+            "locked":{"type":"tarball","url":"https://example.invalid/tree.tar.gz","rev":"1111111111111111111111111111111111111111","narHash":"tree"}
+        });
+        let replay = serde_json::json!({"type":"tarball","url":"https://example.invalid/tree.tar.gz","narHash":"tree"});
+        assert!(verify_selector_replay(&metadata, &replay).is_err());
     }
 }

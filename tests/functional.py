@@ -407,6 +407,20 @@ try:
                         "GIT_AUTHOR_DATE": "1700000100 +0000", "GIT_COMMITTER_DATE": "1700000100 +0000"})
         published_subflakes = []
         native_identities = []
+        remote_fingerprints = []
+        remote_locks = []
+        if "Determinate" in run("nix", "--version"):
+            # A path origin has no underlying URL attribute. The effective
+            # native compatibility mode must still reject its eventual OCI
+            # subdirectory reference before publication.
+            compat_env = os.environ.copy()
+            compat_env["NIX_CONFIG"] += "\nnix-219-compat = true\n"
+            compat_input = "path:" + str(stock_flake) + "?dir=" + urllib.parse.quote(dir_selector, safe="")
+            rejected = subprocess.run(["strata", "flake", "publish", "--to",
+                source_repo + ":compat-path", compat_input], env=compat_env, text=True, capture_output=True)
+            assert rejected.returncode != 0 and "nix-219-compat disabled" in rejected.stderr
+            assert not rejected.stdout.strip()
+            receipts.append({"native_subdirectory_compat": "explicitly unsupported"})
         for label in ("one", "two"):
             # Sibling commits have the same tree, count and timestamp but
             # distinct revisions, making evaluation-visible revision identity
@@ -440,6 +454,9 @@ try:
             assert remote_metadata["locked"]["narHash"] == native_hash
             assert remote_metadata["locked"]["dir"] == dir_selector
             assert remote_metadata["locks"] == native_metadata["locks"]
+            assert isinstance(remote_metadata.get("fingerprint"), str) and remote_metadata["fingerprint"]
+            remote_fingerprints.append(remote_metadata["fingerprint"])
+            remote_locks.append(remote_metadata["locks"])
             remote_archive = json.loads(run("nix", "flake", "archive", "--json", "--no-update-lock-file", published))
             assert run("nix", "hash", "path", "--sri", remote_archive["path"]) == native_hash
             assert (Path(remote_archive["path"]) / dir_selector / "flake.nix").is_file()
@@ -474,11 +491,20 @@ try:
         no_rev_identity = native_identities[0] | {"rev": "", "shortRev": ""}
         assert json.loads(run("nix", "eval", "--json", no_rev + "#identity")) == no_rev_identity
         assert json.loads(run("nix", "eval", "--json", published_subflakes[0] + "#identity")) == native_identities[0]
+        no_rev_metadata = json.loads(run("nix", "flake", "metadata", "--json", "--no-update-lock-file", no_rev))
+        repeat_a = json.loads(run("nix", "flake", "metadata", "--json", "--no-update-lock-file", published_subflakes[0]))
+        assert isinstance(no_rev_metadata.get("fingerprint"), str) and no_rev_metadata["fingerprint"]
+        assert len(set(remote_fingerprints + [no_rev_metadata["fingerprint"]])) == 3
+        assert repeat_a["fingerprint"] == remote_fingerprints[0]
+        assert no_rev_metadata["locks"] == repeat_a["locks"] == remote_locks[0] == remote_locks[1]
+        for field in ("url", "narHash", "dir", "revCount", "lastModified"):
+            assert no_rev_metadata["locked"].get(field) == repeat_a["locked"].get(field)
         assert sublock.read_bytes() == sublock_before
         receipts.append({"native_subdirectory_publication": {
             "references": published_subflakes, "source_root_hash": native_hash,
             "dir": dir_selector, "reserved_dir": reserved_selector, "tracked_sibling_preserved": True,
             "native_metadata_equal": True, "same_tree_distinct_revisions": True,
+            "native_fingerprints": remote_fingerprints + [no_rev_metadata["fingerprint"]],
             "source_lock_unchanged": True}})
         revision = run("git", "-C", str(stock_flake), "rev-parse", "HEAD")
         assert run("nix", "eval", "--raw", "git+file://" + str(stock_flake) + "?rev=" + revision + "#value") == "stock"
