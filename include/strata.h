@@ -23,16 +23,20 @@ typedef int (*strata_sink)(void *, const unsigned char *, size_t);
  * The caller closes it exactly once. On failure *fd is -1; no file is transferred. */
 int strata_source_get_fd(const char *, const strata_transport_settings *settings, int *fd, char **resolved_digest, char **error);
 int strata_cache_get(const char *, const strata_transport_settings *settings, const char *, strata_sink, void *, char **error);
-/* Read session owns connection pool and runtime; only the HTTP transport is retained.
+/* Read session owns the runtime and policy-scoped read client.
  * Free only after all calls have returned. Free drains accepted metadata reads.
  * If the last owner is released by a completion, the runner exits after delivery. */
 typedef struct strata_cache_read_session strata_cache_read_session;
 strata_cache_read_session *strata_cache_read_session_new(void);
 void strata_cache_read_session_free(strata_cache_read_session *);
 int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
-/* Benchmark only. Bytes are provisional until success. Use only behind the
- * native parser completion gate, never with an ordinary getFile sink. */
-int strata_cache_read_session_stage(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
+/* Native narFromPath only. On success the caller owns *stream and must free
+ * it even on abandonment. Reads are exclusive. A successful zero-byte read
+ * is the ONLY verified end. Keep the NAR incomplete until then. */
+typedef struct strata_nar_stream strata_nar_stream;
+int strata_nar_open(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, uint64_t file_size, strata_nar_stream **stream, char **error);
+int strata_nar_read(strata_nar_stream *, unsigned char *, size_t capacity, size_t *count, char **error);
+void strata_nar_free(strata_nar_stream *);
 int strata_cache_read_session_has(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, char **);
 /* Async narinfo only. Inputs are copied before return. Ownership of context
  * passes on entry, including on rejection. The non-null, non-throwing callback
@@ -42,7 +46,7 @@ typedef void (*strata_narinfo_done)(void *, int, const char *, size_t, const cha
 void strata_cache_read_session_narinfo(const strata_cache_read_session *, const char *,
     const strata_transport_settings *, const char *, size_t connections,
     strata_narinfo_done done, void *context);
-/* Cancel pending metadata on a Nix interrupt. The session must remain live. */
+/* Cancel pending metadata and NAR streams on a Nix interrupt. The session must remain live. */
 void strata_cache_read_session_interrupt(const strata_cache_read_session *);
 /* Read source returns 0 with bytes read, 0 bytes for EOF, -1 on failure. */
 typedef int (*strata_read_source)(void *, unsigned char *, size_t, size_t *);

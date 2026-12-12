@@ -1121,61 +1121,128 @@ pub unsafe extern "C" fn strata_cache_read_session_get(
     })
 }
 
-/// Benchmark only. Do not expose the staged prefix to an ordinary cache reader.
+// The native writer's own cached URL encodes the digest in Nix32 but leaves
+// the encoded size in FileSize. Registry URLs already bind both values.
+fn stream_descriptor(key: &str, file_size: u64) -> Result<OciDescriptor> {
+    let mut d = any_nar_descriptor(key)?;
+    if d.size == -1 && file_size != 0 {
+        d.size = file_size.try_into()?;
+    }
+    ensure!(
+        file_size == 0 || file_size == d.size as u64,
+        "NAR URL and FileSize disagree"
+    );
+    Ok(d)
+}
+
+// Nix sinks can suspend and unwind their caller. Return from Rust before
+// invoking one, and own all producer inputs until completion or cancellation.
+pub struct NarStream {
+    runtime: Arc<tokio::runtime::Runtime>,
+    reader: Option<tokio::io::DuplexStream>,
+    producer: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl NarStream {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        use tokio::io::AsyncReadExt;
+        let reader = self.reader.as_mut().context("NAR stream closed")?;
+        let count = self.runtime.block_on(reader.read(buf))?;
+        if count == 0 {
+            // Pipe EOF alone says nothing about the final digest or size.
+            self.producer
+                .take()
+                .context("NAR stream already finished")?
+                .join()
+                .map_err(|_| anyhow::anyhow!("NAR producer panicked"))??;
+        }
+        Ok(count)
+    }
+}
+
+impl Drop for NarStream {
+    fn drop(&mut self) {
+        // Wake a blocked writer or a pull waiting for network EOF before joining.
+        self.reader.take();
+        if let Some(producer) = self.producer.take() {
+            let _ = producer.join();
+        }
+    }
+}
+
 /// # Safety
-/// Same pointer lifetimes as session_get. The caller must block NAR completion
-/// until success and discard staged output on any other return value.
+/// All pointers are borrowed for this call. On success the caller owns *out.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_stage(
+pub unsafe extern "C" fn strata_nar_open(
     session: *const CacheReadSession,
     repository: *const c_char,
     settings: *const StrataTransportSettings,
     key: *const c_char,
-    sink: Option<Sink>,
-    ctx: *mut c_void,
+    file_size: u64,
+    out: *mut *mut NarStream,
     error: *mut *mut c_char,
 ) -> c_int {
-    use tokio::io::AsyncReadExt;
     ffi(error, || {
+        let out = unsafe { out.as_mut() }.context("null stream output")?;
+        *out = std::ptr::null_mut();
         let session = unsafe { session.as_ref() }.context("null read session")?;
+        let mut interrupt = session.interrupt.subscribe();
         let runtime = session.runtime()?;
-        let sink = sink.context("null sink")?;
-        let d = parse_nar_key(unsafe { input(key)? })?;
+        let d = stream_descriptor(unsafe { input(key)? }, file_size)?;
         let r = Registry::new_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             Some(&session.pool),
         )?;
-        let (mut reader, writer) = tokio::io::duplex(1024 * 1024);
-        std::thread::scope(|scope| {
-            let producer = std::thread::Builder::new().spawn_scoped(scope, || {
-                runtime.block_on(async {
-                    r.transport
-                        .store_auth_if_needed(&r.reference, &r.auth)
-                        .await;
-                    r.transport.stage_blob(&r.reference, &d, writer).await
-                })
-            })?;
-
-            // Keep the borrowed Nix coroutine on the calling thread, outside Tokio.
-            let delivery = (|| -> Result<()> {
-                let mut buf = vec![0; 64 * 1024];
-                loop {
-                    let n = runtime.block_on(reader.read(&mut buf))?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    ensure!(sink(ctx, buf.as_ptr(), n) == 0, "Nix sink rejected bytes");
+        let (reader, writer) = tokio::io::duplex(1024 * 1024);
+        let driver = runtime.clone();
+        let producer = std::thread::Builder::new().spawn(move || {
+            driver.block_on(async {
+                r.transport
+                    .store_auth_if_needed(&r.reference, &r.auth)
+                    .await;
+                tokio::select! {
+                    biased;
+                    Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
+                    result = r.transport.stage_blob(&r.reference, &d, writer) => result,
                 }
-            })();
-            drop(reader);
-            let verified = producer
-                .join()
-                .map_err(|_| anyhow::anyhow!("staged worker panicked"))?;
-            delivery?;
-            verified
-        })
+            })
+        })?;
+        *out = Box::into_raw(Box::new(NarStream {
+            runtime,
+            reader: Some(reader),
+            producer: Some(producer),
+        }));
+        Ok(())
     })
+}
+
+/// # Safety
+/// The caller exclusively owns the stream and a writable buffer of capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_nar_read(
+    stream: *mut NarStream,
+    data: *mut u8,
+    capacity: usize,
+    count: *mut usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    ffi(error, || {
+        let stream = unsafe { stream.as_mut() }.context("null NAR stream")?;
+        let count = unsafe { count.as_mut() }.context("null read count")?;
+        ensure!(!data.is_null() && capacity != 0, "empty NAR buffer");
+        *count = stream.read(unsafe { std::slice::from_raw_parts_mut(data, capacity) })?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Stream must be null or owned, with no outstanding reads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_nar_free(stream: *mut NarStream) {
+    if !stream.is_null() {
+        drop(unsafe { Box::from_raw(stream) });
+    }
 }
 
 /// # Safety
@@ -1509,6 +1576,55 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn nar_stream_binds_encoded_size_to_the_cached_key() {
+        let id = Sha256::digest(b"blob");
+        let key = format!("nar/{id:x}-4.nar");
+        for size in [0, 4] {
+            assert_eq!(stream_descriptor(&key, size).unwrap().size, 4);
+        }
+        assert!(stream_descriptor(&key, 5).is_err());
+        assert!(stream_descriptor(&format!("nar/{id:x}--1.nar"), 0).is_err());
+        for suffix in [".nar.zst", ".nar.xz", ".nar"] {
+            let key = format!("nar/{}{suffix}", nix_base32(&id));
+            let descriptor = stream_descriptor(&key, 4).unwrap();
+            assert_eq!(descriptor.digest, digest(b"blob"));
+            assert_eq!(descriptor.size, 4);
+            assert_eq!(stream_descriptor(&key, 0).unwrap().size, -1);
+            assert!(stream_descriptor(&key, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn nar_stream_requires_producer_success_before_eof() {
+        use tokio::io::AsyncWriteExt;
+        for fail in [false, true] {
+            let runtime = Arc::new(runtime().unwrap());
+            let driver = runtime.clone();
+            let (reader, mut writer) = tokio::io::duplex(4);
+            let producer = std::thread::spawn(move || {
+                driver.block_on(writer.write_all(b"blob"))?;
+                ensure!(!fail, "late verification error");
+                Ok(())
+            });
+            let mut stream = NarStream {
+                runtime,
+                reader: Some(reader),
+                producer: Some(producer),
+            };
+            let mut buf = [0; 4];
+            assert_eq!(stream.read(&mut buf).unwrap(), 4);
+            assert_eq!(&buf, b"blob");
+            let end = stream.read(&mut buf);
+            if fail {
+                assert_eq!(end.unwrap_err().to_string(), "late verification error");
+            } else {
+                assert_eq!(end.unwrap(), 0);
+            }
+            assert!(stream.producer.is_none());
+        }
     }
 
     #[test]

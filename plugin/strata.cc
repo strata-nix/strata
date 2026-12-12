@@ -7,24 +7,24 @@
 #include "nix/store/filetransfer.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/nar-info-disk-cache.hh"
+#include "nix/store/nar-info.hh"
 #include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
+#ifndef STRATA_DETERMINATE
+#include "nix/store/substituter.hh"
+#endif
+#include "nix/util/archive.hh"
 #include "nix/util/callback.hh"
+#include "nix/util/compression.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
-#if defined(__linux__) && !defined(STRATA_DETERMINATE)
-#include "nix/store/nar-info.hh"
-#include "nix/store/substituter.hh"
-#include "nix/util/archive.hh"
-#include "nix/util/compression.hh"
-#include <cstdlib>
-#endif
 #include <exception>
 #include <memory>
 #include <type_traits>
 #include <unistd.h>
+#include <vector>
 
 #ifndef STRATA_NIX_VERSION
 #error Build Strata against an exact Nix package and define STRATA_NIX_VERSION
@@ -308,11 +308,9 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
-#ifdef __linux__
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
         readSession{strata_cache_read_session_new(), strata_cache_read_session_free};
-    std::unique_ptr<InterruptCallback> metadataInterrupt;
-#endif
+    std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
         diskCache = NarInfoDiskCache::get(settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL});
@@ -320,13 +318,11 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void init() override
     {
-#ifdef __linux__
         // Nix can copy the interrupt handler before unregistering it.
-        metadataInterrupt = createInterruptCallback([weak = weak_from_this(), session = readSession.get()] {
+        readInterrupt = createInterruptCallback([weak = weak_from_this(), session = readSession.get()] {
             if (auto owner = weak.lock())
                 strata_cache_read_session_interrupt(session);
         });
-#endif
         auto cacheKey = config->getReference().render(/*withParams=*/false);
 #ifdef STRATA_DETERMINATE
         if (auto cacheInfo = diskCache->upToDateCacheExists(cacheKey)) {
@@ -439,18 +435,26 @@ struct OCIStore final : virtual BinaryCacheStore {
         }
     }
 #endif
-#if defined(__linux__) && !defined(STRATA_DETERMINATE)
-    void narFromPath(const StorePath & path, Sink & sink) override
+    void narFromPath(const StorePath & path, Sink & destination) override
     {
-        // Benchmark only, for native nix copy into a disposable local store.
-        auto stage = std::getenv("STRATA_BENCH_STAGE");
-        if (!stage || std::string_view(stage) != "1" || std::string_view(STRATA_NIX_VERSION) != "2.36.0")
-            return BinaryCacheStore::narFromPath(path, sink);
-
         auto info = queryPathInfo(path).cast<const NarInfo>();
-        if (info->compression != CompressionAlgo::zstd || !info->url.starts_with("nar/")
-            || info->url.find('-') == std::string::npos)
-            return BinaryCacheStore::narFromPath(path, sink);
+        auto codec = info->compression.value_or(CompressionAlgo::none);
+
+#ifdef STRATA_DETERMINATE
+        // Match Determinate's decoded-byte accounting, including early unwind.
+        uint64_t narSize = 0;
+        LambdaSink sink{
+            [&](std::string_view data) {
+                narSize += data.size();
+                destination(data);
+            },
+            [&]() {
+                stats.narRead++;
+                stats.narReadBytes += narSize;
+            }};
+#else
+        auto & sink = destination;
+#endif
 
         // Both copyNAR and restorePath parse exactly one NAR. Hold the last
         // nonempty read *of that NAR*, even if more decoded data follows.
@@ -465,7 +469,12 @@ struct OCIStore final : virtual BinaryCacheStore {
         });
         bool complete = false;
         auto gate = sourceToSink([&](Source & source) {
-            copyNAR(source, defer);
+            try {
+                copyNAR(source, defer);
+            } catch (EndOfFile &) {
+                // A remote store can drain the source until EndOfFile.
+                throw Error("incomplete staged NAR");
+            }
             char extra;
             try {
                 source.read(&extra, 1);
@@ -475,24 +484,39 @@ struct OCIStore final : virtual BinaryCacheStore {
             }
             throw Error("trailing decoded bytes after staged NAR");
         });
-        auto decoder = makeDecompressionSink(CompressionAlgo::zstd, *gate);
-        Transfer transfer{*decoder, {}};
+        auto decoder = makeDecompressionSink(codec, *gate);
         NativeTransportSettings transport;
         char * errorRaw = nullptr;
-        auto result = strata_cache_read_session_stage(
+        strata_nar_stream * raw = nullptr;
+        auto check = [&](int status) {
+            RustString error(errorRaw, strata_free);
+            checkInterrupt();
+            if (status == 1)
+                throw SubstituteGone("OCI cache has no '%s'", info->url);
+            if (status != 0)
+                throw Error("Strata OCI transfer failed: %s", error ? error.get() : "unknown transport error");
+        };
+        checkInterrupt();
+        auto result = strata_nar_open(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, info->url.c_str(), Transfer::write, &transfer, &errorRaw);
-        RustString error(errorRaw, strata_free);
-        if (result == 1 && !transfer.error)
-            throw SubstituteGone("OCI cache has no '%s'", info->url);
-        transfer.check(result, error.get());
+            &transport.value, info->url.c_str(), info->fileSize, &raw, &errorRaw);
+        std::unique_ptr<strata_nar_stream, decltype(&strata_nar_free)> stream(raw, strata_nar_free);
+        check(result);
+        std::vector<unsigned char> buffer(64 * 1024);
+        while (true) {
+            size_t count;
+            check(strata_nar_read(stream.get(), buffer.data(), buffer.size(), &count, &errorRaw));
+            if (!count)
+                break; // EOF only after a successful producer join and OCI verification.
+            (*decoder)({reinterpret_cast<const char *>(buffer.data()), count});
+        }
         decoder->finish();
         gate->finish();
         if (!complete || pending.empty())
             throw Error("incomplete staged NAR");
+        checkInterrupt();
         sink(pending);
     }
-#endif
 
     void getFile(const std::string & path, Sink & sink) override
     {
