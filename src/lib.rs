@@ -265,6 +265,10 @@ impl Registry {
             .await
     }
     pub async fn publish_source(&self, source: PreparedSource) -> Result<String> {
+        ensure!(
+            self.reference.tag().is_some() && self.reference.digest().is_none(),
+            "source publication requires a tag destination without a digest"
+        );
         self.transport
             .auth(&self.reference, &self.auth, RegistryOperation::Push)
             .await?;
@@ -2222,6 +2226,25 @@ mod tests {
         let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
         assert_eq!(file_identity(&mut received).unwrap(), expected);
     }
+    #[test]
+    fn source_destinations_exclude_digests_before_authentication() {
+        for tag in ["", ":release"] {
+            let url = format!(
+                "oci://registry.example/source{tag}@sha256:{}",
+                "a".repeat(64)
+            );
+            let registry = Registry::new(&url, &TransportSettings::default()).unwrap();
+            assert!(registry.reference.digest().is_some());
+            let file = spool(&mut nar::regular_file().as_slice()).unwrap();
+            let source = PreparedSource::new(file, Compression::None).unwrap();
+            let error = runtime()
+                .unwrap()
+                .block_on(registry.publish_source(source))
+                .unwrap_err();
+            assert!(error.to_string().contains("tag destination"));
+        }
+    }
+
     #[test]
     fn explicit_reference() {
         let r: Reference = "example.com/team/source:latest".parse().unwrap();

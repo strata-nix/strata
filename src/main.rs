@@ -45,6 +45,7 @@ enum Commands {
 enum SourceCommand {
     /// Publish one exact tree; prints its immutable OCI reference
     Publish {
+        /// Registry tag destination without a digest
         #[arg(long, value_name = "OCI_REFERENCE")]
         to: String,
         path: PathBuf,
@@ -59,6 +60,7 @@ enum SourceCommand {
 enum FlakeCommand {
     /// Archive without changing locks, then publish that exact root snapshot
     Publish {
+        /// Registry tag destination without a digest
         #[arg(long, value_name = "OCI_REFERENCE")]
         to: String,
         #[arg(default_value = ".")]
