@@ -116,6 +116,15 @@ fn certificate_key(certificates: &[Certificate]) -> Vec<(bool, Vec<u8>)> {
 impl PoolPolicy {
     /// Returns no reusable identity for ambient trust or proxy settings.
     pub fn resolved(config: &ClientConfig, scope: &str) -> Option<Self> {
+        if config.tls_certs_only.is_empty() {
+            return None;
+        }
+        Self::with_separate_roots(config, scope)
+    }
+
+    /// Only for callers that also key on the complete explicit CA bundle.
+    /// The caller must freshly resolve and compare those bytes on every read.
+    pub fn with_separate_roots(config: &ClientConfig, scope: &str) -> Option<Self> {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
@@ -123,7 +132,6 @@ impl PoolPolicy {
         // so automatic proxy discovery on macOS only reads the variables below.
         if validate_policy(config).is_err()
             || !cfg!(any(target_os = "linux", target_os = "macos"))
-            || config.tls_certs_only.is_empty()
             || config.https_proxy.is_some()
             || config.http_proxy.is_some()
             || config.no_proxy.is_some()
@@ -221,6 +229,7 @@ mod tests {
             data: b"fixture certificate".to_vec(),
         }];
         config.https_proxy = Some("https://proxy.example".into());
+        assert!(PoolPolicy::with_separate_roots(&config, "registry.example/cache").is_none());
         assert!(PoolPolicy::resolved(&config, "registry.example/cache").is_none());
     }
 }

@@ -5,7 +5,7 @@ use oci_client::client::{
     BlobRecovery, BlobRetry, Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
 };
 use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
-use std::{sync::Mutex, time::Duration};
+use std::{io::Read, sync::Mutex, time::Duration};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -54,16 +54,24 @@ pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Trans
 // reads always use new(). Credentials live in the OCI client itself.
 #[derive(Default)]
 pub(crate) struct ReadPool {
-    entry: Mutex<Option<(ReadPolicy, Transport)>>,
+    state: Mutex<ReadState>,
+}
+
+#[derive(Default)]
+struct ReadState {
+    entry: Option<(ReadPolicy, Transport)>,
+    // Reuse the read buffer across Nix workers, never the result of a read.
+    bundle: Vec<u8>,
 }
 
 #[derive(PartialEq, Eq)]
 struct ReadPolicy {
     transport: PoolPolicy,
-    uid: rustix::process::Uid,
-    euid: rustix::process::Uid,
     netrc_file: String,
     ca_file: String,
+    bundle: Vec<u8>,
+    uid: rustix::process::Uid,
+    euid: rustix::process::Uid,
 }
 
 impl ReadPool {
@@ -73,44 +81,64 @@ impl ReadPool {
         settings: &TransportSettings,
         reference: &Reference,
     ) -> Result<(Transport, RegistryAuth)> {
-        let mut slot = self
-            .entry
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| anyhow::anyhow!("OCI read pool unavailable"))?;
         // Dropping the entry on resolution errors prevents a later call
         // from silently reviving the old policy. No request holds this lock.
-        let previous = slot.take();
+        let previous = state.entry.take();
         let auth = crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?;
-        let config = client_config(plaintext, settings)?;
+        let mut config = base_config(plaintext, settings);
+        if settings.ca_file.is_empty() {
+            state.bundle = Vec::new();
+            return Ok((Transport::new(config)?, auth));
+        }
+
+        let mut bundle = std::mem::take(&mut state.bundle);
+        bundle.clear();
+        std::fs::File::open(&settings.ca_file)
+            .and_then(|mut file| file.read_to_end(&mut bundle))
+            .context("read Nix ssl-cert-file")?;
+        // Compare the complete input to the PEM splitter. A match is valid
+        // only against a previously parsed, successfully constructed client.
         let scope = format!("{}/{}", reference.registry(), reference.repository());
-        let Some(transport) = PoolPolicy::resolved(&config, &scope) else {
+        let Some(transport) = PoolPolicy::with_separate_roots(&config, &scope) else {
+            config.tls_certs_only = bundle_certificates(&bundle)?;
             return Ok((Transport::new(config)?, auth));
         };
         let key = ReadPolicy {
             transport,
-            uid: rustix::process::getuid(),
-            euid: rustix::process::geteuid(),
             netrc_file: settings.netrc_file.clone(),
             ca_file: settings.ca_file.clone(),
+            bundle,
+            uid: rustix::process::getuid(),
+            euid: rustix::process::geteuid(),
         };
         if let Some((policy, client)) = previous
             && policy == key
             && let Some(reader) = client.try_clone_for_read(reference, &auth)
         {
-            *slot = Some((policy, client));
+            state.bundle = key.bundle;
+            state.entry = Some((policy, client));
             return Ok((reader, auth));
         }
+        config.tls_certs_only = bundle_certificates(&key.bundle)?;
         let client = Transport::new(config)?;
         let reader = client
             .try_clone_for_read(reference, &auth)
             .context("bind fresh OCI reader")?;
-        *slot = Some((key, client));
+        state.entry = Some((key, client));
         Ok((reader, auth))
     }
 }
 
-fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
-    let mut config = ClientConfig {
+fn bundle_certificates(bytes: &[u8]) -> Result<Vec<Certificate>> {
+    ca_certificates(std::str::from_utf8(bytes).context("read Nix ssl-cert-file")?)
+}
+
+fn base_config(plaintext: bool, settings: &TransportSettings) -> ClientConfig {
+    ClientConfig {
         protocol: if plaintext {
             ClientProtocol::Http
         } else {
@@ -123,10 +151,14 @@ fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<Client
         read_timeout: (settings.stalled_download_timeout != 0)
             .then(|| std::time::Duration::from_secs(settings.stalled_download_timeout)),
         ..Default::default()
-    };
+    }
+}
+
+fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
+    let mut config = base_config(plaintext, settings);
     if !settings.ca_file.is_empty() {
-        let pem = std::fs::read_to_string(&settings.ca_file).context("read Nix ssl-cert-file")?;
-        config.tls_certs_only = ca_certificates(&pem)?;
+        let pem = std::fs::read(&settings.ca_file).context("read Nix ssl-cert-file")?;
+        config.tls_certs_only = bundle_certificates(&pem)?;
     }
     Ok(config)
 }
