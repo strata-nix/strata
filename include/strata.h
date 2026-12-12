@@ -42,10 +42,16 @@ int strata_cache_read_session_has(const strata_cache_read_session *, const char 
  * passes on entry, including on rejection. The non-null, non-throwing callback
  * runs exactly once, possibly inline or on another thread. Result bytes and
  * error text are borrowed only for that callback (0 success, 1 missing, -1 error). */
-typedef void (*strata_narinfo_done)(void *, int, const char *, size_t, const char *);
+typedef void (*strata_metadata_done)(void *, int, const char *, size_t, const char *);
+typedef strata_metadata_done strata_narinfo_done;
 void strata_cache_read_session_narinfo(const strata_cache_read_session *, const char *,
     const strata_transport_settings *, const char *, size_t connections,
     strata_narinfo_done done, void *context);
+/* Async native build-trace-v2 realisation read. Same ownership and result
+ * contract as narinfo, using the same session driver and in-flight limit. */
+void strata_cache_read_session_realisation(const strata_cache_read_session *, const char *,
+    const strata_transport_settings *, const char *, size_t connections,
+    strata_metadata_done done, void *context);
 /* Cancel pending metadata and NAR streams on a Nix interrupt. The session must remain live. */
 void strata_cache_read_session_interrupt(const strata_cache_read_session *);
 /* Read source returns 0 with bytes read, 0 bytes for EOF, -1 on failure. */

@@ -173,18 +173,77 @@ pub unsafe extern "C" fn strata_cache_read_session_narinfo(
     done: Done,
     context: *mut c_void,
 ) {
-    let completion = Completion {
-        done: Some(done),
-        context,
-    };
+    unsafe {
+        submit(
+            session,
+            repository,
+            settings,
+            key,
+            connections,
+            Completion {
+                done: Some(done),
+                context,
+            },
+            |key| {
+                store_hash(
+                    key.strip_suffix(".narinfo")
+                        .context("expected narinfo key")?,
+                )?;
+                Ok(())
+            },
+        );
+    }
+}
+
+/// # Safety
+/// Inputs are borrowed through submission. The non-throwing callback takes
+/// ownership of context exactly once, possibly inline or on another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_realisation(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    connections: usize,
+    done: Done,
+    context: *mut c_void,
+) {
+    unsafe {
+        submit(
+            session,
+            repository,
+            settings,
+            key,
+            connections,
+            Completion {
+                done: Some(done),
+                context,
+            },
+            |key| {
+                ensure!(
+                    cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
+                    "expected native realisation key"
+                );
+                Ok(())
+            },
+        );
+    }
+}
+
+unsafe fn submit(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    connections: usize,
+    completion: Completion,
+    validate_key: impl FnOnce(&str) -> Result<()>,
+) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let prepare = || -> Result<_> {
             let session = unsafe { session.as_ref() }.context("null read session")?;
             let key = unsafe { input(key)? };
-            store_hash(
-                key.strip_suffix(".narinfo")
-                    .context("expected narinfo key")?,
-            )?;
+            validate_key(key)?;
             let request = Request {
                 repository: unsafe { input(repository)? }.to_owned(),
                 settings: unsafe { transport_settings(settings)? },
@@ -280,6 +339,63 @@ mod tests {
                 (-1, "metadata read cancelled".into()),
             ]
         );
+    }
+
+    #[test]
+    fn realisation_submission_only_accepts_native_build_trace_keys() {
+        let (tx, rx) = sync::channel::<Reply>();
+        let context = ptr::from_ref(&tx).cast_mut().cast();
+        let session = CacheReadSession::default();
+        let settings = StrataTransportSettings {
+            netrc_file: c"".as_ptr(),
+            ca_file: c"".as_ptr(),
+            connect_timeout: 1,
+            stalled_download_timeout: 1,
+        };
+        let rejected = [
+            c"00000000000000000000000000000000.narinfo",
+            c"00000000000000000000000000000000.ls",
+            c"build-trace-v2/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-test.drv/out.doi",
+            c"build-trace-v2/00000000000000000000000000000000-test/out.doi",
+            c"build-trace-v2/00000000000000000000000000000000-test.drv/out/more.doi",
+            c"build-trace-v2/00000000000000000000000000000000-test.drv/...doi",
+        ];
+        let accepted = c"build-trace-v2/00000000000000000000000000000000-test.drv/out.doi";
+        let submit = |key: &CStr| unsafe {
+            strata_cache_read_session_realisation(
+                &session,
+                c"oci://example.invalid/cache".as_ptr(),
+                &settings,
+                key.as_ptr(),
+                1,
+                record,
+                context,
+            );
+        };
+        for key in rejected {
+            submit(key);
+        }
+        assert!(session.metadata.lock().unwrap().is_none());
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *session.metadata.lock().unwrap() = Some(Runner {
+            sender: Some(sender),
+            thread: None,
+        });
+        submit(accepted);
+        let (request, completion) = receiver.try_recv().unwrap();
+        assert_eq!(request.key.as_bytes(), accepted.to_bytes());
+        assert!(receiver.try_recv().is_err());
+        completion.finish(Ok(String::new()));
+
+        let replies = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(replies.len(), rejected.len() + 1);
+        assert!(
+            replies[..rejected.len()]
+                .iter()
+                .all(|(status, text)| *status == -1 && text == "expected native realisation key")
+        );
+        assert_eq!(replies[rejected.len()], (0, String::new()));
     }
 
     #[test]
