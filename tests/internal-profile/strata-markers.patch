@@ -1,0 +1,180 @@
+diff --git a/plugin/strata.cc b/plugin/strata.cc
+index 0ed5c8b..976f797 100644
+--- a/plugin/strata.cc
++++ b/plugin/strata.cc
+@@ -21,6 +21,10 @@
+ #include "nix/util/compression.hh"
+ #include <cstdlib>
+ #endif
++#include <cerrno>
++#include <cstdlib>
++#include <cstdio>
++#include <ctime>
+ #include <exception>
+ #include <memory>
+ #include <type_traits>
+@@ -36,6 +40,29 @@ using namespace nix::fetchers;
+
+ using RustString = std::unique_ptr<char, decltype(&strata_free)>;
+
++// Benchmark-only sparse markers. A failed observer cannot change the read result.
++void internalProfile(const char * event, std::string_view token) noexcept
++{
++    static const bool enabled = [] {
++        const auto value = std::getenv("STRATA_INTERNAL_PROFILE");
++        return value && std::string_view(value) == "1";
++    }();
++    if (!enabled)
++        return;
++    const int savedErrno = errno;
++    timespec stamp;
++    if (clock_gettime(CLOCK_MONOTONIC, &stamp) == 0) {
++        char record[256];
++        auto length = std::snprintf(
++            record, sizeof(record), "STRATA_PROFILE %s %.*s %llu\n", event,
++            static_cast<int>(token.size()), token.data(),
++            static_cast<unsigned long long>(stamp.tv_sec) * 1000000000ULL + stamp.tv_nsec);
++        if (length > 0 && static_cast<size_t>(length) < sizeof(record))
++            (void) write(STDERR_FILENO, record, static_cast<size_t>(length));
++    }
++    errno = savedErrno;
++}
++
+ // Keep the backing strings alive for the complete synchronous Rust call.
+ struct NativeTransportSettings {
+     std::string netrc = fileTransferSettings.netrcFile.get().string();
+@@ -452,6 +479,7 @@ struct OCIStore final : virtual BinaryCacheStore {
+             || info->url.find('-') == std::string::npos)
+             return BinaryCacheStore::narFromPath(path, sink);
+
++        internalProfile("oci.nar.begin", path.hashPart());
+         // Both copyNAR and restorePath parse exactly one NAR. Hold the last
+         // nonempty read *of that NAR*, even if more decoded data follows.
+         // Neither EOF on the destination nor a fresh NarSize lookup is a fence.
+@@ -479,18 +507,25 @@ struct OCIStore final : virtual BinaryCacheStore {
+         Transfer transfer{*decoder, {}};
+         NativeTransportSettings transport;
+         char * errorRaw = nullptr;
++        internalProfile("oci.stage.begin", path.hashPart());
+         auto result = strata_cache_read_session_stage(
+             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
+             &transport.value, info->url.c_str(), Transfer::write, &transfer, &errorRaw);
++        internalProfile("oci.stage.end", path.hashPart());
+         RustString error(errorRaw, strata_free);
+         if (result == 1 && !transfer.error)
+             throw SubstituteGone("OCI cache has no '%s'", info->url);
+         transfer.check(result, error.get());
+         decoder->finish();
++        internalProfile("oci.decoder.end", path.hashPart());
+         gate->finish();
++        internalProfile("oci.gate.end", path.hashPart());
+         if (!complete || pending.empty())
+             throw Error("incomplete staged NAR");
++        internalProfile("oci.release.begin", path.hashPart());
+         sink(pending);
++        internalProfile("oci.release.end", path.hashPart());
++        internalProfile("oci.nar.end", path.hashPart());
+     }
+ #endif
+
+diff --git a/src/lib.rs b/src/lib.rs
+index fe18ca8..c791c54 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -30,6 +30,49 @@ use std::{
+     sync::{Arc, Mutex, OnceLock},
+ };
+
++// Benchmark-only sparse markers. Do not export request or credential data.
++#[cfg(target_os = "linux")]
++fn internal_profile(event: &str, token: &str) {
++    use std::ffi::{c_int, c_long, c_void};
++    #[repr(C)]
++    struct Timespec {
++        seconds: c_long,
++        nanos: c_long,
++    }
++    unsafe extern "C" {
++        fn clock_gettime(clock: c_int, stamp: *mut Timespec) -> c_int;
++        fn __errno_location() -> *mut c_int;
++        fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
++    }
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    if !*ENABLED
++        .get_or_init(|| std::env::var_os("STRATA_INTERNAL_PROFILE").is_some_and(|v| v == "1"))
++    {
++        return;
++    }
++    let saved_errno = unsafe { *__errno_location() };
++    let mut stamp = Timespec {
++        seconds: 0,
++        nanos: 0,
++    };
++    // Linux CLOCK_MONOTONIC is 1. The record is emitted in one bounded write.
++    if unsafe { clock_gettime(1, &mut stamp) } == 0 {
++        let nanos = stamp.seconds as u64 * 1_000_000_000 + stamp.nanos as u64;
++        let record = format!("STRATA_PROFILE {event} {token} {nanos}\n");
++        if record.len() < 256 {
++            unsafe {
++                write(2, record.as_ptr().cast(), record.len());
++            }
++        }
++    }
++    unsafe {
++        *__errno_location() = saved_errno;
++    }
++}
++
++#[cfg(not(target_os = "linux"))]
++fn internal_profile(_: &str, _: &str) {}
++
+ pub fn runtime() -> Result<tokio::runtime::Runtime> {
+     Ok(tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+@@ -1141,6 +1184,7 @@ pub unsafe extern "C" fn strata_cache_read_session_stage(
+         let runtime = session.runtime()?;
+         let sink = sink.context("null sink")?;
+         let d = parse_nar_key(unsafe { input(key)? })?;
++        let token = d.digest.strip_prefix("sha256:").unwrap_or(&d.digest);
+         let r = Registry::new_read(
+             unsafe { input(repository)? },
+             &unsafe { transport_settings(settings)? },
+@@ -1153,18 +1197,29 @@ pub unsafe extern "C" fn strata_cache_read_session_stage(
+                     r.transport
+                         .store_auth_if_needed(&r.reference, &r.auth)
+                         .await;
+-                    r.transport.stage_blob(&r.reference, &d, writer).await
++                    internal_profile("oci.pull.begin", token);
++                    let result = r.transport.stage_blob(&r.reference, &d, writer).await;
++                    if result.is_ok() {
++                        internal_profile("oci.verified", token);
++                    }
++                    result
+                 })
+             })?;
+
+             // Keep the borrowed Nix coroutine on the calling thread, outside Tokio.
+             let delivery = (|| -> Result<()> {
+                 let mut buf = vec![0; 64 * 1024];
++                let mut first = true;
+                 loop {
+                     let n = runtime.block_on(reader.read(&mut buf))?;
+                     if n == 0 {
++                        internal_profile("oci.pipe.eof", token);
+                         return Ok(());
+                     }
++                    if first {
++                        internal_profile("oci.delivery.first", token);
++                        first = false;
++                    }
+                     ensure!(sink(ctx, buf.as_ptr(), n) == 0, "Nix sink rejected bytes");
+                 }
+             })();
+@@ -1172,6 +1227,7 @@ pub unsafe extern "C" fn strata_cache_read_session_stage(
+             let verified = producer
+                 .join()
+                 .map_err(|_| anyhow::anyhow!("staged worker panicked"))?;
++            internal_profile("oci.join.end", token);
+             delivery?;
+             verified
+         })

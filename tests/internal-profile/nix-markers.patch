@@ -1,0 +1,154 @@
+--- a/src/libstore/binary-cache-store.cc
++++ b/src/libstore/binary-cache-store.cc
+@@ -1,3 +1,4 @@
++#include "internal-profile.hh"
+ #include "nix/util/archive.hh"
+ #include "nix/store/binary-cache-store.hh"
+ #include "nix/util/compression.hh"
+@@ -544,6 +545,7 @@
+
+ void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
+ {
++    internalProfile::Scope profile("http.nar.begin", "http.nar.end", storePath.hashPart());
+     auto info = queryPathInfo(storePath).cast<const NarInfo>();
+
+     /* makeDecompressionSink used to treat empty strings as "none". It seems
+@@ -556,11 +558,13 @@
+
+     try {
+         getFile(info->url, *decompressor);
++        internalProfile::mark("http.download.end", storePath.hashPart());
+     } catch (NoSuchBinaryCacheFile & e) {
+         throw SubstituteGone(std::move(e.info()));
+     }
+
+     decompressor->finish();
++    internalProfile::mark("http.decoder.end", storePath.hashPart());
+ }
+
+ void BinaryCacheStore::queryPathInfoUncached(
+--- /dev/null
++++ b/src/libstore/internal-profile.hh
+@@ -0,0 +1,67 @@
++#pragma once
++
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++#include <time.h>
++#include <unistd.h>
++
++namespace nix::internalProfile {
++
++inline bool selected(const char * event, std::string_view token) noexcept
++{
++    static const bool enabled = [] {
++        const char * value = std::getenv("STRATA_INTERNAL_PROFILE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled && (token == "2lqi7mplj6pnns70jgc17wlx8smj20zn"
++                       || token == "yyc22pkw4x9mm3dii976naff935669zb"
++                       || token == "yny85c6c9zy1kgyqgzyz1s08dxd9xv7i"
++                       || (std::strncmp(event, "worker.", 7) == 0
++                           && (token == "1nlgh3gk1lyn59d1zcw71ksp0x2a15ih"
++                               || token == "3fpypqjc14mk3ijpibayff6kcyw4vaqn"
++                               || token == "3ma8m34s3af5azc8jc6dpl6dgqscylja"
++                               || token == "844lgl1fhgymzqxjsls9wnpmk6lxnzw8"
++                               || token == "866jqp0asaxp6sgn95jd244s6jg71cq2"
++                               || token == "pcmrarcrq6rxn9xrcqwv5rmgw3fgfqfs"
++                               || token == "r23qsbps4sb87yqai9sq79na88bk2rld"
++                               || token == "xk4m40bir79r77dpd4fhn07mqglby6mx")));
++}
++
++inline void mark(const char * event, std::string_view token) noexcept
++{
++    if (!selected(event, token))
++        return;
++    const int savedErrno = errno;
++    timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
++        char record[192];
++        const auto ns = static_cast<unsigned long long>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
++        const int size = std::snprintf(
++            record, sizeof(record), "STRATA_PROFILE %s %.*s %llu\n", event, static_cast<int>(token.size()), token.data(), ns);
++        if (size > 0 && static_cast<size_t>(size) < sizeof(record))
++            static_cast<void>(write(STDERR_FILENO, record, static_cast<size_t>(size)));
++    }
++    errno = savedErrno;
++}
++
++struct Scope
++{
++    const char * end;
++    std::string_view token;
++
++    Scope(const char * begin, const char * end, std::string_view token) noexcept
++        : end(end), token(token)
++    {
++        mark(begin, token);
++    }
++
++    ~Scope() noexcept
++    {
++        mark(end, token);
++    }
++};
++
++} // namespace nix::internalProfile
+--- a/src/libstore/local-store.cc
++++ b/src/libstore/local-store.cc
+@@ -1,3 +1,4 @@
++#include "internal-profile.hh"
+ #include "nix/store/local-store.hh"
+ #include "nix/store/build.hh"
+ #include "nix/store/globals.hh"
+@@ -1082,6 +1083,7 @@
+
+ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs)
+ {
++    internalProfile::Scope profile("add.begin", "add.end", info.path.hashPart());
+     if (checkSigs && pathInfoIsUntrusted(info))
+         throw Error("cannot add path '%s' because it lacks a signature by a trusted key", printStorePath(info.path));
+
+@@ -1117,11 +1119,13 @@
+                 auto canonicalisingRestoreHooks =
+                     makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(config->getLocalSettings().ignoredAcls));
+
++                internalProfile::mark("restore.begin", info.path.hashPart());
+                 restorePath(
+                     tempPath,
+                     wrapperSource,
+                     config->getLocalSettings().fsyncStorePaths,
+                     canonicalisingRestoreHooks.get());
++                internalProfile::mark("restore.end", info.path.hashPart());
+
+                 auto hashResult = hashSink.finish();
+
+@@ -1210,7 +1214,9 @@
+                     syncParent(realPath);
+                 }
+
++                internalProfile::mark("register.begin", info.path.hashPart());
+                 registerValidPath(info);
++                internalProfile::mark("register.end", info.path.hashPart());
+             } else
+                 // We may have a negative cache entry for this path, so get rid of it.
+                 invalidatePathInfoCacheFor(info.path);
+--- a/src/libstore/store-api.cc
++++ b/src/libstore/store-api.cc
+@@ -1,3 +1,4 @@
++#include "internal-profile.hh"
+ #include "nix/store/build/worker.hh"
+ #include "nix/util/logging.hh"
+ #include "nix/util/signature/local-keys.hh"
+@@ -260,6 +261,8 @@
+         },
+
+         [&](const StorePath & path) {
++            // Declared before Source ownership so worker.end follows its destruction.
++            internalProfile::Scope profile("worker.begin", "worker.end", path.hashPart());
+             checkInterrupt();
+
+             auto & [info_, source_] = *infosMap.at(path);
