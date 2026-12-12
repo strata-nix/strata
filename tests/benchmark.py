@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import socket
 import statistics
@@ -469,6 +470,8 @@ http:
             uris = {"http-cache": "http://127.0.0.1:" + str(http_port),
                     "oci-cache": "oci+http://127.0.0.1:" + str(oci_port) + "/cache",
                     "oci-source": published_source.replace("127.0.0.1:15001", "127.0.0.1:" + str(source_port), 1)}
+            print("Fixture ready; starting alternating native HTTP and OCI trials", flush=True)
+            trials_started = time.monotonic()
             for trial in range(args.trials):
                 # Rotate route order to reduce systematic endpoint/order bias.
                 workloads = ("source-eval", "package-closure") if args.workload == "all" else (args.workload,)
@@ -514,9 +517,11 @@ http:
                         for temperature in ("cold", "warm"):
                             measurement = trial_work / (temperature + ".time")
                             cursor = meters[route].cursor()
+                            before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             start_ns = time.monotonic_ns()
                             result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *command)
                             elapsed = (time.monotonic_ns() - start_ns) / 1e9
+                            after_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             process_seconds, rss = measurement.read_text().split()
                             result = json.loads(result)
                             if workload == "source-eval":
@@ -528,6 +533,8 @@ http:
                                         event[key] -= start_ns
                             row = {"trial": trial + 1, "workload": workload, "route": route,
                                    "temperature": temperature, "wall_seconds": elapsed,
+                                   "child_user_cpu_seconds": after_cpu.ru_utime - before_cpu.ru_utime,
+                                   "child_system_cpu_seconds": after_cpu.ru_stime - before_cpu.ru_stime,
                                    "initially_absent_paths": absent, "preseeded_dependency_paths": seeded,
                                    "initially_missing_raw_nar_bytes": sum(expected[path]["narSize"] for path in absent),
                                    "process_elapsed_seconds": float(process_seconds), "peak_rss_kib": int(rss),
@@ -558,7 +565,8 @@ http:
                         "median_requests": statistics.median(row["network"]["requests"] for row in selected),
                         "initially_missing_raw_nar_bytes": selected[0]["initially_missing_raw_nar_bytes"]})
     (work / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps({"result": "PASS", "measurements": len(rows), "evidence": str(work)}), flush=True)
+    print(json.dumps({"result": "PASS", "measurements": len(rows), "evidence": str(work),
+                      "samples_and_verification_seconds": round(time.monotonic() - trials_started, 3)}), flush=True)
 
 
 def main():
