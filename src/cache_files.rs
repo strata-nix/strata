@@ -57,7 +57,7 @@ impl CacheFiles {
                     ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
                 )
             }) {
-                Ok(fd) => return regular(File::from(fd)),
+                Ok(fd) => regular(File::from(fd)),
                 Err(rustix::io::Errno::XDEV) => {
                     // Absolute links can be legitimate when their resolved file
                     // is in this cache. Propose its in-root name, then prove it
@@ -75,9 +75,9 @@ impl CacheFiles {
                             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
                         )
                     })?;
-                    return regular(File::from(fd));
+                    regular(File::from(fd))
                 }
-                Err(error) => return Err(error).context("opening confined cache file"),
+                Err(error) => Err(error).context("opening confined cache file"),
             }
         }
         #[cfg(target_os = "macos")]
