@@ -90,7 +90,39 @@ pub struct Registry {
     pub auth: RegistryAuth,
     pub protocol: String,
 }
-fn parse_explicit_reference(rest: &str) -> Result<(&str, Reference)> {
+
+// Only for explicit domains, host:port or localhost. Recognize a strict subset
+// of oci-spec 0.10.0's reference grammar without compiling its regex. A miss
+// always defers to the original parser, including Docker Hub normalization.
+fn simple_cache_reference(authority: &str, path: &str) -> Option<Reference> {
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    let host = match authority.split_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        None if authority.contains('.') || authority == "localhost" => authority,
+        _ => return None,
+    };
+    if matches!(host, "docker.io" | "index.docker.io") || !host.split(['.', '-']).all(word) {
+        return None;
+    }
+    let (repository, tag) = match path.split_once(':') {
+        Some((repo, hash)) => (repo, store_hash(hash).ok()?),
+        None => (path, "latest"),
+    };
+    if repository.len() > 255 || !repository.split(['/', '.', '_', '-']).all(word) {
+        return None;
+    }
+    Some(Reference::with_tag(
+        authority.into(),
+        repository.into(),
+        tag.into(),
+    ))
+}
+
+fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Reference)> {
     ensure!(
         !rest.contains(['?', '#', '\\']),
         "invalid registry reference"
@@ -128,6 +160,8 @@ fn parse_explicit_reference(rest: &str) -> Result<(&str, Reference)> {
             (Some(tag), None) => Reference::with_tag(registry, repository, tag.to_owned()),
             (None, None) => bail!("invalid OCI reference"),
         }
+    } else if native_read && let Some(reference) = simple_cache_reference(authority, path) {
+        reference
     } else {
         rest.parse().context("invalid OCI reference")?
     };
@@ -151,7 +185,7 @@ impl Registry {
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
         let plaintext = protocol_is_plaintext(protocol)?;
-        let (authority, reference) = parse_explicit_reference(rest)?;
+        let (authority, reference) = parse_explicit_reference(rest, pool.is_some())?;
         let (transport, auth) = if let Some(pool) = pool {
             pool.reader(plaintext, settings, &reference)?
         } else {
@@ -1272,7 +1306,7 @@ mod tests {
                 ),
             ] {
                 let value = format!("{authority}/team/cache{suffix}");
-                let (selected, reference) = parse_explicit_reference(&value).unwrap();
+                let (selected, reference) = parse_explicit_reference(&value, false).unwrap();
                 assert_eq!(selected, authority);
                 assert_eq!(reference.registry(), authority);
                 assert_eq!(reference.repository(), "team/cache");
@@ -1288,11 +1322,88 @@ mod tests {
             "registry:port",
         ] {
             assert!(
-                parse_explicit_reference(&format!("{authority}/team/cache")).is_err(),
+                parse_explicit_reference(&format!("{authority}/team/cache"), false).is_err(),
                 "{authority}"
             );
         }
-        assert!(parse_explicit_reference("registry/Team/cache").is_err());
+        assert!(parse_explicit_reference("registry/Team/cache", false).is_err());
+    }
+
+    #[test]
+    fn simple_cache_references_preserve_identity() {
+        let hash = "yny85c6c9zy1kgyqgzyz1s08dxd9xv7i";
+        for authority in ["127.0.0.1:15001", "localhost", "reg:443", "cache-1.example"] {
+            for repo in ["cache", "team/a.b_c-d", "other/a.b_c-d", &"a".repeat(255)] {
+                for path in [repo.to_owned(), format!("{repo}:{hash}")] {
+                    let direct = simple_cache_reference(authority, &path).unwrap();
+                    let value = format!("{authority}/{path}");
+                    let expected = parse_explicit_reference(&value, false).unwrap();
+                    assert_eq!((authority, direct), expected);
+                    assert_eq!(parse_explicit_reference(&value, true).unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_read_reference_matches_original_parser() {
+        fn check(value: &str) {
+            match (
+                parse_explicit_reference(value, false),
+                parse_explicit_reference(value, true),
+            ) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{value:?}"),
+                (Err(a), Err(b)) => {
+                    use oci_spec::distribution::ParseError;
+                    assert_eq!(
+                        a.downcast_ref::<ParseError>(),
+                        b.downcast_ref::<ParseError>()
+                    );
+                    assert_eq!(format!("{a:#}"), format!("{b:#}"), "{value:?}");
+                }
+                results => panic!("{value:?}: {results:?}"),
+            }
+        }
+        for host in [
+            "registry",
+            "Registry",
+            "localhost",
+            "docker.io",
+            "index.docker.io",
+            "example.org",
+            "reg:5000",
+            "bad:port",
+            "bad..host",
+            "user@reg",
+            "[::1]:443",
+        ] {
+            for path in [
+                "cache",
+                "a/b",
+                "a__b",
+                "a--b",
+                "a//b",
+                "a/../b",
+                "a/B",
+                "a%2fb",
+                "a:tag",
+                "a:héllo",
+                "a@sha256:abc",
+                &"a".repeat(256),
+                &format!("a:tag@sha256:{}", "f".repeat(64)),
+            ] {
+                check(&format!("{host}/{path}"));
+            }
+        }
+        // Change one byte at every position, including every delimiter and the hash.
+        let seed = b"cache-1.example:5000/team/a_b.c-d:yny85c6c9zy1kgyqgzyz1s08dxd9xv7i";
+        for i in 0..seed.len() {
+            for b in 0..=127 {
+                let mut bytes = *seed;
+                bytes[i] = b;
+                check(std::str::from_utf8(&bytes).unwrap());
+            }
+        }
     }
 
     #[test]
