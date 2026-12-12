@@ -19,10 +19,9 @@ import sys
 import tempfile
 import time
 
-BASELINE = "720902bdb1f6a856ce2ca7c4b8a206e4d4fa15a1"
-CANDIDATE = "0d33c511b260bec4abe5f2b453dcafe02af287d1"
-PHASES = (("baseline", BASELINE, 0), ("shared-producer", CANDIDATE, 0))
-TRIALS = 10
+CANDIDATE = "69cd1b4cf694722628129cc384a47ef41a52bd0d"
+PHASES = (("native-cpu-profile", CANDIDATE, 0),)
+TRIALS = 6
 ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
 
@@ -222,7 +221,7 @@ def main():
     results = runner_temp / ("strata-hosted-results-" + variant)
     results.mkdir()
     owned = Path(tempfile.mkdtemp(prefix="strata-hosted-work-", dir=runner_temp))
-    status = {"status": "incomplete", "variant": variant, "candidate": CANDIDATE, "baseline": BASELINE,
+    status = {"status": "incomplete", "variant": variant, "candidate": CANDIDATE,
               "controller_commit": original, "controller_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "cpu_count": os.cpu_count(), "cpu_model": next((line.split(":", 1)[1].strip() for line in
               Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")), "unknown"),
@@ -258,8 +257,6 @@ def main():
         status["filesystem_devices"] = devices
         if len(set(devices.values())) != 1:
             raise Unavailable("RUNNER_TEMP, Nix store/state and configured build scratch must share one filesystem")
-        assert read_command("git", "rev-parse", CANDIDATE + "^") == BASELINE
-        assert read_command("git", "show", BASELINE + ":Cargo.lock") == read_command("git", "show", CANDIDATE + ":Cargo.lock")
         for _, commit, _ in PHASES:
             assert "STRATA_BENCH_STAGE" not in read_command("git", "show", commit + ":plugin/strata.cc")
         status["trials_per_route"] = TRIALS
@@ -320,6 +317,8 @@ def main():
                        STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal",
                        STRATA_BENCH_SIGNING_KEY_DIR=str(shared_signing), STRATA_BENCH_WORKLOAD="package-closure")
             env.pop("STRATA_BENCH_STAGE", None)
+            env["STRATA_BENCH_PERF"] = os.environ["STRATA_BENCH_PERF"]
+            assert Path(env["STRATA_BENCH_PERF"]).is_file()
             print(f"Build and input preparation took {time.monotonic() - prepare_started:.1f}s; starting fixture setup and samples.", flush=True)
             env["STRATA_BENCH_DELAY_MS"] = str(delay)
             try:
@@ -327,7 +326,9 @@ def main():
             finally:
                 runs = list(phase_root.glob(variant + ".*"))
                 if len(runs) == 1:
-                    for name in ("inputs.json", "metadata.json", "measurements.json", "summary.json", "benchmark.py", "benchmark.sh"):
+                    work = runs[0] / "work"
+                    profiles = sorted(work.glob("profile-*.txt"))
+                    for name in ("inputs.json", "metadata.json", "measurements.json", "summary.json", "benchmark.py", "benchmark.sh", *(p.name for p in profiles)):
                         source = runs[0] / "work" / name
                         if source.is_file():
                             assert source.stat().st_size <= 16 * 1024 ** 2, "Receipt exceeds upload bound"
@@ -345,6 +346,9 @@ def main():
             assert metadata["nix_version"] == "nix (Nix) 2.36.0"
             (phase_results / "cold-summary.json").write_text(json.dumps(cold_summary(metadata, rows), indent=2) + "\n")
             phase_contracts[label] = validate_phase(rows)
+            profiles = sorted(phase_results.glob("profile-*.txt"))
+            assert len(profiles) == TRIALS * 2
+            assert all(p.stat().st_size > 0 for p in profiles)
             comparison[label] = resource_summary(rows)
             assert metadata["base_commit"] == commit
             assert metadata["candidate_diff_sha256"] == hashlib.sha256(b"").hexdigest()
@@ -362,7 +366,6 @@ def main():
             for directory, _, _ in os.walk(phase_root):
                 Path(directory).chmod(0o700)
             shutil.rmtree(phase_root)
-        assert phase_contracts["baseline"] == phase_contracts["shared-producer"], "A/B builds did not transfer the same signed workload"
         (results / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
         status["status"] = "passed"
         status["measurements"] = len(PHASES) * ROWS_PER_PHASE

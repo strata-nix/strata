@@ -38,7 +38,25 @@ jobs:
         run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Compare baseline and shared NAR producer against native HTTP
+      - name: Prepare userspace CPU sampling on this disposable runner
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=1
+          if ! perf stat -e cpu-clock:u -- true; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq linux-tools-generic
+          fi
+          for binary in /usr/lib/linux-tools/*/perf /usr/bin/perf; do
+            if [ -x "$binary" ] && "$binary" stat -e cpu-clock:u -- true; then
+              if "$binary" record -q -e cpu-clock:u -F 99 --call-graph dwarf,8192 -o "$RUNNER_TEMP/strata-perf-probe.data" -- env sh -c 'i=0; while [ "$i" -lt 100000 ]; do i=$((i+1)); done'; then
+                echo "STRATA_BENCH_PERF=$binary" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            fi
+          done
+          echo "Userspace CPU sampling not usable on this runner" >&2
+          exit 1
+      - name: Profile exact PR #1 and native HTTP on the same signed workload
         env:
           TMPDIR: ${{ runner.temp }}
         run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
