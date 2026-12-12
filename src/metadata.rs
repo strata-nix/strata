@@ -55,6 +55,7 @@ struct Request {
     settings: TransportSettings,
     key: String,
     interrupt: tokio::sync::watch::Receiver<()>,
+    limit: usize,
 }
 
 impl Request {
@@ -92,7 +93,13 @@ impl Drop for Runner {
 }
 
 impl CacheReadSession {
-    fn metadata_sender(&self, connections: usize) -> Result<mpsc::UnboundedSender<Job>> {
+    // Cached narinfo can make a body the first asynchronous read. Keep the
+    // runtime moving even while all native consumers are inside their sinks.
+    pub(super) fn ensure_read_driver(&self) -> Result<()> {
+        self.metadata_sender().map(drop)
+    }
+
+    fn metadata_sender(&self) -> Result<mpsc::UnboundedSender<Job>> {
         let mut slot = self
             .metadata
             .lock()
@@ -103,12 +110,9 @@ impl CacheReadSession {
         let runtime = self.runtime()?;
         let pool = self.pool.clone();
         let (sender, receiver) = mpsc::unbounded_channel();
-        // Snapshot Nix's per-store limit at first use. For unlimited (0),
-        // retain the normal Nix default as a finite in-flight bound.
-        let limit = if connections == 0 { 25 } else { connections };
         let thread = thread::Builder::new()
-            .name("strata-narinfo".into())
-            .spawn(move || run(runtime, pool, receiver, limit))?;
+            .name("strata-read".into())
+            .spawn(move || run(runtime, pool, receiver))?;
         *slot = Some(Runner {
             sender: Some(sender.clone()),
             thread: Some(thread),
@@ -121,10 +125,11 @@ fn run(
     runtime: Arc<tokio::runtime::Runtime>,
     pool: Arc<ReadPool>,
     mut receiver: mpsc::UnboundedReceiver<Job>,
-    limit: usize,
 ) {
     // Keep C++ ownership out of the tasks. Even panic/abort is delivered
     // outside block_on, where a callback may safely do synchronous Nix I/O.
+    // Only the first metadata submission knows the store's connection limit.
+    let mut limit = None;
     let mut tasks = JoinSet::new();
     let mut pending = HashMap::new();
     while let Some((completion, result)) = runtime.block_on(async {
@@ -137,7 +142,8 @@ fn run(
                     });
                     break Some((pending.remove(&id).unwrap(), result));
                 }
-                Some((request, completion)) = receiver.recv(), if tasks.len() < limit => {
+                Some((request, completion)) = receiver.recv(), if tasks.len() < limit.unwrap_or(1) => {
+                    limit.get_or_insert(request.limit);
                     let task = tasks.spawn(request.read(pool.clone()));
                     pending.insert(task.id(), completion);
                 }
@@ -249,8 +255,9 @@ unsafe fn submit(
                 settings: unsafe { transport_settings(settings)? },
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
+                limit: if connections == 0 { 25 } else { connections },
             };
-            Ok((session.metadata_sender(connections)?, request))
+            Ok((session.metadata_sender()?, request))
         };
         match prepare() {
             Err(e) => completion.finish(Err(e)),
@@ -412,6 +419,7 @@ mod tests {
                 settings: TransportSettings::default(),
                 key: "invalid".into(),
                 interrupt: session.interrupt.subscribe(),
+                limit: 1,
             };
             let completion = Completion {
                 done: Some(record),
@@ -420,12 +428,7 @@ mod tests {
             sender.send((request, completion)).unwrap();
         }
         drop(sender);
-        run(
-            session.runtime().unwrap(),
-            session.pool.clone(),
-            receiver,
-            1,
-        );
+        run(session.runtime().unwrap(), session.pool.clone(), receiver);
         let replies = rx.try_iter().collect::<Vec<_>>();
         assert_eq!(
             replies,
