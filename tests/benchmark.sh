@@ -104,6 +104,7 @@ fi
   --setenv NIX_REMOTE local --setenv NIX_CONF_DIR "$root/work/conf" \
   --setenv NIX_USER_CONF_FILES /dev/null \
   --setenv STRATA_BENCH_DELAY_MS "${STRATA_BENCH_DELAY_MS:-0}" \
+  --setenv STRATA_BENCH_BODY_MIB_S "${STRATA_BENCH_BODY_MIB_S:-0}" \
   --chdir "$root/work" -- "$tools/bin/python3" benchmark.py orchestrate \
   --root "$root" --runtime "$runtime" --plugin "$plugin/lib/strata/libstrata-nix.so" \
   --strata "$strata" --tools "$tools" --source "$source" --output "$output" \

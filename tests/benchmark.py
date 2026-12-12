@@ -222,7 +222,17 @@ class RegistryReader(http.server.BaseHTTPRequestHandler):
             headers_sent = time.monotonic_ns()
             response_started = True
             if not no_body:
-                for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                # Apply the same large-body pacing to both read routes.
+                rate = float(os.environ.get("STRATA_BENCH_BODY_MIB_S", "0")) * 1024**2
+                if length is None or length < 1024**2:
+                    rate = 0
+                chunk_size = 64 * 1024 if rate else 1024 * 1024
+                body_start = time.monotonic()
+                for chunk in iter(lambda: response.read(chunk_size), b""):
+                    if rate:
+                        remaining = (count + len(chunk)) / rate - (time.monotonic() - body_start)
+                        if remaining > 0:
+                            time.sleep(remaining)
                     if chunked:
                         self.wfile.write((format(len(chunk), "x") + "\r\n").encode("ascii"))
                     self.wfile.write(chunk)
@@ -333,6 +343,7 @@ def orchestrate(args):
         "inputs_manifest_sha256": digest(work / "inputs.json"),
         "package_attribute": json.loads((work / "inputs.json").read_text())["package"],
         "stage_oci": args.stage == "1",
+        "body_mib_s": float(os.environ.get("STRATA_BENCH_BODY_MIB_S", "0")),
         "fixed_delay_ms": float(os.environ.get("STRATA_BENCH_DELAY_MS", "0")),
         "base_commit": (work / "base-commit").read_text().strip(),
         "candidate_diff_sha256": digest(work / "candidate.diff"),
@@ -346,7 +357,7 @@ def orchestrate(args):
         "limits": ["Cold means fresh Nix store/cache with identical runtime seeds; shared runtime dependencies are preseeded. Kernel page caches are not dropped.",
                    "Response body bytes exclude HTTP headers, requests, TCP and TLS overhead.",
                    "GNU time Linux maximum RSS includes waited children, not concurrent process-tree RSS sum.",
-                   "Loopback replay excludes WAN latency, TLS, authentication, CDN behavior and remote server costs.",
+                   "Per-request delay and large-response pacing are synthetic. Loopback excludes TLS, authentication, CDN behavior and real network costs.",
                    "OCI source artifacts use NAR identity; signed binary caches use native Nix signature admission.",
                    "Warm rows reuse each trial store and native Nix caches; separate CLI processes are timed."],
     }

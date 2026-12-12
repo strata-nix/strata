@@ -21,7 +21,7 @@ import time
 
 BASELINE = "d82187591fb794f808a0a0e291cacae142e2e5d1"
 CANDIDATE = "c453ded7d1e5a6cbdee2fd860cc31f5b138f0be1"
-PHASES = (("baseline", BASELINE, 0), ("bounded-pipe", CANDIDATE, 0))
+PHASES = (("baseline", BASELINE, 12), ("bounded-pipe", CANDIDATE, 12))
 TRIALS = 10
 ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
@@ -263,7 +263,7 @@ def main():
         for _, commit, _ in PHASES:
             assert "STRATA_BENCH_STAGE" not in read_command("git", "show", commit + ":plugin/strata.cc")
         status["trials_per_route"] = TRIALS
-        status["workload"] = "gitMinimal package-closure (original request meter)"
+        status["workload"] = "cmake package-closure (12 ms request delay; 32 MiB/s per large response)"
         shared_signing = owned / "shared-signing"
         shared_signing.mkdir(mode=0o700)
         phase_contracts, comparison = {}, {}
@@ -279,7 +279,7 @@ def main():
             command(["nix", "build", "--impure", "--no-update-lock-file", "--max-jobs", "1", "--cores", "2",
                      "--out-link", str(owned / (label + "-inputs")), "--print-out-paths",
                      "--file", str(harness / "benchmark-inputs.nix"), "--argstr", "repo", str(repo),
-                     "--argstr", "variant", variant, "--argstr", "package", "gitMinimal", "manifest"],
+                     "--argstr", "variant", variant, "--argstr", "package", "cmake", "manifest"],
                     runner_temp, output=manifest_output, seconds=2700)
             manifest = Path(manifest_output.read_text().strip())
             inputs = json.loads(manifest.read_text())
@@ -317,11 +317,12 @@ def main():
             phase_results = results / label
             phase_results.mkdir()
             env = dict(os.environ, TMPDIR=str(owned), STRATA_BENCH_ROOT=str(phase_root),
-                       STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal",
+                       STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="cmake",
                        STRATA_BENCH_SIGNING_KEY_DIR=str(shared_signing), STRATA_BENCH_WORKLOAD="package-closure")
             env.pop("STRATA_BENCH_STAGE", None)
             print(f"Build and input preparation took {time.monotonic() - prepare_started:.1f}s; starting fixture setup and samples.", flush=True)
             env["STRATA_BENCH_DELAY_MS"] = str(delay)
+            env["STRATA_BENCH_BODY_MIB_S"] = "32"
             try:
                 command(["bash", str(harness / "benchmark.sh"), variant, str(TRIALS)], runner_temp, seconds=1500, env=env)
             finally:
@@ -342,6 +343,7 @@ def main():
             assert collections.Counter((row["workload"], row["route"], row["temperature"]) for row in rows) == expected_counts
             assert metadata["compression"] == "zstd"
             assert not metadata["stage_oci"] and metadata["fixed_delay_ms"] == delay
+            assert metadata["package_attribute"] == "cmake" and metadata["body_mib_s"] == 32
             assert metadata["nix_version"] == "nix (Nix) 2.36.0"
             (phase_results / "cold-summary.json").write_text(json.dumps(cold_summary(metadata, rows), indent=2) + "\n")
             phase_contracts[label] = validate_phase(rows)
