@@ -37,9 +37,8 @@ env["NIX_CONFIG"] = ("experimental-features = nix-command flakes\nbuild-users-gr
                      "\nnetrc-file = " + str(netrc) + "\n")
 
 
-def run(*command, input_text=None, extra_env=None):
-    current = env | (extra_env or {})
-    result = subprocess.run(command, env=current, input=input_text, text=True, capture_output=True)
+def run(*command, input_text=None):
+    result = subprocess.run(command, env=env, input=input_text, text=True, capture_output=True)
     record = {"command": list(command), "stdout": result.stdout, "stderr": result.stderr, "returncode": result.returncode}
     receipts.append(record)
     if input_text and input_text.strip() in result.stdout + result.stderr:
@@ -51,6 +50,11 @@ def run(*command, input_text=None, extra_env=None):
 
 def store(name):
     return "local?root=" + str(root / (name + "-store"))
+
+
+def admit_signed(repository, consumer, output):
+    run("nix", "copy", "--from", repository, "--to", consumer, output)
+    run("nix", "store", "verify", "--store", consumer, "--sigs-needed", "1", output)
 
 
 registry = None
@@ -116,8 +120,8 @@ auth:
     producer = store("producer")
     # The flake builds this ordinary input-addressed fixture on the selected native platform.
     # Only the producer is seeded; fresh consumers still require native signatures.
-    run("nix", "copy", "--no-check-sigs", "--to", producer, str(fixture))
     output = str(fixture)
+    run("nix", "copy", "--no-check-sigs", "--to", producer, output)
     secret, public = root / "signing-secret", root / "signing-public"
     run("nix-store", "--generate-binary-cache-key", "strata-portable", str(secret), str(public))
     run("nix", "store", "sign", "--store", producer, "--key-file", str(secret), output)
@@ -144,8 +148,7 @@ auth:
     assert all(not line.startswith(("FileSize:", "FileHash:", "References:")) for line in imported)
     assert [line for line in imported if line.startswith("Sig:")] == [
         line for line in info_lines if line.startswith("Sig:")]
-    run("nix", "copy", "--from", import_uri, "--to", store("import"), output)
-    run("nix", "store", "verify", "--store", store("import"), "--sigs-needed", "1", output)
+    admit_signed(import_uri, store("import"), output)
     consumers = []
     direct = endpoint + "/native-zstd"
     run("nix", "copy", "--from", producer, "--to", direct, output)
@@ -176,8 +179,7 @@ auth:
             for field in ("narHash", "narSize", "references", "signatures", "ca", "deriver"):
                 assert before[field] == after[field], field
             consumer = store("consumer-" + kind + "-" + codec)
-            run("nix", "copy", "--from", repository, "--to", consumer, output)
-            run("nix", "store", "verify", "--store", consumer, "--sigs-needed", "1", output)
+            admit_signed(repository, consumer, output)
             consumers.append(consumer)
         receipts.append({"package_codec": {"conventional_input": codec, "new_oci_output": "zstd",
                          "native_transcoding": True, "checked_import": True,

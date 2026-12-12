@@ -8,43 +8,39 @@
 let
   inherit (config) packages checks;
   paths = builtins.map toString;
+  variants = [
+    "upstream"
+    "determinate"
+  ];
 in
 {
   testTransportAliases = {
     expr = paths [
       packages.default
-      packages.strata
       checks.transport
     ];
     expected = paths [
       packages.strata
       packages.strata
-      packages.strata
     ];
   };
   testNativeSdkWiring = {
-    expr =
-      builtins.map
-        (variant: {
-          package = toString packages."nix-${variant}";
-          pluginSdk = toString packages."plugin-${variant}".nix;
-          check = toString checks."plugin-${variant}";
-        })
-        [
-          "upstream"
-          "determinate"
-        ];
-    expected =
-      builtins.map
-        (variant: {
-          package = toString inputs."nix-${variant}".packages.${system}.nix;
-          pluginSdk = toString inputs."nix-${variant}".packages.${system}.nix;
-          check = toString packages."plugin-${variant}";
-        })
-        [
-          "upstream"
-          "determinate"
-        ];
+    expr = map (variant: {
+      package = toString packages."nix-${variant}";
+      pluginSdk = toString packages."plugin-${variant}".nix;
+      check = toString checks."plugin-${variant}";
+    }) variants;
+    expected = map (
+      variant:
+      let
+        sdk = toString inputs."nix-${variant}".packages.${system}.nix;
+      in
+      {
+        package = sdk;
+        pluginSdk = sdk;
+        check = toString packages."plugin-${variant}";
+      }
+    ) variants;
   };
   testChecksRemainExposed = {
     expr = builtins.attrNames checks;
@@ -83,7 +79,9 @@ in
     );
   };
   testPortableChecksIncludeMeter = {
-    expr = pkgs.lib.hasInfix ''"$python" -B tests/benchmark_meter_test.py'' (builtins.readFile ./portable.sh);
+    expr = pkgs.lib.hasInfix ''"$python" -B tests/benchmark_meter_test.py'' (
+      builtins.readFile ./portable.sh
+    );
     expected = true;
   };
   testAllWorkflowsAreLinted = {

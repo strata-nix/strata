@@ -20,8 +20,8 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(*arguments, env=None):
-    result = subprocess.run(arguments, env=env, text=True, capture_output=True)
+def run(*arguments):
+    result = subprocess.run(arguments, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(json.dumps({"command": arguments, "stdout": result.stdout, "stderr": result.stderr}))
     return result.stdout.strip()
@@ -119,6 +119,7 @@ def main(args):
     (source / "message").write_text("Strata ordinary authenticated registry qualification.\n")
     with (root / "expected.nar").open("wb") as output:
         subprocess.run(["nix-store", "--dump", str(source)], stdout=output, check=True)
+    source_digest = digest(root / "expected.nar")
     expression = ('let tools = builtins.storePath ' + json.dumps(args.tools) + '; in builtins.derivation { '
                   'name = "strata-registry-input-addressed"; system = builtins.currentSystem; '
                   'builder = tools + "/bin/bash"; args = [ "-c" "printf registry-fixture > $out" ]; }')
@@ -143,6 +144,7 @@ def main(args):
     tls_ca, tls_cert, tls_key = private_tls(root, args.openssl)
     os.environ["NIX_CONFIG"] += f"ssl-cert-file = {tls_ca}\nconnect-timeout = 5\nstalled-download-timeout = 15\n"
     assert run("nix", "config", "show", "ssl-cert-file") == str(tls_ca)
+    consumer_config = os.environ["NIX_CONFIG"] + "trusted-public-keys = " + (root / "signing-public").read_text().strip() + "\n"
     tls_client = ssl.create_default_context(cafile=str(tls_ca))
     tls_server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls_server.load_cert_chain(tls_cert, tls_key)
@@ -185,7 +187,7 @@ def main(args):
                 reference = run("strata", "source", "publish", "--to", uri + "-source:fixture", str(source))
                 with (root / (mode + ".nar")).open("wb") as output:
                     subprocess.run(["strata", "source", "fetch", reference], stdout=output, check=True)
-                assert digest(root / (mode + ".nar")) == digest(root / "expected.nar")
+                assert digest(root / (mode + ".nar")) == source_digest
                 run("nix", "copy", "--to", uri + "-cache", path)
                 remote = json.loads(run("nix", "path-info", "--store", uri + "-cache", "--json", "--json-format", "1", path))[path]
                 for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
@@ -204,7 +206,6 @@ def main(args):
                 run("nix", "copy", "--no-check-sigs", "--to", "local?root=" + str(consumer / "store"),
                     args.runtime, args.plugin, args.strata, args.tools)
                 assert not (consumer / "store" / path.lstrip("/")).exists()
-                consumer_config = os.environ["NIX_CONFIG"] + "trusted-public-keys = " + (root / "signing-public").read_text().strip() + "\n"
                 sandbox = [args.tools + "/bin/bwrap", "--die-with-parent", "--unshare-user", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                            "--bind", str(root), str(root), "--bind", str(consumer / "store/nix/store"), "/nix/store",
                            "--bind", str(consumer / "store/nix/var/nix"), "/nix/var/nix", "--clearenv",
@@ -214,7 +215,7 @@ def main(args):
                            "--setenv", "PATH", os.environ["PATH"], "--"]
                 run(*sandbox, "nix", "copy", "--from", uri + "-cache", path)
                 run(*sandbox, "nix", "store", "verify", "--sigs-needed", "1", path)
-                rows.append({"mechanism": mode, "source_reference": reference, "source_nar_sha256": digest(root / "expected.nar"),
+                rows.append({"mechanism": mode, "source_reference": reference, "source_nar_sha256": source_digest,
                              "cache_path": path, "cache_metadata": remote, "input_addressed_signed_fixture": True, "fresh_consumer_absent_initially": True,
                              "native_content_signature_verify": "PASS", "native_metadata_cache": metadata_cache})
         finally:
@@ -225,7 +226,6 @@ def main(args):
             token_log.close()
             server.shutdown()
             server.server_close()
-    assert fixture["grants"]
     assert any("push" in scope for scopes in fixture["grants"] for scope in scopes)
     assert any("pull" in scope for scopes in fixture["grants"] for scope in scopes)
     receipt = {"result": "PASS", "variant": args.variant, "nix_version": run("nix", "--version"),

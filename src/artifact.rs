@@ -169,31 +169,41 @@ mod tests {
         descriptor.digest = "sha512:unsupported".into();
         assert!(validate_descriptor(&descriptor, false).is_err());
     }
+
+    fn check_embedded_roundtrip(
+        kind: &str,
+        config_type: &str,
+        config_bytes: &[u8],
+        layer_type: &str,
+        payload: &[u8],
+    ) -> (Vec<u8>, String) {
+        let config = config_descriptor(config_type, config_bytes).unwrap();
+        assert_eq!(config.size, config_bytes.len() as i64);
+        assert_eq!(config.digest, digest(config_bytes));
+        let layer = config_descriptor(layer_type, payload).unwrap();
+        let (bytes, id) =
+            encode_manifest(kind, config.clone(), layer.clone(), config_bytes).unwrap();
+        assert_eq!(id, digest(&bytes));
+        let (manifest, actual, data) =
+            decode_manifest(&bytes, &id, Some(&id), kind, &[config_type], &[layer_type]).unwrap();
+        assert_eq!(actual, id);
+        assert_eq!(manifest.config.digest, config.digest);
+        assert_eq!(manifest.config.size, config.size);
+        assert_eq!(manifest.layers[0].digest, layer.digest);
+        assert_eq!(manifest.layers[0].size, layer.size);
+        assert_eq!(
+            verify_embedded_config(&manifest.config, data.as_deref().unwrap())
+                .unwrap()
+                .as_slice(),
+            config_bytes
+        );
+        (bytes, id)
+    }
+
     #[test]
     fn source_and_cache_manifest_roundtrip() {
         for (kind, config_type) in [(SOURCE, SOURCE_CONFIG_V2), (CACHE, NARINFO)] {
-            let config_bytes = b"metadata";
-            let config = config_descriptor(config_type, config_bytes).unwrap();
-            assert_eq!(config.size, config_bytes.len() as i64);
-            assert_eq!(config.digest, digest(config_bytes));
-            let layer = config_descriptor(NAR, b"native NAR").unwrap();
-
-            let (bytes, id) =
-                encode_manifest(kind, config.clone(), layer.clone(), config_bytes).unwrap();
-            assert_eq!(id, digest(&bytes));
-            let (manifest, actual, data) =
-                decode_manifest(&bytes, &id, Some(&id), kind, &[config_type], &[NAR]).unwrap();
-            assert_eq!(actual, id);
-            assert_eq!(
-                verify_embedded_config(&manifest.config, data.as_deref().unwrap())
-                    .unwrap()
-                    .as_slice(),
-                config_bytes
-            );
-            assert_eq!(manifest.config.digest, config.digest);
-            assert_eq!(manifest.config.size, config.size);
-            assert_eq!(manifest.layers[0].digest, layer.digest);
-            assert_eq!(manifest.layers[0].size, layer.size);
+            check_embedded_roundtrip(kind, config_type, b"metadata", NAR, b"native NAR");
         }
     }
 
@@ -201,24 +211,12 @@ mod tests {
     fn cache_side_files_use_the_same_typed_manifest_checks() {
         let kind = "application/vnd.strata.cache-file.v1";
         let config_type = "application/vnd.strata.cache-file.config.v1+json";
-        let config_bytes = b"metadata";
-        let config = config_descriptor(config_type, config_bytes).unwrap();
-        let layer = config_descriptor("application/json", b"native listing").unwrap();
-        let (bytes, id) = encode_manifest(kind, config, layer, config_bytes).unwrap();
-        let (manifest, _, data) = decode_manifest(
-            &bytes,
-            &id,
-            Some(&id),
+        let (bytes, id) = check_embedded_roundtrip(
             kind,
-            &[config_type],
-            &["application/json"],
-        )
-        .unwrap();
-        assert_eq!(
-            verify_embedded_config(&manifest.config, data.as_deref().unwrap())
-                .unwrap()
-                .as_slice(),
-            config_bytes
+            config_type,
+            b"metadata",
+            "application/json",
+            b"native listing",
         );
         assert!(decode_manifest(&bytes, &id, Some(&id), CACHE, &[NARINFO], &[NAR]).is_err());
         assert!(
@@ -304,16 +302,6 @@ mod tests {
     fn embedded_native_metadata_is_byte_preserving() {
         let config =
             b"References: a b\nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:example\n";
-        let c = config_descriptor(NARINFO, config).unwrap();
-        let n = config_descriptor(NAR, b"native NAR").unwrap();
-        let (bytes, id) = encode_manifest(CACHE, c, n, config).unwrap();
-        let (m, _, data) =
-            decode_manifest(&bytes, &id, Some(&id), CACHE, &[NARINFO], &[NAR]).unwrap();
-        assert_eq!(
-            verify_embedded_config(&m.config, data.as_deref().unwrap())
-                .unwrap()
-                .as_slice(),
-            config
-        );
+        check_embedded_roundtrip(CACHE, NARINFO, config, NAR, b"native NAR");
     }
 }

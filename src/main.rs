@@ -778,55 +778,16 @@ mod tests {
     #[test]
     fn command_parse_and_help() {
         use clap::error::ErrorKind;
-        assert_eq!(
-            Cli::try_parse_from(["strata", "--help"])
-                .err()
-                .unwrap()
-                .kind(),
-            ErrorKind::DisplayHelp
-        );
-        assert_eq!(
-            Cli::try_parse_from(["strata", "--version"])
-                .err()
-                .unwrap()
-                .kind(),
-            ErrorKind::DisplayVersion
-        );
-        assert!(
-            Cli::try_parse_from([
-                "strata",
-                "source",
-                "publish",
-                "--to",
-                "oci://example.com/tree:tag",
-                "."
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "strata",
-                "flake",
-                "publish",
-                "--to",
-                "oci://example.com/tree:tag"
-            ])
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "strata",
-                "registry",
-                "login",
-                "example.com",
-                "--netrc-file",
-                "/private/netrc",
-                "--username",
-                "user",
-                "--password-stdin"
-            ])
-            .is_ok()
-        );
+        for (flag, expected) in [
+            ("--help", ErrorKind::DisplayHelp),
+            ("--version", ErrorKind::DisplayVersion),
+        ] {
+            let error = Cli::try_parse_from(["strata", flag]).err().unwrap();
+            assert_eq!(error.kind(), expected, "{flag}");
+        }
+        let target = "oci://example.com/tree:tag";
+        Cli::try_parse_from(["strata", "source", "publish", "--to", target, "."]).unwrap();
+        Cli::try_parse_from(["strata", "flake", "publish", "--to", target]).unwrap();
         assert!(
             Cli::try_parse_from([
                 "strata",
@@ -851,28 +812,19 @@ mod tests {
     }
     #[test]
     fn noninteractive_login_requires_explicit_input() {
-        let cli = Cli::try_parse_from([
+        let login = [
             "strata",
             "registry",
             "login",
             "example.com",
             "--netrc-file",
             "/private/netrc",
-        ])
-        .unwrap();
+        ];
+        let cli = Cli::try_parse_from(login).unwrap();
         assert!(validate_login_input(&cli.command, false).is_err());
-        let cli = Cli::try_parse_from([
-            "strata",
-            "registry",
-            "login",
-            "example.com",
-            "--netrc-file",
-            "/private/netrc",
-            "--username",
-            "user",
-            "--password-stdin",
-        ])
-        .unwrap();
+
+        let credentials = ["--username", "user", "--password-stdin"];
+        let cli = Cli::try_parse_from(login.into_iter().chain(credentials)).unwrap();
         validate_login_input(&cli.command, false).unwrap();
     }
     #[test]
