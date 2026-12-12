@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 mod artifact;
 mod cache_files;
 mod cache_objects;
+mod interrupt;
 mod metadata;
 mod streaming;
 mod transport;
@@ -256,6 +257,7 @@ impl Registry {
         self.transport.pull_blob(&self.reference, d).await
     }
     async fn upload_blob(&self, file: File, descriptor: &OciDescriptor) -> Result<()> {
+        interrupt::check()?;
         self.transport
             .upload_blob(&self.reference, file, descriptor)
             .await
@@ -291,6 +293,7 @@ impl Registry {
                 .push_blob(&self.reference, config, &c.digest)
                 .await?;
         }
+        interrupt::check()?;
         self.transport
             .push_manifest_raw(&self.reference, bytes)
             .await?;
@@ -498,7 +501,7 @@ pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result
         .and_then(|v| v.as_u64())
         .context("missing source narSize")?;
     let (raw, identity) = if compression == Compression::None {
-        let identity = file_identity(&mut encoded)?;
+        let identity = interrupt::identity(&mut encoded)?;
         (encoded, identity)
     } else {
         decode_source(&mut encoded, compression, expected_size)?
@@ -1043,6 +1046,29 @@ pub unsafe extern "C" fn strata_source_get_fd(
     resolved: *mut *mut c_char,
     error: *mut *mut c_char,
 ) -> c_int {
+    unsafe {
+        strata_session_source_get_fd(
+            &CacheReadSession::default(),
+            reference,
+            settings,
+            fd,
+            resolved,
+            error,
+        )
+    }
+}
+
+/// # Safety
+/// Session and all borrowed inputs and outputs must live through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_session_source_get_fd(
+    session: *const CacheReadSession,
+    reference: *const c_char,
+    settings: *const StrataTransportSettings,
+    fd: *mut c_int,
+    resolved: *mut *mut c_char,
+    error: *mut *mut c_char,
+) -> c_int {
     if !fd.is_null() {
         unsafe {
             *fd = -1;
@@ -1058,10 +1084,10 @@ pub unsafe extern "C" fn strata_source_get_fd(
             !fd.is_null() && !resolved.is_null(),
             "missing source output"
         );
-        let (file, id) = runtime()?
-            .block_on(source_get(unsafe { input(reference)? }, &unsafe {
-                transport_settings(settings)?
-            }))?;
+        let session = unsafe { session.as_ref() }.context("null source session")?;
+        let (file, id) = session.run_sync(source_get(unsafe { input(reference)? }, &unsafe {
+            transport_settings(settings)?
+        }))?;
         // source_get returns the private tempfile at offset zero, only after
         // every existing transport, decoded identity and size check succeeds.
         unsafe {
@@ -1076,6 +1102,7 @@ pub unsafe extern "C" fn strata_source_get_fd(
 pub struct CacheReadSession {
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,
+    interrupted: Option<extern "C" fn() -> c_int>,
     pool: Arc<ReadPool>,
     runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
 }
@@ -1094,7 +1121,17 @@ impl CacheReadSession {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
-    Box::into_raw(Box::new(CacheReadSession::default()))
+    strata_native_session_new(None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn strata_native_session_new(
+    interrupted: Option<extern "C" fn() -> c_int>,
+) -> *mut CacheReadSession {
+    Box::into_raw(Box::new(CacheReadSession {
+        interrupted,
+        ..Default::default()
+    }))
 }
 
 /// # Safety
@@ -1121,7 +1158,7 @@ pub unsafe extern "C" fn strata_cache_read_session_get(
 ) -> c_int {
     ffi(error, || {
         let session = unsafe { session.as_ref() }.context("null read session")?;
-        let file = session.runtime()?.block_on(cache_get_read(
+        let file = session.run_sync(cache_get_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
@@ -1291,7 +1328,7 @@ pub unsafe extern "C" fn strata_cache_read_session_has(
     let mut exists = false;
     let result = ffi(error, || {
         let session = unsafe { session.as_ref() }.context("null read session")?;
-        exists = session.runtime()?.block_on(cache_has_read(
+        exists = session.run_sync(cache_has_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
@@ -1386,6 +1423,33 @@ pub unsafe extern "C" fn strata_cache_put(
     size_hint: usize,
     error: *mut *mut c_char,
 ) -> c_int {
+    unsafe {
+        strata_session_cache_put(
+            &CacheReadSession::default(),
+            repository,
+            settings,
+            key,
+            source,
+            ctx,
+            size_hint,
+            error,
+        )
+    }
+}
+
+/// # Safety
+/// Session and all borrowed inputs and outputs must live through this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_session_cache_put(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    source: Option<ReadSource>,
+    ctx: *mut c_void,
+    size_hint: usize,
+    error: *mut *mut c_char,
+) -> c_int {
     ffi(error, || {
         let key = unsafe { input(key)? };
         let metadata = if let Some(kind) = cache_objects::kind(key) {
@@ -1401,7 +1465,8 @@ pub unsafe extern "C" fn strata_cache_put(
             true
         };
         let bytes = read_source(source, ctx, size_hint, metadata)?;
-        runtime()?.block_on(cache_put(
+        let session = unsafe { session.as_ref() }.context("null upload session")?;
+        session.run_sync(cache_put(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             key,

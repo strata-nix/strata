@@ -1,8 +1,7 @@
 //! Native binary-cache side files, carried unchanged in typed OCI artifacts.
 use crate::transport::ReadPool;
 use crate::{
-    ExistingCacheArtifact, Registry, TransportSettings, artifact, file_identity, read_metadata,
-    store_hash,
+    ExistingCacheArtifact, Registry, TransportSettings, artifact, read_metadata, store_hash,
 };
 use anyhow::{Context, Result, ensure};
 use oci_client::token_cache::RegistryOperation;
@@ -104,7 +103,7 @@ pub(crate) async fn put(
     kind: Kind,
     mut file: File,
 ) -> Result<()> {
-    let identity = file_identity(&mut file)?;
+    let identity = crate::interrupt::identity(&mut file)?;
     if kind.is_metadata() {
         crate::ensure_metadata_length(identity.size)?;
     }

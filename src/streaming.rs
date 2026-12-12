@@ -1,8 +1,11 @@
 //! Native NAR compression and decoded/encoded identity proof.
-use crate::artifact::Compression;
+use crate::{
+    artifact::Compression,
+    interrupt::{Reader, identity},
+};
 use anyhow::{Result, ensure};
 use oci_client::manifest::OciDescriptor;
-use oci_transport::{FileIdentity, copy_identity, file_identity, reader_identity};
+use oci_transport::{FileIdentity, copy_identity, reader_identity};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -32,7 +35,7 @@ pub(crate) fn decode_source(
     let limit = expected_size
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("source narSize is too large"))?;
-    let identity = copy_identity(&mut decoder.by_ref().take(limit), &mut raw)?;
+    let identity = copy_identity(&mut Reader(decoder.by_ref().take(limit)), &mut raw)?;
     ensure!(
         identity.size == expected_size,
         "decoded source NAR size mismatch"
@@ -47,7 +50,7 @@ pub(crate) fn decode_source(
 }
 
 fn decoded_identity(file: &mut File, compression: Compression) -> Result<FileIdentity> {
-    reader_identity(&mut decoded_reader(file, compression)?)
+    reader_identity(&mut Reader(decoded_reader(file, compression)?))
 }
 pub(crate) fn encode(mut raw: File, compression: Compression) -> Result<File> {
     raw.seek(SeekFrom::Start(0))?;
@@ -96,7 +99,7 @@ pub(crate) struct NarProof {
 }
 impl NarProof {
     pub(crate) fn inspect(file: &mut File, compression: Compression) -> Result<Self> {
-        let encoded = file_identity(file)?;
+        let encoded = identity(file)?;
         let raw = if compression == Compression::None {
             encoded.clone()
         } else {
@@ -125,7 +128,7 @@ mod tests {
         for compression in [Compression::Zstd, Compression::Xz] {
             let mut raw = tempfile::tempfile().unwrap();
             raw.write_all(content).unwrap();
-            let expected = file_identity(&mut raw).unwrap();
+            let expected = crate::file_identity(&mut raw).unwrap();
             let mut encoded = encode(raw, compression).unwrap();
 
             for size in [expected.size - 1, expected.size + 1, u64::MAX] {

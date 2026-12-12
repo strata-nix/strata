@@ -54,6 +54,11 @@ struct NativeTransportSettings {
         fileTransferSettings.stalledDownloadTimeout.get()};
 };
 
+int interrupted() noexcept
+{
+    return getInterrupted() ? 1 : 0;
+}
+
 // C++ exceptions must never cross the Rust callback boundary.
 struct Transfer {
     Sink & sink;
@@ -63,6 +68,7 @@ struct Transfer {
     {
         auto & transfer = *static_cast<Transfer *>(context);
         try {
+            checkInterrupt();
             transfer.sink(std::string_view(reinterpret_cast<const char *>(bytes), length));
             return 0;
         } catch (...) {
@@ -89,6 +95,7 @@ struct Upload {
         auto & upload = *static_cast<Upload *>(context);
         *count = 0;
         try {
+            checkInterrupt();
             *count = upload.source.read(reinterpret_cast<char *>(bytes), capacity);
             return 0;
         } catch (EndOfFile &) {
@@ -253,11 +260,18 @@ struct OCIInputScheme final : InputScheme {
         char * digestRaw = nullptr;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        auto result = strata_source_get_fd(
+        // Nix may invoke a copied callback after unregistration. Keep only
+        // the Rust session alive in that copy, never a borrowed descriptor.
+        auto session = std::shared_ptr<strata_cache_read_session>(
+            strata_native_session_new(interrupted), strata_cache_read_session_free);
+        auto cancel = createInterruptCallback([session] { strata_cache_read_session_interrupt(session.get()); });
+        checkInterrupt();
+        auto result = strata_session_source_get_fd(session.get(),
             transportURL(validateURL(reference)).c_str(), &transport.value,
             &fdRaw, &digestRaw, &errorRaw);
         AutoCloseFD fd(fdRaw);
         RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
+        checkInterrupt();
         if (result != 0)
             throw Error("Strata OCI transfer failed: %s", error ? error.get() : "object unavailable");
         if (!digest)
@@ -336,7 +350,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
-        readSession{strata_cache_read_session_new(), strata_cache_read_session_free};
+        readSession{strata_native_session_new(interrupted), strata_cache_read_session_free};
     std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
@@ -405,13 +419,15 @@ struct OCIStore final : virtual BinaryCacheStore {
         Upload upload{source, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        auto result = strata_cache_put(
+        checkInterrupt();
+        auto result = strata_session_cache_put(readSession.get(),
             transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
             Upload::read, &upload, sizeHint, &errorRaw);
         RustString error(errorRaw, strata_free);
         if (upload.error)
             std::rethrow_exception(upload.error);
+        checkInterrupt();
         if (result != 0)
             throw Error("Strata OCI upload failed: %s", error ? error.get() : "unknown transport error");
     }
@@ -421,16 +437,12 @@ struct OCIStore final : virtual BinaryCacheStore {
             return true;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#if defined(__linux__) || defined(__APPLE__)
+        checkInterrupt();
         auto result = strata_cache_read_session_has(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(), &errorRaw);
-#else
-        auto result = strata_cache_has(
-            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, path.c_str(), &errorRaw);
-#endif
         RustString error(errorRaw, strata_free);
+        checkInterrupt();
         if (result == 0 || result == 1)
             return result == 0;
         throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
@@ -641,20 +653,15 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#if defined(__linux__) || defined(__APPLE__)
+        checkInterrupt();
         auto result = strata_cache_read_session_get(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
             Transfer::write, &transfer, &errorRaw);
-#else
-        auto result = strata_cache_get(
-            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, path.c_str(),
-            Transfer::write, &transfer, &errorRaw);
-#endif
         RustString error(errorRaw, strata_free);
         if (transfer.error)
             std::rethrow_exception(transfer.error);
+        checkInterrupt();
         if (result == 1)
             throw NoSuchBinaryCacheFile("OCI cache has no '%s'", path);
         transfer.check(result, error.get());
