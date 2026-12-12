@@ -453,7 +453,7 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     StorePaths topoSortPaths(const StorePathSet & paths) override
     {
-        if (paths.size() < 2 || NarInfoRead::delivering)
+        if (paths.size() < 2 || MetadataRead::delivering)
             return Store::topoSortPaths(paths);
 
         std::unordered_map<StorePath, std::variant<std::shared_ptr<const ValidPathInfo>, std::exception_ptr>> pathInfos;
