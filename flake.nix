@@ -18,8 +18,13 @@
 
   outputs =
     inputs@{ self, flake-parts, ... }:
+    let
+      modules = import ./nix/modules.nix self.packages;
+    in
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [ inputs.nix-unit.modules.flake.default ];
+      flake.nixosModules = modules.nixosModules;
+      flake.darwinModules = modules.darwinModules;
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -118,6 +123,8 @@
                 testTools ++ [ pkgs.time ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.bubblewrap;
             };
             inherit (checks) plugin-upstream plugin-determinate;
+            nix-plugin = packages.upstream;
+            determinate-plugin = packages.determinate;
             nix-upstream = inputs.nix-upstream.packages.${system}.nix;
             nix-determinate = inputs.nix-determinate.packages.${system}.nix;
           };

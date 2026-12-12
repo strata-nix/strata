@@ -111,3 +111,4 @@ in
     ];
   };
 }
+// import ./modules.nix { inherit pkgs self system; }

@@ -6,6 +6,19 @@ The prototype targets **Linux x86-64**, upstream **Nix 2.36.0** and **Determinat
 
 ## Build and configure
 
+With this checkout as a flake input named `strata`, import **one** module. This example assumes the NixOS host already uses upstream Nix 2.36.0.
+
+```nix
+# In nixpkgs.lib.nixosSystem, with strata in scope
+modules = [ ./configuration.nix strata.nixosModules.default ];
+```
+
+Use `darwinModules.default` for standard nix-darwin. Both defaults build against the host's `nix.package` (including its `dev` output). For Determinate Nix 3.24.5 on NixOS, use `nixosModules.determinate` with the host's Determinate package. Each module adds the CLI and appends to the native `plugin-files` list. Choose the matching variant explicitly. The modules leave Nix and registry policy alone.
+
+On Apple silicon with Determinate's nix-darwin module enabled, use `darwinModules.determinate`. It appends the pinned 3.24.5 plugin through `determinateNix.customSettings` in `/etc/nix/nix.custom.conf`. The installer manages Nix separately. Confirm the installed version before enabling or upgrading because evaluation cannot verify it.
+
+For manual use, `nix-plugin` and `determinate-plugin` alias the pinned plugins below, paired with `nix-upstream` and `nix-determinate` respectively.
+
 ```sh
 nix build .#strata .#plugin-upstream
 # Or: nix build .#strata .#plugin-determinate
