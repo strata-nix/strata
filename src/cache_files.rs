@@ -2,6 +2,19 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, path::Path};
 
+#[cfg(target_os = "linux")]
+fn retry_confined<T>(mut open: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
+    // openat2 can return EAGAIN when it cannot prove rooted resolution.
+    // Repeat the same confined open a bounded number of times, never weaken it.
+    for _ in 0..3 {
+        match open() {
+            Err(rustix::io::Errno::AGAIN) => continue,
+            result => return result,
+        }
+    }
+    open()
+}
+
 pub(crate) struct CacheFiles {
     root: File,
     canonical_root: std::path::PathBuf,
@@ -35,13 +48,15 @@ impl CacheFiles {
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
-            match openat2(
-                &self.root,
-                path,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
-            ) {
+            match retry_confined(|| {
+                openat2(
+                    &self.root,
+                    path,
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+                )
+            }) {
                 Ok(fd) => return regular(File::from(fd)),
                 Err(rustix::io::Errno::XDEV) => {
                     // Absolute links can be legitimate when their resolved file
@@ -51,13 +66,15 @@ impl CacheFiles {
                     let relative = target
                         .strip_prefix(&self.canonical_root)
                         .context("cache symlink escapes root")?;
-                    let fd = openat2(
-                        &self.root,
-                        relative,
-                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                        Mode::empty(),
-                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-                    )?;
+                    let fd = retry_confined(|| {
+                        openat2(
+                            &self.root,
+                            relative,
+                            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                            Mode::empty(),
+                            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                        )
+                    })?;
                     return regular(File::from(fd));
                 }
                 Err(error) => return Err(error).context("opening confined cache file"),
@@ -96,6 +113,28 @@ fn regular(file: File) -> Result<File> {
 mod tests {
     use super::*;
     use std::{io::Read, os::unix::fs::symlink};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confined_open_retries_only_temporary_resolution_failures() {
+        use rustix::io::Errno;
+
+        let mut results = [Err(Errno::AGAIN), Err(Errno::AGAIN), Ok(42)].into_iter();
+        assert_eq!(retry_confined(|| results.next().unwrap()), Ok(42));
+        let mut attempts = 0;
+        assert_eq!(
+            retry_confined::<()>(|| {
+                attempts += 1;
+                Err(Errno::AGAIN)
+            }),
+            Err(Errno::AGAIN),
+        );
+        assert_eq!(attempts, 4);
+
+        let mut results = [Err(Errno::XDEV), Ok(42)].into_iter();
+        assert_eq!(retry_confined(|| results.next().unwrap()), Err(Errno::XDEV));
+        assert_eq!(results.next(), Some(Ok(42)));
+    }
+
     #[test]
     fn ordinary_files_and_relative_in_root_links_are_supported() {
         let root = tempfile::tempdir().unwrap();
