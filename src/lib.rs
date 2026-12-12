@@ -13,6 +13,8 @@ pub use oci_transport::{FileIdentity, file_identity};
 use oci_transport::{Transport, spool};
 use streaming::{NarProof, decode_source, encode, package_zstd};
 use transport::ReadPool;
+mod nar;
+mod narinfo_syntax;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
 use oci_client::{
@@ -854,7 +856,19 @@ pub async fn publish_cache(
             "NAR URL must be a relative cache file"
         );
         let path = nar_path.to_owned();
-        let proof = NarProof::inspect(&mut files.open(&path)?, compression)?;
+        narinfo_syntax::validate(&text)?;
+        let mut file = files.open(&path)?;
+        let encoded = file_identity(&mut file)?;
+        let raw = oci_transport::inspect_identity(
+            &mut streaming::decoded_reader(&mut file, compression)?,
+            nar::validate,
+        )
+        .context("invalid cache NAR")?;
+        let proof = NarProof {
+            encoded,
+            raw,
+            compression,
+        };
         validate_cache_fields(&text, &proof)?;
         let basename = f
             .get("StorePath")
@@ -2221,11 +2235,11 @@ mod tests {
             for (with_file_hash, with_file_size) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let raw = spool(&mut b"ordinary package NAR payload".as_slice()).unwrap();
+                let raw = spool(&mut nar::regular_file().as_slice()).unwrap();
                 let mut input = encode(raw, compression).unwrap();
                 let original = NarProof::inspect(&mut input, compression).unwrap();
                 let mut text = format!(
-                    "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: {}\nNarHash: {}\nNarSize: {}\nReferences: \nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:test\nProvenance: example\n",
+                    "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: {}\nNarHash: {}\nNarSize: {}\nReferences: \nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{}\n",
                     match compression {
                         Compression::None => "none",
                         Compression::Xz => "xz",
@@ -2233,6 +2247,7 @@ mod tests {
                     },
                     original.raw.sri(),
                     original.raw.size,
+                    nix_base32(&original.raw.hash),
                 );
                 if with_file_hash {
                     text.push_str(&format!("FileHash: {}\n", original.encoded.sri()));
@@ -2240,6 +2255,15 @@ mod tests {
                 if with_file_size {
                     text.push_str(&format!("FileSize: {}\n", original.encoded.size));
                 }
+                narinfo_syntax::validate(&text).unwrap();
+                assert_eq!(
+                    oci_transport::inspect_identity(
+                        &mut streaming::decoded_reader(&mut input, compression).unwrap(),
+                        nar::validate
+                    )
+                    .unwrap(),
+                    original.raw
+                );
                 validate_cache_fields(&text, &original).unwrap();
                 let (mut output, proof) = package_zstd(input, original.clone()).unwrap();
                 assert_eq!(proof.raw, original.raw);
@@ -2282,12 +2306,13 @@ mod tests {
     #[test]
     fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         let h = "00000000000000000000000000000000";
-        let mut file = spool(&mut b"small native payload".as_slice()).unwrap();
+        let mut file = spool(&mut nar::regular_file().as_slice()).unwrap();
         let proof = NarProof::inspect(&mut file, Compression::None).unwrap();
         let text = format!(
-            "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: none\nNarHash: {}\nNarSize: {}\nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:test\nProvenance: example\n",
+            "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: none\nNarHash: {}\nNarSize: {}\nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{}\n",
             proof.raw.sri(),
-            proof.raw.size
+            proof.raw.size,
+            nix_base32(&proof.raw.hash)
         );
         for optional in [
             String::new(),
@@ -2298,6 +2323,7 @@ mod tests {
             ),
         ] {
             let original = format!("{text}{optional}");
+            narinfo_syntax::validate(&original).unwrap();
             validate_cache_fields(&original, &proof).unwrap();
             let descriptor = proof.descriptor().unwrap();
             let rewritten = rewritten_metadata(&original, &descriptor);

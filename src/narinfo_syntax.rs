@@ -1,0 +1,226 @@
+//! Shared Deriver, Sig and CA syntax from the pinned native NarInfo readers.
+//! Signature trust and experimental feature availability remain native decisions.
+use anyhow::{Context, Result, bail, ensure};
+
+pub(crate) fn validate(text: &str) -> Result<()> {
+    ensure!(
+        text.ends_with('\n'),
+        "native narinfo requires a final newline"
+    );
+    ensure!(
+        !text.contains(['\0', '\r']),
+        "invalid native narinfo framing"
+    );
+    let fields = crate::fields(text)?;
+    if let Some(deriver) = fields.get("Deriver")
+        && *deriver != "unknown-deriver"
+    {
+        crate::native_store_path_hash(deriver).context("invalid native Deriver")?;
+    }
+    // fields() deliberately omits signatures because native metadata permits several.
+    for line in text.lines() {
+        if let Some(signature) = line.strip_prefix("Sig: ") {
+            let (name, bytes) = signature
+                .split_once(':')
+                .context("invalid native signature")?;
+            ensure!(
+                !name.is_empty() && base64_size(bytes)? > 0,
+                "invalid native signature"
+            );
+        }
+    }
+    for field in ["NarSize", "FileSize"] {
+        if let Some(size) = fields.get(field) {
+            ensure!(
+                !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()),
+                "invalid native {field}"
+            );
+        }
+    }
+    if let Some(value) = fields.get("Provenance") {
+        provenance(&serde_json::from_str(value)?).context("invalid native Provenance")?;
+    }
+    if let Some(ca) = fields.get("CA") {
+        content_address(ca)?;
+    }
+    Ok(())
+}
+
+// Determinate accepts unknown provenance types and interprets known ones
+// through the factories registered by its store, fetcher and evaluator.
+fn provenance(mut item: &serde_json::Value) -> Result<()> {
+    loop {
+        let string = |field: &str| item[field].as_str().context("expected string field");
+        match string("type")? {
+            "build" => {
+                crate::native_store_path_hash(string("drv")?)?;
+                string("output")?;
+                string("system")?;
+                ensure!(
+                    item["buildHost"].is_null() || item["buildHost"].is_string(),
+                    "invalid build host"
+                );
+                if !item["tags"].is_null() {
+                    for (key, value) in item["tags"].as_object().context("invalid tags")? {
+                        ensure!(
+                            key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                                && key
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c))
+                                && value.is_string(),
+                            "invalid build tag"
+                        );
+                    }
+                }
+            }
+            "copied" => {
+                string("from")?;
+            }
+            "subpath" => {
+                string("subpath")?;
+            }
+            "derivation" => {
+                item.get("meta").context("missing derivation metadata")?;
+            }
+            "flake" => {
+                string("flakeOutput")?;
+                ensure!(
+                    item.get("pure").is_none_or(|v| v.is_boolean()),
+                    "invalid flake purity"
+                );
+            }
+            "fetchurl" => {
+                string("url")?;
+                return Ok(());
+            }
+            "tree" => {
+                item.get("attrs").context("missing tree attributes")?;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        if item["next"].is_null() {
+            return Ok(());
+        }
+        item = &item["next"];
+    }
+}
+
+// Native base64 accepts missing padding and stops at the first '='. Signature
+// length and verification belong to Nix's configured trusted public keys.
+fn base64_size(value: &str) -> Result<usize> {
+    let encoded = value.split('=').next().unwrap_or_default();
+    ensure!(
+        encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b)),
+        "invalid native base64"
+    );
+    Ok(encoded.len() * 6 / 8)
+}
+
+fn content_address(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let rest = if let Some(rest) = value.strip_prefix("text:") {
+        rest
+    } else if let Some(rest) = value.strip_prefix("fixed:") {
+        rest.strip_prefix("r:")
+            .or_else(|| rest.strip_prefix("git:"))
+            .unwrap_or(rest)
+    } else {
+        bail!("invalid native content address method");
+    };
+    let (algorithm, encoded) = rest
+        .split_once(':')
+        .context("invalid native content address hash")?;
+    let bytes: usize = match algorithm {
+        "md5" => 16,
+        "sha1" => 20,
+        "sha256" | "blake3" => 32,
+        "sha512" => 64,
+        _ => bail!("invalid native content address hash algorithm"),
+    };
+    if encoded.len() == bytes * 2 {
+        ensure!(
+            encoded.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid native hexadecimal hash"
+        );
+    } else if encoded.len() == (bytes * 8).div_ceil(5) {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        ensure!(
+            encoded.bytes().all(|b| ALPHABET.contains(&b)),
+            "invalid native Nix32 hash"
+        );
+        let remainder = bytes * 8 % 5;
+        if remainder != 0 {
+            let first = ALPHABET
+                .iter()
+                .position(|b| *b == encoded.as_bytes()[0])
+                .unwrap();
+            ensure!(
+                first < 1 << remainder,
+                "native Nix32 hash exceeds hash size"
+            );
+        }
+    } else {
+        ensure!(
+            encoded.len() == bytes.div_ceil(3) * 4 && base64_size(encoded)? == bytes,
+            "invalid native content address hash length"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_optional_metadata_syntax() {
+        let path = "00000000000000000000000000000000-source.drv";
+        let hash = "0".repeat(52);
+        let text = format!(
+            "Deriver: {path}\nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{hash}\n"
+        );
+        validate(&text).unwrap();
+        validate("Deriver: unknown-deriver\nCA: \n").unwrap();
+        for invalid in [
+            "Provenance: {}\n",
+            "Deriver: missing\n",
+            "Sig: missing\n",
+            "Sig: :b25l\n",
+            "Sig: key:\n",
+            "CA: fixed:r:sha256:missing\n",
+            "Deriver: unknown-deriver",
+        ] {
+            assert!(validate(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn content_address_encodings_and_methods() {
+        for method in ["text", "fixed", "fixed:r", "fixed:git"] {
+            for (algorithm, bytes) in [
+                ("md5", 16usize),
+                ("sha1", 20),
+                ("sha256", 32),
+                ("sha512", 64),
+                ("blake3", 32),
+            ] {
+                for hash in [
+                    "0".repeat(bytes * 2),
+                    "0".repeat((bytes * 8).div_ceil(5)),
+                    {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        STANDARD.encode(vec![0; bytes])
+                    },
+                ] {
+                    content_address(&format!("{method}:{algorithm}:{hash}")).unwrap();
+                }
+            }
+        }
+        assert!(content_address(&format!("fixed:sha256:z{}", "0".repeat(51))).is_err());
+    }
+}

@@ -107,6 +107,38 @@ pub fn copy_identity(reader: &mut dyn Read, out: &mut impl Write) -> Result<File
         size,
     })
 }
+/// Hash exactly the bytes consumed by a streaming format check, including
+/// buffered reads. The check must consume a complete stream through EOF.
+pub fn inspect_identity(
+    reader: &mut dyn Read,
+    inspect: impl FnOnce(&mut dyn Read) -> Result<()>,
+) -> Result<FileIdentity> {
+    struct Inspect<'a> {
+        reader: &'a mut dyn Read,
+        hash: Sha256,
+        size: u64,
+    }
+    impl Read for Inspect<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.reader.read(bytes)?;
+            self.hash.update(&bytes[..count]);
+            self.size += count as u64;
+            Ok(count)
+        }
+    }
+    let mut input = Inspect {
+        reader,
+        hash: Sha256::new(),
+        size: 0,
+    };
+    inspect(&mut input)?;
+    ensure!(input.read(&mut [0])? == 0, "incomplete identity inspection");
+    Ok(FileIdentity {
+        hash: input.hash.finalize().into(),
+        size: input.size,
+    })
+}
+
 pub fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
     copy_identity(reader, &mut std::io::sink())
 }

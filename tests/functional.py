@@ -472,6 +472,19 @@ try:
             reject_import("different-name-cache", "cache closure is incomplete")
         finally:
             root_info.write_bytes(original_root)
+        # Optional metadata must be parseable before publishing any dependency.
+        for field, value, diagnostic in [
+            ("Deriver", "unfinished", "invalid native Deriver"),
+            ("Sig", "unsigned", "invalid native signature"),
+            ("CA", "fixed:r:sha256:unknown", "invalid native content address"),
+        ]:
+            root_info.write_bytes(b"".join(line for line in original_root.splitlines(keepends=True)
+                                           if not line.startswith((field + ": ").encode()))
+                                  + (field + ": " + value + "\n").encode())
+            try:
+                reject_import("unfinished-" + field.lower(), diagnostic)
+            finally:
+                root_info.write_bytes(original_root)
         # A truncated metadata export missing a required field is also rejected.
         root_info.write_bytes(b"".join(line for line in original_root.splitlines(keepends=True)
                                       if not line.startswith(b"StorePath: ")))
