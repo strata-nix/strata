@@ -298,7 +298,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
         readSession{strata_cache_read_session_new(), strata_cache_read_session_free};
 #endif
@@ -356,7 +356,7 @@ struct OCIStore final : virtual BinaryCacheStore {
             return true;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         auto result = strata_cache_read_session_has(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(), &errorRaw);
@@ -379,7 +379,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         auto result = strata_cache_read_session_get(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
