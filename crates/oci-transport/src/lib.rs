@@ -86,6 +86,25 @@ impl Transport {
             .await?)
     }
 
+    /// Fetch a known-size descriptor in memory, enforcing the caller's limit
+    /// before allocating and the exact descriptor length during the transfer.
+    pub async fn pull_blob_bytes(
+        &self,
+        reference: &Reference,
+        d: &OciDescriptor,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        crate::validate_descriptor(d, false)?;
+        let size = u64::try_from(d.size)?;
+        ensure!(size <= limit, "blob exceeds memory limit");
+        let mut output = streaming::ExpectedSizeWriter::new(Vec::new(), Some(size));
+        self.client
+            .pull_blob(reference, d.digest.as_str(), &mut output)
+            .await?;
+        ensure!(output.matches_declared_size(), "blob identity mismatch");
+        Ok(output.into_inner())
+    }
+
     pub async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
         crate::validate_descriptor(d, true)?;
         let output = tokio::fs::File::from_std(tempfile::tempfile()?);

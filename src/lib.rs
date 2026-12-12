@@ -382,12 +382,16 @@ fn hash_matches(value: &str, identity: &FileIdentity) -> bool {
         || value == identity.digest()
         || value == format!("sha256:{}", nix_base32(&identity.hash))
 }
-fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
+fn check_narinfo_path(f: &BTreeMap<&str, &str>, hash: &str) -> Result<()> {
     let path = f.get("StorePath").context("missing StorePath")?;
     ensure!(
         path.starts_with(&format!("/nix/store/{hash}-")) && !path[11..].contains('/'),
         "narinfo store path mismatch"
     );
+    Ok(())
+}
+fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
+    check_narinfo_path(f, hash)?;
     parse_nar_key(f.get("URL").context("missing NAR URL")?)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(
@@ -739,10 +743,7 @@ async fn cache_get_read(
     let hash = key
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
-    store_hash(hash)?;
-    let r = Registry::new_read(&format!("{repository}:{hash}"), settings, pool)?;
-    let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
-    ensure_metadata_size(&m.config)?;
+    let (r, m, data) = narinfo_manifest(repository, settings, hash, pool).await?;
     let mut config = r
         .config_blob(&m.config, data)
         .await
@@ -750,19 +751,40 @@ async fn cache_get_read(
     let text = read_metadata(config.try_clone()?)?;
     let f = fields(&text)?;
     let compression = check_narinfo(&f, hash)?;
-    ensure!(
-        compression == Compression::from_media_type(&m.layers[0].media_type)?,
-        "cache layer compression mismatch"
-    );
-    ensure!(
-        f.get("URL") == Some(&nar_key(&m.layers[0]).as_str()),
-        "NAR URL does not match OCI descriptor"
-    );
-    let descriptor = &m.layers[0];
-    validate_cache_descriptor(&f, descriptor)?;
+    check_narinfo_layer(&f, compression, &m.layers[0])?;
     config.seek(SeekFrom::Start(0))?;
     Ok(config)
 }
+
+async fn narinfo_manifest(
+    repository: &str,
+    settings: &TransportSettings,
+    hash: &str,
+    pool: Option<&ReadPool>,
+) -> Result<(Registry, OciImageManifest, Option<String>)> {
+    store_hash(hash)?;
+    let r = Registry::new_read(&format!("{repository}:{hash}"), settings, pool)?;
+    let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
+    ensure_metadata_size(&m.config)?;
+    Ok((r, m, data))
+}
+
+fn check_narinfo_layer(
+    f: &BTreeMap<&str, &str>,
+    compression: Compression,
+    descriptor: &OciDescriptor,
+) -> Result<()> {
+    ensure!(
+        compression == Compression::from_media_type(&descriptor.media_type)?,
+        "cache layer compression mismatch"
+    );
+    ensure!(
+        f.get("URL") == Some(&nar_key(descriptor).as_str()),
+        "NAR URL does not match OCI descriptor"
+    );
+    validate_cache_descriptor(f, descriptor)
+}
+
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 fn ensure_metadata_size(descriptor: &OciDescriptor) -> Result<()> {

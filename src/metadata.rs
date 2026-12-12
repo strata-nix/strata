@@ -65,11 +65,40 @@ impl Request {
             // A signal also reaches requests still queued at the time.
             // Closing the sender without a signal drains normally.
             Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
-            result = cache_get_read(&self.repository, &self.settings, &self.key, Some(&pool)) => {
-                read_metadata(result?)
-            }
+            result = callback_text(&self.repository, &self.settings, &self.key, &pool) => result,
         }
     }
+}
+
+async fn callback_text(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    pool: &ReadPool,
+) -> Result<String> {
+    let Some(hash) = key.strip_suffix(".narinfo") else {
+        // Realisations are separate cache-file artifacts.
+        return read_metadata(cache_get_read(repository, settings, key, Some(pool)).await?);
+    };
+    let (r, m, data) = narinfo_manifest(repository, settings, hash, Some(pool)).await?;
+    let bytes = match data {
+        Some(data) => artifact::verify_embedded_config(&m.config, &data),
+        None => {
+            r.transport
+                .pull_blob_bytes(&r.reference, &m.config, MAX_METADATA_BYTES)
+                .await
+        }
+    }
+    .context(ExistingCacheArtifact)?;
+    let text = String::from_utf8(bytes)?;
+
+    // Bind the OCI layer to this key. Nix's NarInfo parses the native hash,
+    // size, references, signatures and content address from the original text.
+    let f = fields(&text)?;
+    check_narinfo_path(&f, hash)?;
+    let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
+    check_narinfo_layer(&f, compression, &m.layers[0])?;
+    Ok(text)
 }
 
 type Job = (Request, Completion);
@@ -296,6 +325,58 @@ mod tests {
                 .into_owned()
         };
         let _ = sender.send((status, text));
+    }
+
+    #[test]
+    fn callback_preserves_verified_narinfo_inline_and_as_a_blob() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let layer = artifact::config_descriptor(NAR, b"payload").unwrap();
+        let text = format!(
+            "StorePath: /nix/store/{hash}-example\nURL: {}\nCompression: none\nFileSize: 7\nNarHash: {}\nNarSize: 7\nReferences: \n",
+            nar_key(&layer),
+            layer.digest
+        );
+        let config = artifact::config_descriptor(NARINFO, text.as_bytes()).unwrap();
+        let (inline, _) =
+            artifact::encode_manifest(CACHE, config.clone(), layer, text.as_bytes()).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&inline).unwrap();
+        manifest["config"].as_object_mut().unwrap().remove("data");
+        let legacy = serde_json::to_vec(&manifest).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repo = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+        let blob = text.clone().into_bytes();
+        let server = thread::spawn(move || {
+            let tag = format!("/v2/cache/manifests/{hash}");
+            for (path, body) in [
+                (tag.clone(), inline),
+                (tag, legacy),
+                (format!("/v2/cache/blobs/{}", config.digest), blob),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                for _ in lines.take_while(|line| !line.is_empty()) {}
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nDocker-Content-Digest: {}\r\nConnection: close\r\n\r\n", body.len(), digest(&body)).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let runtime = runtime().unwrap();
+        let pool = ReadPool::default();
+        for _ in 0..2 {
+            let result = runtime
+                .block_on(callback_text(
+                    &repo,
+                    &TransportSettings::default(),
+                    &format!("{hash}.narinfo"),
+                    &pool,
+                ))
+                .unwrap();
+            assert_eq!(result, text);
+        }
+        server.join().unwrap();
     }
 
     #[test]
