@@ -1,0 +1,213 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check the default benchmark input pin
+        run: |
+          nix eval --impure --json --file tests/benchmark-inputs.nix \
+            --argstr repo "$PWD" --argstr variant upstream --argstr package nodejs inputs.pin \
+            | jq -e '(.rev | type == "string") and (.narHash | startswith("sha256-"))'
+      - id: matrix
+        run: |
+          matrix=$(nix eval --json --no-update-lock-file .#githubActions.matrix)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+  checks:
+    needs: matrix
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      # The Git flake fetcher snapshots tracked files without .git, so the
+      # nix-unit sandbox can reopen self as an ordinary store-path flake.
+      - run: nix build --no-link --no-update-lock-file --print-build-logs ".#${{ matrix.attr }}"
+  functional:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      - name: Enable unprivileged test namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run isolated registry and Nix workflows
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: tests/functional.sh "${{ matrix.variant }}"
+      - name: Run disposable authenticated registry compatibility
+        env:
+          TMPDIR: ${{ runner.temp }}
+          STRATA_REGISTRY_ROOT: ${{ runner.temp }}
+          STRATA_VARIANT: ${{ matrix.variant }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          roots = list(Path(os.environ["RUNNER_TEMP"]).glob("strata-functional.*"))
+          assert len(roots) == 1
+          seed = roots[0] / "producer-store"
+          receipts = json.loads((roots[0] / "producer-work/receipts.json").read_text())
+          identities = [row for row in receipts if "plugin_sha256" in row]
+          assert len(identities) == 1
+          identity = identities[0]
+          runtime = Path(identity["nix_executable"]).parents[1]
+          plugin = Path(identity["plugin"]).parents[2]
+          strata = Path(identity["strata_executable"]).parents[1]
+          for path_key, hash_key in (("plugin", "plugin_sha256"), ("strata_executable", "strata_sha256")):
+              assert hashlib.sha256((seed / identity[path_key].lstrip("/")).read_bytes()).hexdigest() == identity[hash_key]
+          tool_paths = [path for path in (seed / "nix/store").glob("*-strata-test-tools") if (path / "bin/registry").exists()]
+          assert len(tool_paths) == 1
+          tools = Path("/nix/store") / tool_paths[0].name
+          inputs = {"variant": os.environ["STRATA_VARIANT"], "runtime": str(runtime), "plugin": str(plugin),
+                    "strata": str(strata), "tools": str(tools), "seed_root": str(seed)}
+          inputs_path = Path(os.environ["RUNNER_TEMP"]) / "registry-inputs.json"
+          inputs_path.write_text(json.dumps(inputs))
+          PYTHON
+          export STRATA_REGISTRY_INPUTS_JSON="$RUNNER_TEMP/registry-inputs.json"
+          export STRATA_REGISTRY_PRODUCER_STORE
+          STRATA_REGISTRY_PRODUCER_STORE=$(python3 -c 'import json,os; print(json.load(open(os.environ["STRATA_REGISTRY_INPUTS_JSON"]))["seed_root"])')
+          export STRATA_REGISTRY_BWRAP
+          STRATA_REGISTRY_BWRAP=$(python3 -c 'import json,os; x=json.load(open(os.environ["STRATA_REGISTRY_INPUTS_JSON"])); print(x["seed_root"]+x["tools"]+"/bin/bwrap")')
+          export STRATA_REGISTRY_OPENSSL
+          STRATA_REGISTRY_OPENSSL=$(command -v openssl)
+          tests/registry_compat.sh "${{ matrix.variant }}"
+      - name: Retain functional receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: functional-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/strata-functional.*/producer-work/receipts.json
+            ${{ runner.temp }}/strata-functional.*/consumer-work/receipts.json
+            ${{ runner.temp }}/strata-functional.*/*-work/registry.log
+            ${{ runner.temp }}/strata-functional.*/consumer-work/daemon.log
+            ${{ runner.temp }}/strata-functional.*/shared/handoff.json
+            ${{ runner.temp }}/strata-registry.*/work/receipts.json
+          if-no-files-found: warn
+          retention-days: 7
+  portable:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15]
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      - name: Run native source and signed cache smoke
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: tests/portable.sh "${{ matrix.variant }}"
+      - name: Retain portable receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: portable-${{ matrix.os }}-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/strata-portable.*/receipts.json
+            ${{ runner.temp }}/strata-portable.*/registry.log
+          if-no-files-found: warn
+          retention-days: 7
+  source-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+      - name: Exercise materialized OCI source CLI with native evaluator modes
+        env:
+          VARIANT: ${{ matrix.variant }}
+          TMPDIR: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps=$RUNNER_TEMP/integration-source-deps
+          mkdir -p "$deps"
+          for attr in "plugin-$VARIANT" "nix-$VARIANT" strata portable-tools test-git; do
+            nix build --no-update-lock-file --out-link "$deps/$attr" "path:.#$attr"
+          done
+          "$deps/portable-tools/bin/python3" -B tests/integration_source_smoke.py \
+            --root "$RUNNER_TEMP/integration-source-smoke" --variant "$VARIANT" \
+            --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
+            --plugin "$deps/plugin-$VARIANT" --git "$deps/test-git"
+      - name: Retain materialized source CLI receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-source-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/integration-source-smoke/result.json
+            ${{ runner.temp }}/integration-source-smoke/registry.log
+          if-no-files-found: warn
+          retention-days: 14

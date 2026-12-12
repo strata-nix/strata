@@ -1,0 +1,252 @@
+//! Map native Nix transport settings to the existing OCI client configuration.
+use crate::TransportSettings;
+use anyhow::{Context, Result, ensure};
+use oci_client::client::{
+    BlobRecovery, BlobRetry, Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
+};
+use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
+use std::{sync::Mutex, time::Duration};
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NarRecoverySettings {
+    pub attempts: u32,
+    pub delay_ms: u32,
+    pub rate_limited_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub jitter: u8,
+    pub determinate: u8,
+}
+
+impl NarRecoverySettings {
+    pub(crate) fn policy(self) -> BlobRecovery {
+        BlobRecovery {
+            max_attempts: self.attempts,
+            replay_without_ranges: self.determinate != 0,
+            retry_timeouts: self.determinate != 0,
+        }
+    }
+
+    pub(crate) fn delay(self, retry: BlobRetry) -> Duration {
+        let base = match retry.status.map(|status| status.as_u16()) {
+            Some(429 | 503) => self.rate_limited_delay_ms,
+            _ => self.delay_ms,
+        };
+        let shift = retry.attempt.saturating_sub(1).min(31);
+        let backoff = ((u64::from(base) << shift).min(u64::from(self.max_delay_ms))) as u32;
+        let floor = retry.retry_after.map_or(0, |delay| {
+            delay.as_millis().min(u128::from(u32::MAX)) as u32
+        });
+        let millis = if self.jitter == 0 {
+            floor.max(backoff)
+        } else {
+            fastrand::u32(floor..=floor.saturating_add(backoff))
+        };
+        Duration::from_millis(u64::from(millis))
+    }
+}
+
+pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Transport> {
+    Transport::new(client_config(plaintext, settings)?)
+}
+
+// Only the native cache read session owns this entry. Writers and standalone
+// reads always use new(). Credentials live in the OCI client itself.
+#[derive(Default)]
+pub(crate) struct ReadPool {
+    entry: Mutex<Option<(ReadPolicy, Transport)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReadPolicy {
+    transport: PoolPolicy,
+    uid: rustix::process::Uid,
+    euid: rustix::process::Uid,
+    netrc_file: String,
+    ca_file: String,
+}
+
+impl ReadPool {
+    pub(crate) fn reader(
+        &self,
+        plaintext: bool,
+        settings: &TransportSettings,
+        reference: &Reference,
+    ) -> Result<(Transport, RegistryAuth)> {
+        let mut slot = self
+            .entry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("OCI read pool unavailable"))?;
+        // Dropping the entry on resolution errors prevents a later call
+        // from silently reviving the old policy. No request holds this lock.
+        let previous = slot.take();
+        let auth = crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?;
+        let config = client_config(plaintext, settings)?;
+        let scope = format!("{}/{}", reference.registry(), reference.repository());
+        let Some(transport) = PoolPolicy::resolved(&config, &scope) else {
+            return Ok((Transport::new(config)?, auth));
+        };
+        let key = ReadPolicy {
+            transport,
+            uid: rustix::process::getuid(),
+            euid: rustix::process::geteuid(),
+            netrc_file: settings.netrc_file.clone(),
+            ca_file: settings.ca_file.clone(),
+        };
+        if let Some((policy, client)) = previous
+            && policy == key
+            && let Some(reader) = client.try_clone_for_read(reference, &auth)
+        {
+            *slot = Some((policy, client));
+            return Ok((reader, auth));
+        }
+        let client = Transport::new(config)?;
+        let reader = client
+            .try_clone_for_read(reference, &auth)
+            .context("bind fresh OCI reader")?;
+        *slot = Some((key, client));
+        Ok((reader, auth))
+    }
+}
+
+fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
+    let mut config = ClientConfig {
+        protocol: if plaintext {
+            ClientProtocol::Http
+        } else {
+            ClientProtocol::Https
+        },
+        platform_resolver: None,
+        use_monolithic_push: true,
+        connect_timeout: (settings.connect_timeout != 0)
+            .then(|| std::time::Duration::from_secs(settings.connect_timeout)),
+        read_timeout: (settings.stalled_download_timeout != 0)
+            .then(|| std::time::Duration::from_secs(settings.stalled_download_timeout)),
+        ..Default::default()
+    };
+    if !settings.ca_file.is_empty() {
+        let pem = std::fs::read_to_string(&settings.ca_file).context("read Nix ssl-cert-file")?;
+        config.tls_certs_only = ca_certificates(&pem)?;
+    }
+    Ok(config)
+}
+
+// A Nix CA bundle may contain multiple PEM certificates. Pass each certificate
+// separately so the OCI client's single-certificate parser does not drop roots.
+fn ca_certificates(mut pem: &str) -> Result<Vec<Certificate>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certificates = Vec::new();
+    while let Some(start) = pem.find(BEGIN) {
+        pem = &pem[start..];
+        let end = pem.find(END).context("incomplete Nix CA certificate")? + END.len();
+        certificates.push(Certificate {
+            encoding: CertificateEncoding::Pem,
+            data: pem.as_bytes()[..end].to_vec(),
+        });
+        pem = &pem[end..];
+    }
+    ensure!(
+        !certificates.is_empty(),
+        "Nix CA bundle contains no certificates"
+    );
+    Ok(certificates)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn ca_bundle_keeps_every_certificate_and_rejects_empty_input() {
+        let first = "-----BEGIN CERTIFICATE-----\nfirst\n-----END CERTIFICATE-----";
+        let second = "-----BEGIN CERTIFICATE-----\nsecond\n-----END CERTIFICATE-----";
+        let certs = ca_certificates(&format!("# comment\n{first}\n{second}\n")).unwrap();
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[1].data, second.as_bytes());
+        assert!(ca_certificates("").is_err());
+        assert!(ca_certificates("-----BEGIN CERTIFICATE-----").is_err());
+    }
+
+    #[test]
+    fn native_timeout_and_protocol_policy_mapping() {
+        let settings = TransportSettings {
+            connect_timeout: 7,
+            stalled_download_timeout: 23,
+            ..Default::default()
+        };
+        let config = client_config(false, &settings).unwrap();
+        assert!(matches!(config.protocol, ClientProtocol::Https));
+        assert_eq!(
+            config.connect_timeout,
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert_eq!(
+            config.read_timeout,
+            Some(std::time::Duration::from_secs(23))
+        );
+        let unlimited = TransportSettings {
+            connect_timeout: 0,
+            stalled_download_timeout: 0,
+            ..Default::default()
+        };
+        let config = client_config(true, &unlimited).unwrap();
+        assert!(matches!(config.protocol, ClientProtocol::Http));
+        assert_eq!(config.connect_timeout, None);
+        assert_eq!(config.read_timeout, None);
+    }
+
+    #[test]
+    fn native_nar_retry_policy_and_delay() {
+        let mut settings = NarRecoverySettings {
+            attempts: 5,
+            delay_ms: 100,
+            rate_limited_delay_ms: 5000,
+            max_delay_ms: 60000,
+            jitter: 0,
+            determinate: 0,
+        };
+        let mut retry = BlobRetry {
+            attempt: 1,
+            status: None,
+            retry_after: None,
+        };
+        let policy = settings.policy();
+        assert_eq!(policy.max_attempts, 5);
+        assert!(!policy.replay_without_ranges);
+        assert!(!policy.retry_timeouts);
+        assert_eq!(settings.delay(retry), Duration::from_millis(100));
+        retry.attempt = 2;
+        assert_eq!(settings.delay(retry), Duration::from_millis(200));
+        retry.status = Some(503_u16.try_into().unwrap());
+        assert_eq!(settings.delay(retry), Duration::from_millis(10000));
+        retry.attempt = 50;
+        assert_eq!(settings.delay(retry), Duration::from_secs(60));
+        retry.retry_after = Some(Duration::from_secs(70));
+        assert_eq!(settings.delay(retry), Duration::from_secs(70));
+
+        settings.jitter = 1;
+        settings.determinate = 1;
+        let policy = settings.policy();
+        assert!(policy.replay_without_ranges);
+        assert!(policy.retry_timeouts);
+        assert!(
+            (Duration::from_secs(70)..=Duration::from_secs(130)).contains(&settings.delay(retry))
+        );
+
+        retry.retry_after = Some(Duration::from_secs(u32::MAX.into()));
+        assert_eq!(
+            settings.delay(retry),
+            Duration::from_millis(u32::MAX.into())
+        );
+    }
+
+    #[test]
+    fn invalid_native_ca_configuration_fails_closed() {
+        let settings = TransportSettings {
+            ca_file: "/nonexistent/strata-ca.pem".into(),
+            ..Default::default()
+        };
+        assert!(new(false, &settings).is_err());
+    }
+}

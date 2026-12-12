@@ -1,5 +1,166 @@
 # Strata
 
-Strata is restarting with an OCI registry as the sole required remote for Nix sources and package closures. Consumers will be able to pin flake and non-flake inputs by OCI digest and use the native Nix CLI for evaluation, builds and development shells.
+Strata uses an OCI Distribution registry for Nix source trees and binary caches. One version-specific plugin registers a source input scheme and a binary-cache store. Rust handles registry transport and publishing; native Nix evaluates flakes, builds derivations, checks signatures, admits NARs, and manages its store.
 
-The planned integration uses native C++ Nix extensions for input resolution and store substitution, with shared Rust code for OCI transport and publishing. Package artifacts will carry ordinary NARs and Nix path metadata so Nix can apply its own identity and trust checks. An optional Rust bridge can import an existing Nix binary cache into OCI.
+The prototype targets **Linux x86-64**, upstream **Nix 2.36.0** and **Determinate Nix 3.24.5**. Each variant requires its own plugin, built against its matching development outputs. The plugin checks the running Nix version when loaded; Determinate 3.24.5 reports the base ABI version 2.35.6 internally. Native ARM64 Linux and macOS have a narrower rooted-store portability smoke. The full daemon and sandbox suite runs on x86-64 Linux.
+
+## Build and configure
+
+```sh
+nix build .#strata .#plugin-upstream
+# Or: nix build .#strata .#plugin-determinate
+```
+
+The CLI is in `bin/strata`; the plugin is in `lib/strata/libstrata-nix.so`. Load the matching plugin in both the evaluating CLI and any substituting daemon. Administrator-owned Nix configuration controls daemon plugins; a client cannot enable a daemon plugin by passing `--plugin-files`.
+
+```ini
+experimental-features = nix-command flakes
+plugin-files = /absolute/path/to/lib/strata/libstrata-nix.so
+extra-substituters = oci://registry.example/team/cache
+extra-trusted-public-keys = your-cache-key:BASE64_PUBLIC_KEY
+require-sigs = true
+netrc-file = /absolute/private/registry.netrc
+```
+
+Restart the daemon using the normal service manager after changing its configuration. Keep plugin and Nix upgrades together. On NixOS use `nix.settings`; for a vendor-managed daemon use its supported custom Nix configuration.
+
+## Publish and consume sources
+
+Authentication follows Nix's `netrc-file` setting. Use a dedicated private netrc file with standard host, login, and password entries:
+
+```netrc
+machine registry.example
+login your-username
+password your-password-or-PAT
+```
+
+Supported netrc syntax is explicit `machine` entries with `login` and `password`, optional `account`, whitespace/comments, and double-quoted or backslash-escaped values. Strata selects the exact hostname and does not apply `default` entries to arbitrary registries. A missing file or no matching host selects anonymous access; a malformed or unreadable configured file returns an error.
+
+Keep the file private (mode `0600`). The `machine` field is the registry hostname, without its port. Username/password or personal access token (PAT) credentials support standard Basic authentication and the registry's challenge-based Bearer token exchange. The Rust transport reads only the netrc path supplied by the current Nix process; it does not discover Docker credentials, vendor files, or credential helpers.
+
+The evaluating CLI passes its native `fileTransferSettings.netrcFile` value into every transport call. The companion CLI resolves the same setting through `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration and a file readable by the daemon; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Configure the evaluator, publisher, and daemon separately as needed.
+
+The companion CLI can manage a dedicated **user-owned** credential file. First create a private directory and configure its absolute file path as `netrc-file` in your user Nix configuration:
+
+```sh
+install -d -m 700 "$HOME/.config/strata"
+# In your user nix.conf: netrc-file = /absolute/home/.config/strata/registry.netrc
+strata registry login oci://registry.example \
+  --netrc-file "$HOME/.config/strata/registry.netrc" \
+  --username your-username
+strata registry status oci://registry.example
+strata registry logout oci://registry.example \
+  --netrc-file "$HOME/.config/strata/registry.netrc"
+```
+
+Login prompts for the password or PAT without terminal echo. For automation, use `--password-stdin` and supply the credential through stdin from your approved secret source; do not put it in command arguments or environment variables.
+
+Login and logout require an explicit path matching your selected native setting. They preserve unrelated machine entries and comments, write mode `0600`, and require a private, user-owned parent directory. They refuse root execution, symlinked paths, and files owned by another user. They are not tools for editing daemon, vendor, or system credential files. `registry status` reports local credential presence only; login does not claim that registry access has been verified. Passwords and tokens are not printed. Help and usage errors do not resolve Nix configuration or read credentials.
+
+Native `nix oci login`, `logout`, and `status` commands cannot be registered through normal plugin loading on these exact releases. Use the companion commands above for your own dedicated file, and normal administrator tooling for daemon credentials.
+
+```sh
+# Publish dependencies first, and lock the root without changing its graph.
+nix flake lock ./my-flake
+published=$(strata flake publish --to oci://registry.example/team/source:prototype ./my-flake)
+
+nix flake metadata "$published"
+nix build "$published"
+nix develop "$published"
+```
+
+The CLI and native Nix commands use `oci://` references. `oci+http://` explicitly enables plaintext transport for disposable registries. An HTTPS registry uses verified HTTPS throughout, including its Bearer token service and redirects. Strata retrieves descriptor blobs by digest from the selected repository. The native `ssl-cert-file`, `connect-timeout` and `stalled-download-timeout` settings apply to both the plugin and companion transport. A timeout of zero disables that timeout.
+
+`nix flake publish` is unavailable on these pinned runtimes because native command validation precedes plugin loading. Use `strata flake publish`: it selects native metadata, replays the locked reference through native archive, exports the archived root through the selected native store, verifies every reported native NAR hash, and publishes the snapshot. `nix flake archive --to oci://...` copies store paths into the binary cache rather than publishing source artifact tags.
+
+Source publication is root-only: publish dependencies first and retain the existing lock graph. It does not recursively mirror inputs. The source artifact type remains `application/vnd.strata.source.v1`; its version is separate from the config schema. New publications use a v2 config binding the raw NAR hash and size. Revision and timestamp metadata are not stored in that config. `strata flake publish` appends the archived tree’s exact `narHash` to the returned immutable URI. It appends optional revision/timestamp fields only when native metadata is bound to the exact source: replay of the clean native Git revision and its options for Git history, or exact tree identity for declared non-Git metadata. Unbound or unavailable optional metadata is omitted; applications depending on those fields require explicit qualification. Retain the complete returned URI when evaluation depends on that metadata. The generic `source publish` command publishes a tree without inventing revision metadata. Native subdirectory flake references retain their decoded `dir=` selector on the returned immutable OCI URI, with the complete archived root tree preserved (including any parent or sibling files). The companion uses the native locked reference for archive replay and checks the source hash even when native paths match. It reports unsupported native URL projections before publication rather than dropping supplied fetch or verification options. This conservative check can also reject equivalent representations such as explicit false Git options a singleton key list rewritten to a scalar key, or explicit declared tarball metadata omitted by the native URL writer; use a replayable native reference. Explicit lock constraints are never silently discarded. For an unbound mutable observation with no native path/hash or clean immutable revision, the actual archived root is published with its measured NAR hash but without optional metadata; it is not claimed identical to the earlier observation. Determinate's opt-in `nix-219-compat` mode is not supported for subdirectory publication. `strata source fetch` accepts the returned selector-qualified URI and emits the entire root NAR; the native flake parser owns subdirectory selection.
+
+For an ordinary non-flake tree, use `strata source publish --to oci://registry.example/team/source:tag DIRECTORY`. This companion command publishes the directory as a native NAR, including its files without Git filtering. Source tags resolve to immutable manifest digests and native SHA-256 `narHash` lock attributes. New source artifacts use a v2 source config with the raw SHA-256 NAR hash and size, and one complete NAR layer compressed with zstd by default. `--compression none` and `--compression xz` select the other supported encodings; raw v1 source artifacts remain readable. OCI descriptors identify encoded transport bytes, while native `narHash` identifies the decoded tree. A source artifact contains one native NAR tree; Nix decides whether it is a flake or a non-flake input:
+
+```nix
+inputs.source = {
+  url = "oci://registry.example/team/source@sha256:...";
+  flake = false;
+};
+```
+
+Publish dependencies before the root and retain the original lock edges, including `follows`. All declared OCI inputs must already exist at the registry. Strata does not rewrite arbitrary Git flakes or discover undeclared builder downloads. Optional `rev`, `revCount`, and `lastModified` source attributes preserve evaluation-visible metadata when supplied explicitly.
+
+Both `plugin-upstream` and `plugin-determinate` materialize OCI sources as ordinary native Nix store objects. Determinate's global `lazy-trees` setting does not change OCI materialization; native Git and other fetchers retain their own native behavior.
+
+Verified immutable source mappings use Nix's fetcher cache and remain reusable while their store objects exist. Hydrate the complete graph with `nix flake archive`, retain its store paths with normal Nix GC roots, and verify your intended offline workflow before disconnecting. After GC removes a source, its digest alone cannot reconstruct it offline.
+
+## Publish native package closures
+
+Use native Nix signing before publishing input-addressed outputs:
+
+```sh
+nix store sign --recursive --key-file /secure/cache-key ./result
+nix copy --to oci://registry.example/team/cache /nix/store/HASH-package
+```
+
+`nix copy --to` uses Nix's binary-cache implementation to upload NARs, validate references, and publish path metadata in dependency order. Existing native signatures are preserved. Alternatively, the ordinary `secret-key` store parameter lets Nix sign destination metadata with a configured key: `nix copy --to 'oci://registry.example/team/cache?secret-key=/secure/cache-key' /nix/store/HASH-package`. The CLI `strata cache publish --to oci://registry.example/team/cache STORE_PATH...` remains available to export and translate a native file-cache closure. Each cache artifact carries native NAR metadata and one complete encoded NAR blob. New package artifacts use one complete zstd-encoded NAR. Different zstd settings can produce different transport digests for the same NAR. Existing plain and xz package artifacts remain readable, including through their original store URIs. To migrate an existing path, use native copy into a fresh zstd repository. Native copy can skip paths already present at the destination, and in-place signature updates on a legacy encoding would write another legacy artifact. Native signatures, references, content addresses, hashes, and sizes remain available to Nix's ordinary admission checks. Registry credentials do not replace trusted Nix signing keys. Source publication, source retrieval, native store uploads, and file-cache import use bounded copying/codec buffers and temporary files rather than complete NAR byte vectors. Native Nix also spools its compressed cache output before upload. Multiple uploads can run concurrently. Multi-path reference cycles are unsupported; self-references are supported. The plugin supports the logical store directory `/nix/store` only; physical rooted Nix stores can still use that logical directory.
+
+OCI binary-cache metadata uses Nix's ordinary narinfo disk cache and TTL settings, with the same cache-URI key handling as its HTTP binary cache. Repeated commands can reuse cached metadata without another registry lookup. Set `narinfo-cache-positive-ttl = 0` when a fresh metadata query is required. Native signature and content admission remain unchanged; source-tag resolution does not use this binary-cache metadata cache.
+
+Use native Nix to transcode a conventional HTTP or file cache into OCI. The source store decodes its supported codec, and the destination writes zstd.
+
+```sh
+nix copy --from https://cache.example --to oci://registry.example/team/cache /nix/store/HASH-package
+```
+
+For a checked directory import, use `strata cache import --to oci://registry.example/team/cache /absolute/cache`. It verifies the complete closure before publishing, matching every dependency by its full native store-path identity (including self-references), the original encoded hash and size when supplied, and each decoded NAR hash and size. Inputs may be zstd, plain or xz. Existing zstd bytes are retained. For plain and xz inputs, the importer verifies the zstd output against the original NAR identity and rewrites the transport URL, compression and any present encoded hash/size. Signatures, store paths, references, content address and optional field presence are preserved. Imports open regular files within the selected directory and accept symlinks resolving inside it. Linux requires `openat2` (5.6 or newer).
+
+### Native cache metadata
+
+With `ca-derivations` enabled, copy a built derivation output such as `/nix/store/…-example.drv^out` to publish its native realisation mapping. The builder must supply a mapping signed by a key the consumer trusts for normal signed substitution. Copying a bare output path carries path metadata alone. Use `nix store copy-log --to OCI_STORE DRV_PATH` and `nix log --store OCI_STORE DRV_PATH` for build logs. The native destination options `write-nar-listing=true` and `index-debug-info=true` generate JSON listings and build-ID indexes when a package is uploaded.
+
+The store carries these native files as OCI artifacts. Each uses the tag `cache-file-<hex SHA-256 of native key>`, an exact-key config and one descriptor for the native bytes. `strata cache get OCI_STORE KEY` reads a native key, including the NAR referenced by a build-ID index. The pinned SDKs' remote filesystem accessors read the verified NAR for file operations. Generic HTTP debug clients require an HTTP endpoint. The checked directory import handles package closure entries; use native entry points to publish ancillary files. Keep package and auxiliary tags reachable under the registry's retention policy.
+
+## Streaming and resource limits
+
+Rust verifies encoded OCI bytes against their digest and size, decodes source compression, and checks the v2 config’s raw NAR hash and size. It hands the verified raw NAR to native Nix, which materializes the store object and checks the locked source hash. Native Nix also owns package signature and content-address admission. Checked imports preserve native NAR identity and signatures across transport encodings. There is no custom pack, chunk store, lazy filesystem, or additional daemon.
+
+Native binary-cache reads stream zstd, xz and plain NARs into Nix as they download. Nix schedules the reads. Body transfers share the read session’s Tokio driver. Each active read uses a 1 MiB pipe and a 64 KiB transfer buffer. Strata holds back the final read of the parsed NAR until the encoded digest and any declared size are verified, the native decoder finishes and exactly one complete NAR has been parsed. Legacy Nix32 keys without `FileSize` use the same bounded stream and require digest verification at transfer EOF. Nix still checks signatures, NAR hash, size and content address as applicable before store admission.
+
+Raw output such as `nix store dump-path` can contain an unverified prefix if the command subsequently fails. Check the exit status and discard output on failure. A failed download cannot complete the NAR used for import.
+
+Published configs up to 32 KiB are also embedded as standard Base64 OCI descriptor `data`; the descriptor still identifies the complete config blob. Larger configs use the ordinary blob path. Reads validate embedded data against the declared size and SHA-256, and malformed present data is an error. Manifests without embedded data remain readable through the checked blob path.
+
+Strata accepts up to 16 MiB per manifest, config, narinfo or auxiliary JSON file. This is an implementation limit for metadata. NAR payloads and build logs have no Strata size ceiling. When the encoded size is declared, Strata enforces it during transfer. A missing store-path tag signals a cache miss. A side-file manifest referencing a missing config or payload signals an incomplete artifact.
+
+Temporary disk can hold both encoded and decoded NARs, and native cache writes may have an additional Nix-owned spool. Provision scratch space for complete NARs and concurrent transfers. Streaming avoids payload-sized Strata byte buffers; codec working sets, HTTP/TLS buffers, metadata, native Nix behavior, and concurrency still consume memory. This is not a fixed total-process RSS guarantee.
+
+The functional harness measures benign mixed compressible/incompressible 32 MiB and 64 MiB trees. It records raw/encoded byte counts and Linux GNU `time -f %M` peak RSS in KiB for source publish/fetch, native copy, and xz cache import. That value includes waited children but is not the aggregate simultaneous RSS of a process tree; daemon RSS is outside these measurements. Receipts describe only those exact runs and do not establish throughput or performance parity.
+
+## Companion commands
+
+```text
+strata source publish --to REF [--compression zstd|none|xz] PATH
+strata source fetch REF
+strata flake publish --to REF [--compression zstd|none|xz] [FLAKE]
+strata cache import --to REPO DIRECTORY
+strata cache publish --to REPO STORE_PATH...
+strata cache get REPO KEY
+strata registry login OCI_HOST --netrc-file PATH --username USER --password-stdin
+strata registry logout OCI_HOST --netrc-file PATH
+strata registry status OCI_HOST
+```
+
+`flake publish` defaults to the current directory and requires an already locked root. `source fetch` writes the native NAR to stdout and accepts the complete metadata-qualified URI returned by `flake publish`. `cache get` writes the selected cache file to stdout. Use `strata --help` or a command group's `--help` for arguments and options.
+
+## OCI-only and connected profiles
+
+For a strict profile, configure only the approved registry substituter, empty `flake-registry` and `builders`, and OCI references for every declared source. Set `substitute = true` when operating on a network with only a reachable private registry; Nix may otherwise disable substitution when it detects no Internet. Publish the development shell, runtime closure, fixed-output sources, and any build-time dependencies needed for allowed cache misses.
+
+For a connected profile, ordinary Git sources and stock binary caches remain available through their normal Nix configuration. Missing cache entries permit native build/fallback behavior; authentication and transport failures remain visible.
+
+## Verification
+
+```sh
+nix flake check
+bash tests/functional.sh upstream
+bash tests/functional.sh determinate
+```
+
+The x86-64 Linux [functional harness](tests/README.md) uses disposable producer/consumer stores and an authenticated loopback registry for source graphs, sandboxed builds, signed closure copying, untrusted daemon substitution and offline source reuse. It requires Linux user/network namespaces and runs outside the Nix build sandbox. The separate [portability smoke](tests/portable.md) covers native linking and selected rooted-store source/cache workflows on x86-64 Linux, ARM64 Linux and ARM64 macOS. Receipts qualify only their recorded source, platforms and workflows. Historical evidence is indexed in [tests/results](tests/results/README.md).
