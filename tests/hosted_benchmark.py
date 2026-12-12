@@ -19,8 +19,8 @@ import sys
 import tempfile
 import time
 
-BASE = "c75c459099d4646bf2d8c02cd68aebae2048619e"
-CANDIDATE = "b123d6dc1d187172bc58882bb8df024820ac23dc"
+BASE = "c34875d18478fa5778be68d01e0b6435f2a6f6cf"
+CANDIDATE = "6a4fea37ef2a2e02c9fc4056a3b0d4aab16a2ef5"
 TRIALS = 20
 ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
