@@ -20,7 +20,7 @@ import tempfile
 import time
 
 CANDIDATE = "69cd1b4cf694722628129cc384a47ef41a52bd0d"
-PHASES = (("native-cpu-profile", CANDIDATE, 0),)
+PHASES = (("native-memory-profile", CANDIDATE, 0),)
 TRIALS = 6
 ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
@@ -317,8 +317,7 @@ def main():
                        STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal",
                        STRATA_BENCH_SIGNING_KEY_DIR=str(shared_signing), STRATA_BENCH_WORKLOAD="package-closure")
             env.pop("STRATA_BENCH_STAGE", None)
-            env["STRATA_BENCH_PERF"] = os.environ["STRATA_BENCH_PERF"]
-            assert Path(env["STRATA_BENCH_PERF"]).is_file()
+            env["STRATA_BENCH_MEMORY"] = "1"
             print(f"Build and input preparation took {time.monotonic() - prepare_started:.1f}s; starting fixture setup and samples.", flush=True)
             env["STRATA_BENCH_DELAY_MS"] = str(delay)
             try:
@@ -326,8 +325,7 @@ def main():
             finally:
                 runs = list(phase_root.glob(variant + ".*"))
                 if len(runs) == 1:
-                    work = runs[0] / "work"
-                    profiles = sorted(work.glob("profile-*.txt"))
+                    profiles = sorted((runs[0] / "work").glob("memory-*.json"))
                     for name in ("inputs.json", "metadata.json", "measurements.json", "summary.json", "benchmark.py", "benchmark.sh", *(p.name for p in profiles)):
                         source = runs[0] / "work" / name
                         if source.is_file():
@@ -346,9 +344,14 @@ def main():
             assert metadata["nix_version"] == "nix (Nix) 2.36.0"
             (phase_results / "cold-summary.json").write_text(json.dumps(cold_summary(metadata, rows), indent=2) + "\n")
             phase_contracts[label] = validate_phase(rows)
-            profiles = sorted(phase_results.glob("profile-*.txt"))
+            assert metadata["memory_profile"]
+            profiles = sorted(phase_results.glob("memory-*.json"))
             assert len(profiles) == TRIALS * 2
-            assert all(p.stat().st_size > 0 for p in profiles)
+            for profile in profiles:
+                memory = json.loads(profile.read_text())
+                assert len(memory["samples"]) >= 5 and memory["mapping_capture_near_peak"]
+                peak = memory["peak_status_sample"]
+                assert memory["highest_observed_kernel_hwm_kib"] >= peak["VmRSS"] > 0
             comparison[label] = resource_summary(rows)
             assert metadata["base_commit"] == commit
             assert metadata["candidate_diff_sha256"] == hashlib.sha256(b"").hexdigest()
