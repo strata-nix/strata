@@ -20,6 +20,15 @@
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
+#ifdef __linux__
+#include "nix/store/build-result.hh"
+#include "nix/util/closure.hh"
+#include "nix/util/topo-sort.hh"
+
+#include <unordered_map>
+#include <variant>
+#endif
+
 #include <exception>
 #include <memory>
 #include <type_traits>
@@ -440,6 +449,52 @@ struct OCIStore final : virtual BinaryCacheStore {
         } catch (...) {
             callback.rethrow();
         }
+    }
+
+    StorePaths topoSortPaths(const StorePathSet & paths) override
+    {
+        if (paths.size() < 2 || NarInfoRead::delivering)
+            return Store::topoSortPaths(paths);
+
+        std::unordered_map<StorePath, std::variant<std::shared_ptr<const ValidPathInfo>, std::exception_ptr>> pathInfos;
+        StorePathSet queried;
+        computeClosure<StorePath>(
+            paths,
+            queried,
+            [store = static_cast<Store *>(this), &pathInfos](const StorePath & path) -> asio::awaitable<StorePathSet> {
+                try {
+                    auto info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
+                        [store, path](Callback<ref<const ValidPathInfo>> callback) {
+                            store->queryPathInfo(path, std::move(callback));
+                        });
+                    pathInfos.emplace(path, info.get_ptr());
+                } catch (InvalidPath &) {
+                    pathInfos.emplace(path, std::shared_ptr<const ValidPathInfo>{});
+                } catch (Interrupted &) {
+                    throw;
+                } catch (...) {
+                    // Report path errors in the same DFS order as Store::topoSortPaths.
+                    pathInfos.emplace(path, std::current_exception());
+                }
+                // All query targets are already roots. The sorter filters references.
+                co_return StorePathSet{};
+            });
+
+        const StorePathSet noReferences;
+        auto result = topoSort(paths, [&](const StorePath & path) -> const StorePathSet & {
+            const auto & entry = pathInfos.at(path);
+            if (auto error = std::get_if<std::exception_ptr>(&entry))
+                std::rethrow_exception(*error);
+            const auto & info = std::get<std::shared_ptr<const ValidPathInfo>>(entry);
+            return info ? info->references : noReferences;
+        });
+        if (auto cycle = std::get_if<Cycle<StorePath>>(&result))
+            throw BuildError(
+                BuildResult::Failure::OutputRejected,
+                "cycle detected in the references of '%s' from '%s'",
+                printStorePath(cycle->path),
+                printStorePath(cycle->parent));
+        return std::get<StorePaths>(std::move(result));
     }
 #endif
     void narFromPath(const StorePath & path, Sink & destination) override
