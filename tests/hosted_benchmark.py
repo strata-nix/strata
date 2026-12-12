@@ -19,7 +19,9 @@ import sys
 import tempfile
 import time
 
-CANDIDATE = "720902bdb1f6a856ce2ca7c4b8a206e4d4fa15a1"
+BASELINE = "720902bdb1f6a856ce2ca7c4b8a206e4d4fa15a1"
+CANDIDATE = "0d33c511b260bec4abe5f2b453dcafe02af287d1"
+PHASES = (("baseline", BASELINE, 0), ("shared-producer", CANDIDATE, 0))
 TRIALS = 10
 ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
@@ -151,6 +153,61 @@ def discovery_events(wire):
                                 if event[0] == "GET" and event[1].rstrip("/") == "/v2"})
 
 
+def validate_phase(rows):
+    for route in ("http-cache", "oci-cache"):
+        cold = [row for row in rows if row["route"] == route and row["temperature"] == "cold"]
+        warm = [row for row in rows if row["route"] == route and row["temperature"] == "warm"]
+        signature = wire_signature(cold[0])
+        assert len(cold) == len(warm) == TRIALS
+        assert all(wire_signature(row) == signature for row in cold)
+        assert not discovery_events(signature)
+        assert all(not wire_signature(row) for row in warm)
+    matched_fields = ("initially_absent_paths", "preseeded_dependency_paths",
+                      "initially_missing_raw_nar_bytes", "result")
+    for trial in range(1, TRIALS + 1):
+        pair = [row for row in rows if row["trial"] == trial and row["temperature"] == "cold"]
+        expected = ["http-cache", "oci-cache"] if trial % 2 else ["oci-cache", "http-cache"]
+        assert [row["route"] for row in pair] == expected
+        assert all(pair[0][field] == pair[1][field] for field in matched_fields)
+    return {
+        (row["route"], row["trial"]): (
+            tuple(row[field] for field in matched_fields), wire_signature(row)
+        )
+        for row in rows if row["temperature"] == "cold"
+    }
+
+
+def resource_summary(rows):
+    metrics = {
+        "wall_ms": lambda row: 1000 * row["wall_seconds"],
+        "cpu_ms": lambda row: 1000 * (row["child_user_cpu_seconds"] + row["child_system_cpu_seconds"]),
+        "peak_rss_mib": lambda row: row["peak_rss_kib"] / 1024,
+        "requests": lambda row: row["network"]["requests"],
+    }
+    out = {}
+    for temperature in ("cold", "warm"):
+        samples = {}
+        for route in ("http-cache", "oci-cache"):
+            samples[route] = {
+                row["trial"]: {name: measure(row) for name, measure in metrics.items()}
+                for row in rows if row["temperature"] == temperature and row["route"] == route
+            }
+        samples["paired_oci_minus_http"] = {
+            trial: {name: oci[name] - samples["http-cache"][trial][name] for name in metrics}
+            for trial, oci in samples["oci-cache"].items()
+        }
+        out[temperature] = {}
+        for route, paired in samples.items():
+            out[temperature][route] = {}
+            for name in metrics:
+                values = sorted(sample[name] for sample in paired.values())
+                out[temperature][route][name] = {
+                    "median": statistics.median(values),
+                    "p95_nearest_rank": values[math.ceil(0.95 * len(values)) - 1],
+                }
+    return out
+
+
 def main():
     variant = sys.argv[1]
     assert variant == "upstream"
@@ -165,7 +222,7 @@ def main():
     results = runner_temp / ("strata-hosted-results-" + variant)
     results.mkdir()
     owned = Path(tempfile.mkdtemp(prefix="strata-hosted-work-", dir=runner_temp))
-    status = {"status": "incomplete", "variant": variant, "candidate": CANDIDATE,
+    status = {"status": "incomplete", "variant": variant, "candidate": CANDIDATE, "baseline": BASELINE,
               "controller_commit": original, "controller_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "cpu_count": os.cpu_count(), "cpu_model": next((line.split(":", 1)[1].strip() for line in
               Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")), "unknown"),
@@ -201,14 +258,16 @@ def main():
         status["filesystem_devices"] = devices
         if len(set(devices.values())) != 1:
             raise Unavailable("RUNNER_TEMP, Nix store/state and configured build scratch must share one filesystem")
-        assert "STRATA_BENCH_STAGE" not in read_command("git", "show", CANDIDATE + ":plugin/strata.cc")
-        lock = read_command("git", "show", CANDIDATE + ":Cargo.lock")
-        assert "1111c4d9a7ee4cdc4481526afe7696d0b5976447" in lock
+        assert read_command("git", "rev-parse", CANDIDATE + "^") == BASELINE
+        assert read_command("git", "show", BASELINE + ":Cargo.lock") == read_command("git", "show", CANDIDATE + ":Cargo.lock")
+        for _, commit, _ in PHASES:
+            assert "STRATA_BENCH_STAGE" not in read_command("git", "show", commit + ":plugin/strata.cc")
         status["trials_per_route"] = TRIALS
         status["workload"] = "gitMinimal package-closure (original request meter)"
         shared_signing = owned / "shared-signing"
         shared_signing.mkdir(mode=0o700)
-        for label, commit, delay in (("exact-loopback", CANDIDATE, 0),):
+        phase_contracts, comparison = {}, {}
+        for label, commit, delay in PHASES:
             prepare_started = time.monotonic()
             print(f"Preparing stock Nix, exact plugin and matched fixture: {commit}", flush=True)
             state = snapshot(runner_temp)
@@ -225,10 +284,11 @@ def main():
             manifest = Path(manifest_output.read_text().strip())
             inputs = json.loads(manifest.read_text())
             assert isinstance(inputs["pin"], dict) and {"rev", "narHash"} <= inputs["pin"].keys(), "Locked source pin must be a JSON object"
-            command([inputs["runtime"] + "/bin/nix-store", "--generate-binary-cache-key",
-                     "strata-benchmark", str(shared_signing / "signing-secret"),
-                     str(shared_signing / "signing-public")], runner_temp)
-            (shared_signing / "signing-secret").chmod(0o600)
+            if not (shared_signing / "signing-secret").exists():
+                command([inputs["runtime"] + "/bin/nix-store", "--generate-binary-cache-key",
+                         "strata-benchmark", str(shared_signing / "signing-secret"),
+                         str(shared_signing / "signing-public")], runner_temp)
+                (shared_signing / "signing-secret").chmod(0o600)
             seed = [inputs[key] for key in ("plugin", "runtime", "strata", "tools", "source", "output")]
             closure = json.loads(read_command(inputs["runtime"] + "/bin/nix", "path-info", "--recursive",
                                               "--json", "--json-format", "1", *seed))
@@ -284,6 +344,8 @@ def main():
             assert not metadata["stage_oci"] and metadata["fixed_delay_ms"] == delay
             assert metadata["nix_version"] == "nix (Nix) 2.36.0"
             (phase_results / "cold-summary.json").write_text(json.dumps(cold_summary(metadata, rows), indent=2) + "\n")
+            phase_contracts[label] = validate_phase(rows)
+            comparison[label] = resource_summary(rows)
             assert metadata["base_commit"] == commit
             assert metadata["candidate_diff_sha256"] == hashlib.sha256(b"").hexdigest()
             assert metadata["meter_protocol"] == "http11-keepalive-nodelay-trace-v3"
@@ -300,23 +362,10 @@ def main():
             for directory, _, _ in os.walk(phase_root):
                 Path(directory).chmod(0o700)
             shutil.rmtree(phase_root)
-        for route in ("http-cache", "oci-cache"):
-            cold = [row for row in rows if row["route"] == route and row["temperature"] == "cold"]
-            warm = [row for row in rows if row["route"] == route and row["temperature"] == "warm"]
-            signature = wire_signature(cold[0])
-            assert len(cold) == len(warm) == TRIALS
-            assert all(wire_signature(row) == signature for row in cold)
-            assert not discovery_events(signature)
-            assert all(not wire_signature(row) for row in warm)
-        matched_fields = ("initially_absent_paths", "preseeded_dependency_paths",
-                          "initially_missing_raw_nar_bytes", "result")
-        for trial in range(1, TRIALS + 1):
-            pair = [row for row in rows if row["trial"] == trial and row["temperature"] == "cold"]
-            expected = ["http-cache", "oci-cache"] if trial % 2 else ["oci-cache", "http-cache"]
-            assert [row["route"] for row in pair] == expected
-            assert all(pair[0][field] == pair[1][field] for field in matched_fields)
+        assert phase_contracts["baseline"] == phase_contracts["shared-producer"], "A/B builds did not transfer the same signed workload"
+        (results / "comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
         status["status"] = "passed"
-        status["measurements"] = ROWS_PER_PHASE
+        status["measurements"] = len(PHASES) * ROWS_PER_PHASE
     except Unavailable as error:
         status.update(status="unavailable", reason=str(error))
         print("::notice title=Hosted benchmark unavailable::" + str(error))
@@ -330,7 +379,7 @@ def main():
         read_command("git", "checkout", "--detach", original)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(f"Hosted benchmark ({variant}): **{status['status']}**. "
-                          f"{status.get('reason', f'{TRIALS} matched package trials per route/phase; {ROWS_PER_PHASE} cold/warm measurements.')}\n")
+                          f"{status.get('reason', f'{TRIALS} matched package trials per route/phase; {len(PHASES) * ROWS_PER_PHASE} cold/warm measurements.')}\n")
 
 
 if __name__ == "__main__":
