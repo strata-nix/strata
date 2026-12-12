@@ -7,46 +7,82 @@ concurrency:
   group: hosted-benchmark-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  benchmark:
+  compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        variant: [upstream]
+        variant: [upstream, determinate]
+    env:
+      VARIANT: ${{ matrix.variant }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check keepalive meter framing and connection receipts
+      - name: Check existing keepalive meter
         run: python3 -B tests/benchmark_meter_test.py
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-          extra_nix_config: |
-            build-dir = /nix/var/nix/strata-hosted-nix-build
-      - name: Restore read-only Nix build cache
-        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      - name: Cache Nix builds
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025
         continue-on-error: true
         with:
           version: v3.1.0
           upstream-cache-filter: true
-          read-only: true
-      - name: Prepare traversable hosted Nix build directory
-        run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
-      - name: Enable hosted test namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Compare the exact combined Strata build against native HTTP
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
-      - name: Retain bounded benchmark receipts
+      - name: Prepare exact product and locked source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR=$RUNNER_TEMP
+          product=720902bdb1f6a856ce2ca7c4b8a206e4d4fa15a1
+          snapshot=$RUNNER_TEMP/eager-git-product
+          git worktree add --detach "$snapshot" "$product"
+          test "$(git -C "$snapshot" rev-parse HEAD)" = "$product"
+          test "$(git -C "$snapshot" rev-parse 'HEAD^{tree}')" = df476a58158448233b6decd3e143bf4a9a32c8a5
+          deps=$RUNNER_TEMP/eager-git-deps
+          mkdir -p "$deps"
+          echo "Preparing exact source evaluation binaries and locked nixpkgs fixture (not timed)"
+          test -x /usr/bin/time
+          for attr in "plugin-$VARIANT" "nix-$VARIANT" strata portable-tools; do
+            nix build --no-update-lock-file --max-jobs 1 --cores 2 --out-link "$deps/$attr" "path:$snapshot#$attr"
+          done
+          revision=$(python3 -c 'import json,sys; lock=json.load(open(sys.argv[1])); print(lock["nodes"][lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]]["locked"]["rev"])' "$snapshot/flake.lock")
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          git_fixture=$RUNNER_TEMP/nixpkgs-fixture.git
+          git init --bare "$git_fixture"
+          git -C "$git_fixture" fetch --depth=1 --no-tags https://github.com/NixOS/nixpkgs.git "$revision"
+          git -C "$git_fixture" update-ref refs/heads/fixture FETCH_HEAD
+          git -C "$git_fixture" symbolic-ref HEAD refs/heads/fixture
+          test "$(git -C "$git_fixture" rev-parse refs/heads/fixture)" = "$revision"
+          nix flake prefetch --json --out-link "$deps/source" "github:NixOS/nixpkgs/$revision" > "$deps/prefetch.json"
+          source_path=$(python3 - "$snapshot/flake.lock" "$deps/prefetch.json" <<'PY'
+          import json, sys
+          lock = json.load(open(sys.argv[1]))
+          locked = lock["nodes"][lock["nodes"][lock["root"]]["inputs"]["nixpkgs"]]["locked"]
+          prefetched = json.load(open(sys.argv[2]))
+          assert prefetched["hash"] == locked["narHash"]
+          print(prefetched["storePath"])
+          PY
+          )
+          test -d "$source_path"
+          "$deps/portable-tools/bin/python3" -B tests/eager_git_benchmark.py \
+            --root "$RUNNER_TEMP/eager-git-results" --product "$snapshot" --variant "$VARIANT" \
+            --runtime "$deps/nix-$VARIANT" --strata "$deps/strata" --tools "$deps/portable-tools" \
+            --plugin "$deps/plugin-$VARIANT" --source "$source_path" --source-git "$git_fixture" \
+            --git "$(command -v git)" --trials 5
+      - name: Retain matched measurements and fixture logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: hosted-benchmark-${{ matrix.variant }}
-          path: ${{ runner.temp }}/strata-hosted-results-${{ matrix.variant }}/
+          name: eager-git-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/eager-git-results/result.json
+            ${{ runner.temp }}/eager-git-results/git-daemon.log
+            ${{ runner.temp }}/eager-git-results/registry.log
+            ${{ runner.temp }}/eager-git-deps/prefetch.json
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
