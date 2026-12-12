@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import shlex
 import time
 import sys
 import urllib.request
@@ -40,6 +41,22 @@ def source_fetch_matches(reference, path):
     expected = subprocess.run(["nix-store", "--dump", str(path)], capture_output=True, check=True).stdout
     assert fetched.returncode == 0 and fetched.stdout == expected
     receipts.append({"source_fetch": {"reference": reference, "bytes": len(fetched.stdout), "sha256": hashlib.sha256(fetched.stdout).hexdigest()}})
+
+
+def daemon_build_authentication(offset, operation, output):
+    expected_uri = "/v2/prototype/manifests/" + Path(output).name.split("-", 1)[0]
+    log = (root / "registry.log").read_bytes()
+    requests = []
+    for line in log[offset:].decode().splitlines():
+        fields = dict(token.split("=", 1) for token in shlex.split(line) if "=" in token)
+        if fields.get("http.request.uri") == expected_uri and "auth.user.name" in fields:
+            requests.append({"account": fields["auth.user.name"],
+                             "method": fields.get("http.request.method"),
+                             "uri": fields["http.request.uri"]})
+    assert requests and all(request["account"] == "daemon" for request in requests), requests
+    receipts.append({"daemon_authentication": {"operation": operation, "output": output,
+                     "log_start_byte": offset, "log_end_byte": len(log),
+                     "manifest_requests": requests}})
 
 
 def metadata_config(reference, embedded=True):
@@ -232,7 +249,9 @@ try:
         else:
             raise RuntimeError("isolated native daemon did not open socket")
         os.environ["NIX_REMOTE"] = "unix://" + str(socket)
+        daemon_build_start = (root / "registry.log").stat().st_size
         assert run("nix", "build", "--no-link", "--print-out-paths", source_uri) == output
+        daemon_build_authentication(daemon_build_start, "source-output-substitution", output)
         assert Path(output).read_text().splitlines()[0] == "OCI_SOURCE_OK:FOD_OK"
         closure = run("nix", "path-info", "--recursive", output).splitlines()
         assert sorted(closure) == sorted(handoff["closure"])
@@ -240,7 +259,9 @@ try:
         assert not Path(aux["output"]).exists() and not Path(aux["drv"]).exists()
         run("nix", "copy", "--from", cache_uri, aux["drv"])
         assert not Path(aux["output"]).exists()
+        daemon_build_start = (root / "registry.log").stat().st_size
         assert run("nix", "build", "--no-link", "--print-out-paths", aux["drv"] + "^out") == aux["output"]
+        daemon_build_authentication(daemon_build_start, "ca-output-substitution", aux["output"])
         assert Path(aux["output"], aux["member"]).read_text() == "STRATA_DEBUG_MEMBER\n"
         trace = run("nix", "store", "build-trace", "info", aux["drv"] + "^out")
         assert Path(aux["output"]).name in trace
@@ -250,9 +271,6 @@ try:
         run("nix", "flake", "archive", "--json", source_uri)
         registry.terminate()
         registry.wait()
-        authenticated_requests = sum("auth.user.name=daemon" in line for line in (root / "registry.log").read_text().splitlines())
-        assert authenticated_requests > 0
-        receipts.append({"daemon_authentication": {"administrator_account_requests": authenticated_requests, "client_setting_not_used_for_daemon": True}})
         run("nix", "store", "verify", "--sigs-needed", "1", *closure)
         receipts.append({"consumer_closure": closure, "registry_stopped": True})
         assert run("nix", "eval", "--offline", "--raw", source_uri + "#value") == "nested:nested"
@@ -442,6 +460,18 @@ try:
             reject_import("incomplete-cache", "cache closure is incomplete")
         finally:
             held_dependency.rename(dependency_info)
+        # A matching hash cannot satisfy a differently named closure member.
+        changed_dependency = dependency.split("-", 1)[0] + "-different-name"
+        assert changed_dependency != dependency
+        changed_references = [changed_dependency if ref == dependency else ref for ref in references]
+        root_info.write_bytes(b"".join(
+            ("References: " + " ".join(changed_references) + "\n").encode()
+            if line.startswith(b"References: ") else line
+            for line in original_root.splitlines(keepends=True)))
+        try:
+            reject_import("different-name-cache", "cache closure is incomplete")
+        finally:
+            root_info.write_bytes(original_root)
         # A truncated metadata export missing a required field is also rejected.
         root_info.write_bytes(b"".join(line for line in original_root.splitlines(keepends=True)
                                       if not line.startswith(b"StorePath: ")))

@@ -48,10 +48,19 @@ stdenv.mkDerivation {
   doInstallCheck = true;
   installCheckPhase = ''
     export HOME=$TMPDIR/home
-    mkdir -p "$HOME"
-    NIX_CONFIG='experimental-features = nix-command flakes' \
-      ${nix}/bin/nix --option plugin-files $out/lib/strata/libstrata-nix.so \
-      store info --store dummy://
+    export NIX_CONF_DIR=$TMPDIR/conf NIX_USER_CONF_FILES=/dev/null
+    mkdir -p "$HOME" "$NIX_CONF_DIR"
+    export NIX_CONFIG="experimental-features = nix-command flakes
+    plugin-files = $out/lib/strata/libstrata-nix.so
+    store = dummy://"
+    ${nix}/bin/nix store info --store dummy://
+    ${nix}/bin/nix store info --store oci://registry.example.invalid/install-check
+    ${nix}/bin/nix store info --store oci+http://registry.example.invalid/install-check
+    test "$(${nix}/bin/nix eval --json --expr '
+      let url = "oci://registry.example.invalid/source@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+          input = builtins.parseFlakeRef url;
+      in input.type == "oci" && input.url == url
+    ')" = true
   '';
   passthru = { inherit nix transport; };
   meta = {
