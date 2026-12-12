@@ -16,6 +16,7 @@ oci-client = { git = "https://github.com/strata-nix/rust-oci-client.git", rev = 
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+cxx = "=1.0.199"
 anyhow = "1"
 base64 = "0.22"
 fastrand = "2"
@@ -36,3 +37,6 @@ xz2 = "0.1.7"
 
 [dev-dependencies]
 sha2 = "0.10"
+
+[build-dependencies]
+cxx-build = "=1.0.199"

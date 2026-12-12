@@ -7,16 +7,7 @@ use oci_client::client::{
 use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
 use std::{io::Read, sync::Mutex, time::Duration};
 
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct NarRecoverySettings {
-    pub attempts: u32,
-    pub delay_ms: u32,
-    pub rate_limited_delay_ms: u32,
-    pub max_delay_ms: u32,
-    pub jitter: u8,
-    pub determinate: u8,
-}
+pub use crate::bridge::ffi::NarRecoverySettings;
 
 impl NarRecoverySettings {
     pub(crate) fn policy(self) -> BlobRecovery {

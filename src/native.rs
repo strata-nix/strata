@@ -1,7 +1,7 @@
 use super::*;
 
 type Sink = extern "C" fn(*mut c_void, *const u8, usize) -> c_int;
-pub(super) unsafe fn input<'a>(p: *const c_char) -> Result<&'a str> {
+unsafe fn input<'a>(p: *const c_char) -> Result<&'a str> {
     ensure!(!p.is_null(), "null input");
     Ok(unsafe { CStr::from_ptr(p) }.to_str()?)
 }
@@ -12,14 +12,14 @@ unsafe fn set_string(p: *mut *mut c_char, s: String) {
         }
     }
 }
-fn transfer(mut file: File, sink: Sink, ctx: *mut c_void) -> Result<()> {
+pub(super) fn transfer(mut file: File, mut sink: impl FnMut(&[u8]) -> i32) -> Result<()> {
     let mut b = [0; 65536];
     loop {
         let n = file.read(&mut b)?;
         if n == 0 {
             break;
         }
-        ensure!(sink(ctx, b.as_ptr(), n) == 0, "Nix sink rejected bytes");
+        ensure!(sink(&b[..n]) == 0, "Nix sink rejected bytes");
     }
     Ok(())
 }
@@ -30,22 +30,11 @@ pub(super) fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_
             *error = std::ptr::null_mut();
         }
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(e)) => {
-            let missing = is_missing(&e);
-            unsafe {
-                set_string(error, format!("{e:#}"));
-            }
-            if missing { 1 } else { -1 }
-        }
-        Err(_) => {
-            unsafe {
-                set_string(error, "Rust transport panic".into());
-            }
-            -1
-        }
+    let status = bridge::call(f);
+    if status.code != 0 {
+        unsafe { set_string(error, status.message) };
     }
+    status.code
 }
 /// Native settings borrowed for one synchronous FFI call.
 #[repr(C)]
@@ -55,9 +44,7 @@ pub struct StrataTransportSettings {
     pub connect_timeout: u64,
     pub stalled_download_timeout: u64,
 }
-pub(super) unsafe fn transport_settings(
-    value: *const StrataTransportSettings,
-) -> Result<TransportSettings> {
+unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<TransportSettings> {
     let value = unsafe { value.as_ref() }.context("null transport settings")?;
     Ok(TransportSettings {
         netrc_file: unsafe { input(value.netrc_file)? }.into(),
@@ -72,29 +59,6 @@ pub(super) unsafe fn transport_settings(
 /// On success the caller owns the returned descriptor and must close it exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_source_get_fd(
-    reference: *const c_char,
-    settings: *const StrataTransportSettings,
-    fd: *mut c_int,
-    resolved: *mut *mut c_char,
-    error: *mut *mut c_char,
-) -> c_int {
-    unsafe {
-        strata_session_source_get_fd(
-            &CacheReadSession::default(),
-            reference,
-            settings,
-            fd,
-            resolved,
-            error,
-        )
-    }
-}
-
-/// # Safety
-/// Session and all borrowed inputs and outputs must live through this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_session_source_get_fd(
-    session: *const CacheReadSession,
     reference: *const c_char,
     settings: *const StrataTransportSettings,
     fd: *mut c_int,
@@ -116,8 +80,9 @@ pub unsafe extern "C" fn strata_session_source_get_fd(
             !fd.is_null() && !resolved.is_null(),
             "missing source output"
         );
-        let session = unsafe { session.as_ref() }.context("null source session")?;
+        let session = CacheReadSession::default();
         let (file, id) = session.run_sync(
+            None,
             session
                 .recovery
                 .run(source_get(unsafe { input(reference)? }, &unsafe {
@@ -131,81 +96,6 @@ pub unsafe extern "C" fn strata_session_source_get_fd(
             *fd = file.into_raw_fd();
         }
         Ok(())
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
-    Box::into_raw(Box::new(CacheReadSession::default()))
-}
-
-/// # Safety
-/// The suffix must be a valid C string for this call. The interrupt
-/// function must remain callable throughout the session.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_native_session_new(
-    interrupted: Option<extern "C" fn() -> c_int>,
-    policy: transport::NarRecoverySettings,
-    suppress: u8,
-    download_kib: u32,
-    agent_suffix: *const c_char,
-) -> *mut CacheReadSession {
-    let mut recovery = recovery::Recovery::new(policy, suppress != 0);
-    recovery.options = oci_transport::RequestOptions {
-        download_kib,
-        agent_suffix: unsafe { CStr::from_ptr(agent_suffix) }.to_bytes().to_vec(),
-    };
-    Box::into_raw(Box::new(CacheReadSession {
-        interrupted,
-        recovery: Arc::new(recovery),
-        ..Default::default()
-    }))
-}
-
-/// # Safety
-/// Session must remain live until return. Free a non-null result with strata_free.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_session_disabled(session: *const CacheReadSession) -> *mut c_char {
-    let mut reason = std::ptr::null_mut();
-    if let Some(session) = unsafe { session.as_ref() }
-        && let Some(cause) = session.recovery.cause()
-    {
-        unsafe { set_string(&mut reason, cause) };
-    }
-    reason
-}
-
-/// # Safety
-/// Session must be null or owned by the caller. All calls into the session must
-/// have returned. Accepted metadata requests own their inputs and drain on close.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_free(session: *mut CacheReadSession) {
-    if !session.is_null() {
-        drop(unsafe { Box::from_raw(session) });
-    }
-}
-
-/// # Safety
-/// Session and other input/output pointers remain valid for the synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_get(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    sink: Option<Sink>,
-    ctx: *mut c_void,
-    error: *mut *mut c_char,
-) -> c_int {
-    ffi(error, || {
-        let session = unsafe { session.as_ref() }.context("null read session")?;
-        let file = session.run_sync(session.recovery.run(cache_get_read(
-            unsafe { input(repository)? },
-            &unsafe { transport_settings(settings)? },
-            unsafe { input(key)? },
-            Some(&session.pool),
-        )))?;
-        transfer(file, sink.context("null sink")?, ctx)
     })
 }
 
@@ -284,106 +174,6 @@ impl Drop for NarStream {
 }
 
 /// # Safety
-/// All pointers are borrowed for this call. On success the caller owns *out.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_nar_open(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    recovery: *const transport::NarRecoverySettings,
-    key: *const c_char,
-    file_size: u64,
-    out: *mut *mut NarStream,
-    error: *mut *mut c_char,
-) -> c_int {
-    ffi(error, || {
-        let out = unsafe { out.as_mut() }.context("null stream output")?;
-        *out = std::ptr::null_mut();
-        let session = unsafe { session.as_ref() }.context("null read session")?;
-        let recovery = *unsafe { recovery.as_ref() }.context("null NAR recovery settings")?;
-        let mut interrupt = session.interrupt.subscribe();
-        let d = stream_descriptor(unsafe { input(key)? }, file_size)?;
-        let r = session.recovery.options.sync_scope(|| {
-            Registry::new_read(
-                unsafe { input(repository)? },
-                &unsafe { transport_settings(settings)? },
-                Some(&session.pool),
-            )
-        })?;
-        // Leave four native reader chunks of room for download/restore overlap.
-        let (reader, writer) = tokio::io::duplex(256 * 1024);
-        let failures = session.recovery.clone();
-        let stream = NarStream::spawn(session, reader, async move {
-            tokio::select! {
-                biased;
-                Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
-                result = failures.run(async {
-                    r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
-                    r.transport.stage_blob(
-                        &r.reference, &d, writer, recovery.policy(),
-                        |retry| tokio::time::sleep(recovery.delay(retry)),
-                    ).await
-                }) => result,
-            }
-        })?;
-        *out = Box::into_raw(Box::new(stream));
-        Ok(())
-    })
-}
-
-/// # Safety
-/// The caller exclusively owns the stream and a writable buffer of capacity bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_nar_read(
-    stream: *mut NarStream,
-    data: *mut u8,
-    capacity: usize,
-    count: *mut usize,
-    error: *mut *mut c_char,
-) -> c_int {
-    ffi(error, || {
-        let stream = unsafe { stream.as_mut() }.context("null NAR stream")?;
-        let count = unsafe { count.as_mut() }.context("null read count")?;
-        ensure!(!data.is_null() && capacity != 0, "empty NAR buffer");
-        *count = stream.read(unsafe { std::slice::from_raw_parts_mut(data, capacity) })?;
-        Ok(())
-    })
-}
-
-/// # Safety
-/// Stream must be null or owned, with no outstanding reads.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_nar_free(stream: *mut NarStream) {
-    if !stream.is_null() {
-        drop(unsafe { Box::from_raw(stream) });
-    }
-}
-
-/// # Safety
-/// Session and other input/output pointers remain valid for the synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_has(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    error: *mut *mut c_char,
-) -> c_int {
-    let mut exists = false;
-    let result = ffi(error, || {
-        let session = unsafe { session.as_ref() }.context("null read session")?;
-        exists = session.run_sync(session.recovery.run(cache_has_read(
-            unsafe { input(repository)? },
-            &unsafe { transport_settings(settings)? },
-            unsafe { input(key)? },
-            Some(&session.pool),
-        )))?;
-        Ok(())
-    });
-    if result == 0 && !exists { 1 } else { result }
-}
-
-/// # Safety
 /// Pointers must be valid C strings/output pointers for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_get(
@@ -400,7 +190,8 @@ pub unsafe extern "C" fn strata_cache_get(
             &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
         ))?;
-        transfer(file, sink.context("null sink")?, ctx)
+        let sink = sink.context("null sink")?;
+        transfer(file, |data| sink(ctx, data.as_ptr(), data.len()))
     })
 }
 type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
@@ -411,6 +202,18 @@ pub(super) fn read_source(
     metadata: bool,
 ) -> Result<File> {
     let source = source.context("null source")?;
+    read_upload(
+        |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
+        size_hint,
+        metadata,
+    )
+}
+
+pub(super) fn read_upload(
+    mut source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    size_hint: usize,
+    metadata: bool,
+) -> Result<File> {
     let limit = match (metadata, size_hint) {
         (true, 0) => Some(MAX_METADATA_BYTES),
         (true, size) => {
@@ -432,7 +235,7 @@ pub(super) fn read_source(
             ((limit - total).saturating_add(1)).min(buffer.len() as u64) as usize
         });
         ensure!(
-            source(ctx, buffer.as_mut_ptr(), capacity, &mut n) == 0,
+            source(&mut buffer[..capacity], &mut n) == 0,
             "Nix source rejected read"
         );
         ensure!(n <= capacity, "Nix source returned invalid length");
@@ -467,57 +270,37 @@ pub unsafe extern "C" fn strata_cache_put(
     size_hint: usize,
     error: *mut *mut c_char,
 ) -> c_int {
-    unsafe {
-        strata_session_cache_put(
-            &CacheReadSession::default(),
-            repository,
-            settings,
-            key,
-            source,
-            ctx,
-            size_hint,
-            error,
-        )
-    }
-}
-
-/// # Safety
-/// Session and all borrowed inputs and outputs must live through this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_session_cache_put(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    source: Option<ReadSource>,
-    ctx: *mut c_void,
-    size_hint: usize,
-    error: *mut *mut c_char,
-) -> c_int {
     ffi(error, || {
         let key = unsafe { input(key)? };
-        let metadata = if let Some(kind) = cache_objects::kind(key) {
-            kind.is_metadata()
-        } else if key.starts_with("nar/") {
-            native_nar_descriptor(key)?;
-            false
-        } else {
-            let hash = key
-                .strip_suffix(".narinfo")
-                .context("unsupported native cache write key")?;
-            store_hash(hash)?;
-            true
-        };
-        let bytes = read_source(source, ctx, size_hint, metadata)?;
-        let session = unsafe { session.as_ref() }.context("null upload session")?;
-        session.run_sync(session.recovery.options.scope(cache_put(
-            unsafe { input(repository)? },
-            &unsafe { transport_settings(settings)? },
-            key,
-            bytes,
-            size_hint,
-        )))
+        let bytes = read_source(source, ctx, size_hint, is_metadata(key)?)?;
+        let session = CacheReadSession::default();
+        session.run_sync(
+            None,
+            session.recovery.options.scope(cache_put(
+                unsafe { input(repository)? },
+                &unsafe { transport_settings(settings)? },
+                key,
+                bytes,
+                size_hint,
+            )),
+        )
     })
+}
+
+pub(super) fn is_metadata(key: &str) -> Result<bool> {
+    let metadata = if let Some(kind) = cache_objects::kind(key) {
+        kind.is_metadata()
+    } else if key.starts_with("nar/") {
+        native_nar_descriptor(key)?;
+        false
+    } else {
+        let hash = key
+            .strip_suffix(".narinfo")
+            .context("unsupported native cache write key")?;
+        store_hash(hash)?;
+        true
+    };
+    Ok(metadata)
 }
 /// # Safety
 /// Input/output pointers must remain valid for the synchronous call.

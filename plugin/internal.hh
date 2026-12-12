@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strata.h"
+#include "strata/src/bridge.rs.h"
 #include "nix/fetchers/cache.hh"
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/fetchers/fetch-to-store.hh"
@@ -43,19 +43,26 @@ namespace {
 using namespace nix;
 using namespace nix::fetchers;
 
-using RustString = std::unique_ptr<char, decltype(&strata_free)>;
+inline rust::Slice<const uint8_t> bridgeBytes(std::string_view value)
+{
+    return {reinterpret_cast<const uint8_t *>(value.data()), value.size()};
+}
 
-// Keep the backing strings alive for the complete synchronous Rust call.
+struct NativeInterrupt final : strata::Interrupt {
+    bool interrupted() const noexcept override { return getInterrupted(); }
+};
+
+// The bridge borrows these strings for one call. Queued requests copy them before return.
 struct NativeTransportSettings {
     std::string netrc = fileTransferSettings.netrcFile.get().string();
     std::string ca = fileTransferSettings.caFile.get()
         ? fileTransferSettings.caFile.get()->string() : "";
-    strata_transport_settings value{
-        netrc.c_str(), ca.c_str(), fileTransferSettings.connectTimeout.get(),
+    strata::Settings value{
+        bridgeBytes(netrc), bridgeBytes(ca), fileTransferSettings.connectTimeout.get(),
         fileTransferSettings.stalledDownloadTimeout.get()};
 };
 
-inline strata_nar_recovery_settings globalRecovery()
+inline strata::NarRecoverySettings globalRecovery()
 {
     return {
         fileTransferSettings.tries.get(),
@@ -71,15 +78,10 @@ inline strata_nar_recovery_settings globalRecovery()
     };
 }
 
-inline int interrupted() noexcept
+inline rust::Box<strata::CacheReadSession> nativeSession(strata::NarRecoverySettings policy, bool suppress)
 {
-    return getInterrupted() ? 1 : 0;
-}
-
-inline strata_cache_read_session * nativeSession(strata_nar_recovery_settings policy, bool suppress)
-{
-    return strata_native_session_new(interrupted, policy, suppress,
-        fileTransferSettings.downloadSpeed.get(), fileTransferSettings.userAgentSuffix.get().c_str());
+    return strata::native_session(policy, suppress,
+        fileTransferSettings.downloadSpeed.get(), bridgeBytes(fileTransferSettings.userAgentSuffix.get()));
 }
 
 inline bool supportedScheme(std::string_view scheme)

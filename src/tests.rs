@@ -247,9 +247,9 @@ fn native_nar_stream_recovers_but_requires_the_final_digest() {
             }
         });
         let session = CacheReadSession::default();
-        let settings = StrataTransportSettings {
-            netrc_file: c"/dev/null".as_ptr(),
-            ca_file: c"".as_ptr(),
+        let settings = bridge::ffi::Settings {
+            netrc_file: b"/dev/null",
+            ca_file: b"",
             connect_timeout: 2,
             stalled_download_timeout: 2,
         };
@@ -261,44 +261,31 @@ fn native_nar_stream_recovers_but_requires_the_final_digest() {
             jitter: 0,
             determinate: 0,
         };
-        let mut stream = std::ptr::null_mut();
-        let mut error = std::ptr::null_mut();
-        let status = unsafe {
-            strata_nar_open(
-                &session,
-                repository.as_ptr(),
-                &settings,
-                &recovery,
-                key.as_ptr(),
-                4,
-                &mut stream,
-                &mut error,
-            )
-        };
-        assert_eq!(status, 0);
+        let mut status = bridge::ffi::Status::default();
+        let mut stream = bridge::nar_open(
+            &session,
+            repository.as_bytes(),
+            &settings,
+            recovery,
+            key.as_bytes(),
+            4,
+            &mut status,
+        );
+        assert_eq!(status.code, 0);
         let mut bytes = Vec::new();
         let mut buffer = [0; 4];
         let end = loop {
             let mut count = 0;
-            let status = unsafe {
-                strata_nar_read(
-                    stream,
-                    buffer.as_mut_ptr(),
-                    buffer.len(),
-                    &mut count,
-                    &mut error,
-                )
-            };
-            if status != 0 || count == 0 {
-                break status;
+            status = bridge::nar_read(&mut stream, &mut buffer, &mut count);
+            if status.code != 0 || count == 0 {
+                break status.code;
             }
             bytes.extend_from_slice(&buffer[..count]);
         };
-        unsafe { strata_nar_free(stream) };
-        if !error.is_null() {
-            let message = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy();
+        drop(stream);
+        if end != 0 {
+            let message = status.message;
             assert!(message.contains("Digest error"), "{message}");
-            unsafe { strata_free(error) };
         }
         assert_eq!(end, expected_status);
         assert_eq!(bytes, format!("bl{suffix}").as_bytes());

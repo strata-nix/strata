@@ -2,19 +2,20 @@
 
 namespace {
 // C++ exceptions must never cross the Rust callback boundary.
-struct Transfer {
+struct Transfer final : strata::Output {
     Sink & sink;
     std::exception_ptr error;
 
-    static int write(void * context, const unsigned char * bytes, size_t length) noexcept
+    explicit Transfer(Sink & sink) : sink(sink) {}
+
+    int32_t write(rust::Slice<const uint8_t> bytes) noexcept override
     {
-        auto & transfer = *static_cast<Transfer *>(context);
         try {
             checkInterrupt();
-            transfer.sink(std::string_view(reinterpret_cast<const char *>(bytes), length));
+            sink(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
             return 0;
         } catch (...) {
-            transfer.error = std::current_exception();
+            error = std::current_exception();
             return -1;
         }
     }
@@ -28,22 +29,23 @@ struct Transfer {
     }
 };
 
-struct Upload {
+struct Upload final : strata::Input {
     Source & source;
     std::exception_ptr error;
 
-    static int read(void * context, unsigned char * bytes, size_t capacity, size_t * count) noexcept
+    explicit Upload(Source & source) : source(source) {}
+
+    int32_t read(rust::Slice<uint8_t> bytes, size_t & count) noexcept override
     {
-        auto & upload = *static_cast<Upload *>(context);
-        *count = 0;
+        count = 0;
         try {
             checkInterrupt();
-            *count = upload.source.read(reinterpret_cast<char *>(bytes), capacity);
+            count = source.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
             return 0;
         } catch (EndOfFile &) {
             return 0;
         } catch (...) {
-            upload.error = std::current_exception();
+            error = std::current_exception();
             return -1;
         }
     }
@@ -57,7 +59,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
     Setting<uint32_t> rateDelay{this, 0, "retry-delay-rate-limited", "Initial OCI 429/503 delay in milliseconds."};
     Setting<uint32_t> maxDelay{this, 0, "retry-max-delay", "Maximum OCI read backoff in milliseconds."};
 
-    strata_nar_recovery_settings recovery() const
+    strata::NarRecoverySettings recovery() const
     {
         auto value = globalRecovery();
         if (retryAttempts.isOverridden())
@@ -99,8 +101,7 @@ struct OCIStore final : virtual BinaryCacheStore {
 #else
     static constexpr bool suppress = true;
 #endif
-    std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
-        readSession{nativeSession(config->recovery(), suppress), strata_cache_read_session_free};
+    rust::Box<strata::CacheReadSession> readSession{nativeSession(config->recovery(), suppress)};
     std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
@@ -117,9 +118,9 @@ struct OCIStore final : virtual BinaryCacheStore {
     void init() override
     {
         // Nix can copy the interrupt handler before unregistering it.
-        readInterrupt = createInterruptCallback([weak = weak_from_this(), session = readSession.get()] {
+        readInterrupt = createInterruptCallback([weak = weak_from_this(), session = &*readSession] {
             if (auto owner = weak.lock())
-                strata_cache_read_session_interrupt(session);
+                strata::interrupt(*session);
         });
         auto cacheKey = config->getReference().render(/*withParams=*/false);
 #ifdef STRATA_DETERMINATE
@@ -166,32 +167,30 @@ struct OCIStore final : virtual BinaryCacheStore {
             throw Error("Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches");
         // Rust validates the native key and binds it to the OCI artifact.
         // BinaryCacheStore owns the optional metadata formats and their writers.
-        Upload upload{source, {}};
-        char * errorRaw = nullptr;
+        Upload upload{source};
         NativeTransportSettings transport;
+        NativeInterrupt probe;
         checkInterrupt();
-        auto result = strata_session_cache_put(readSession.get(),
-            transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, path.c_str(),
-            Upload::read, &upload, sizeHint, &errorRaw);
-        RustString error(errorRaw, strata_free);
+        auto result = strata::cache_put(*readSession, probe,
+            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            transport.value, bridgeBytes(path), upload, sizeHint);
         if (upload.error)
             std::rethrow_exception(upload.error);
         checkInterrupt();
-        if (result != 0)
-            throw Error("Strata OCI upload failed: %s", error ? error.get() : "unknown transport error");
+        if (result.code != 0)
+            throw Error("Strata OCI upload failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
     }
     void checkEnabled() const
     {
         checkInterrupt();
-        RustString cause(strata_session_disabled(readSession.get()), strata_free);
-        if (!cause)
+        rust::String cause;
+        if (!strata::disabled(*readSession, cause))
             return;
 #ifdef STRATA_DETERMINATE
         throw SubstituterDisabled("substituter '%s' is disabled", config->getHumanReadableURI());
 #else
         throw Error("substituter '%s' is temporarily disabled after an OCI transfer failure: %s",
-            config->getHumanReadableURI(), cause.get());
+            config->getHumanReadableURI(), cause.c_str());
 #endif
     }
 
@@ -199,37 +198,41 @@ struct OCIStore final : virtual BinaryCacheStore {
     {
         if (path == "nix-cache-info")
             return true;
-        char * errorRaw = nullptr;
         NativeTransportSettings transport;
+        NativeInterrupt probe;
         checkEnabled();
-        auto result = strata_cache_read_session_has(
-            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, path.c_str(), &errorRaw);
-        RustString error(errorRaw, strata_free);
+        auto result = strata::cache_has(*readSession, probe,
+            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            transport.value, bridgeBytes(path));
         checkInterrupt();
-        if (result == 0 || result == 1)
-            return result == 0;
-        throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
+        if (result.code == 0 || result.code == 1)
+            return result.code == 0;
+        throw Error("Strata OCI lookup failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
     }
-    struct MetadataRead {
+    struct MetadataRead final : strata::Completion {
         std::shared_ptr<Store> owner;
         Callback<std::optional<std::string>> callback;
         static inline thread_local bool delivering = false;
 
-        static void complete(void * context, int status, const char * data, size_t size, const char * error) noexcept
+        MetadataRead(std::shared_ptr<Store> owner, Callback<std::optional<std::string>> callback) noexcept
+            : owner(std::move(owner)), callback(std::move(callback)) {}
+
+        void complete(int32_t status, rust::Slice<const uint8_t> data, rust::Slice<const uint8_t> error) noexcept override
         {
-            std::unique_ptr<MetadataRead> read(static_cast<MetadataRead *>(context));
             delivering = true;
             try {
                 checkInterrupt();
                 if (status == 1)
-                    read->callback(std::nullopt);
+                    callback(std::nullopt);
                 else if (status == 0)
-                    read->callback(std::string(data, size));
-                else
-                    throw Error("Strata OCI transfer failed: %s", error ? error : "object unavailable");
+                    callback(std::string(reinterpret_cast<const char *>(data.data()), data.size()));
+                else {
+                    std::string message = error.empty() ? "object unavailable"
+                        : std::string(reinterpret_cast<const char *>(error.data()), error.size());
+                    throw Error("Strata OCI transfer failed: %s", message);
+                }
             } catch (...) {
-                read->callback.rethrow();
+                callback.rethrow();
             }
             delivering = false;
         }
@@ -252,17 +255,17 @@ struct OCIStore final : virtual BinaryCacheStore {
             auto repository = transportURL(validateURL(config->scheme + "://" + config->authority));
             NativeTransportSettings transport;
             auto connections = fileTransferSettings.httpConnections.get();
-            auto submit = realisation ? strata_cache_read_session_realisation : strata_cache_read_session_narinfo;
+            auto submit = realisation ? strata::submit_realisation : strata::submit_narinfo;
             // Nothing may throw after moving the callback. Keep a second owner
             // until submission returns, even if Rust completes immediately.
             static_assert(std::is_nothrow_move_constructible_v<decltype(callback)>);
-            auto read = new MetadataRead{owner, std::move(callback)};
+            auto read = std::make_unique<MetadataRead>(owner, std::move(callback));
             submit(
-                readSession.get(), repository.c_str(), &transport.value, path.c_str(), connections,
-                MetadataRead::complete, read);
+                *readSession, bridgeBytes(repository), transport.value, bridgeBytes(path), connections,
+                std::move(read));
             // Cover an interrupt between checkInterrupt() and subscription.
             if (getInterrupted())
-                strata_cache_read_session_interrupt(readSession.get());
+                strata::interrupt(*readSession);
         } catch (...) {
             callback.rethrow();
         }
@@ -352,26 +355,24 @@ struct OCIStore final : virtual BinaryCacheStore {
         auto decoder = makeDecompressionSink(codec, *gate);
         NativeTransportSettings transport;
         auto recovery = config->recovery();
-        char * errorRaw = nullptr;
-        strata_nar_stream * raw = nullptr;
-        auto check = [&](int status) {
-            RustString error(errorRaw, strata_free);
+        strata::Status status;
+        auto check = [&](strata::Status & result) {
             checkInterrupt();
-            if (status == 1)
+            if (result.code == 1)
                 throw SubstituteGone("OCI cache has no '%s'", info->url);
-            if (status != 0)
-                throw Error("Strata OCI transfer failed: %s", error ? error.get() : "unknown transport error");
+            if (result.code != 0)
+                throw Error("Strata OCI transfer failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
         };
         checkEnabled();
-        auto result = strata_nar_open(
-            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, &recovery, info->url.c_str(), info->fileSize, &raw, &errorRaw);
-        std::unique_ptr<strata_nar_stream, decltype(&strata_nar_free)> stream(raw, strata_nar_free);
-        check(result);
+        auto stream = strata::nar_open(*readSession,
+            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            transport.value, recovery, bridgeBytes(info->url), info->fileSize, status);
+        check(status);
         std::vector<unsigned char> buffer(64 * 1024);
         while (true) {
-            size_t count;
-            check(strata_nar_read(stream.get(), buffer.data(), buffer.size(), &count, &errorRaw));
+            size_t count = 0;
+            status = strata::nar_read(*stream, {buffer.data(), buffer.size()}, count);
+            check(status);
             if (!count)
                 break; // EOF only after a successful producer join and OCI verification.
             (*decoder)({reinterpret_cast<const char *>(buffer.data()), count});
@@ -390,21 +391,19 @@ struct OCIStore final : virtual BinaryCacheStore {
             sink("StoreDir: " + storeDir + "\nWantMassQuery: 0\nPriority: 40\n");
             return;
         }
-        Transfer transfer{sink, {}};
-        char * errorRaw = nullptr;
+        Transfer transfer{sink};
         NativeTransportSettings transport;
+        NativeInterrupt probe;
         checkEnabled();
-        auto result = strata_cache_read_session_get(
-            readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, path.c_str(),
-            Transfer::write, &transfer, &errorRaw);
-        RustString error(errorRaw, strata_free);
+        auto result = strata::cache_get(*readSession, probe,
+            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            transport.value, bridgeBytes(path), transfer);
         if (transfer.error)
             std::rethrow_exception(transfer.error);
         checkInterrupt();
-        if (result == 1)
+        if (result.code == 1)
             throw NoSuchBinaryCacheFile("OCI cache has no '%s'", path);
-        transfer.check(result, error.get());
+        transfer.check(result.code, result.message.empty() ? nullptr : result.message.c_str());
     }
 };
 

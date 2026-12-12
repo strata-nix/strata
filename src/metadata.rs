@@ -1,52 +1,49 @@
 //! One live driver for a native read session's current-thread Tokio runtime.
 use super::*;
-use std::{collections::HashMap, ptr, thread};
+use std::{collections::HashMap, thread};
 use tokio::{sync::mpsc, task::JoinSet};
 
-type Done = extern "C" fn(*mut c_void, c_int, *const c_char, usize, *const c_char);
-
-struct Completion {
-    done: Option<Done>,
-    context: *mut c_void,
+enum Recipient {
+    Native(cxx::UniquePtr<bridge::ffi::Completion>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<(i32, String)>),
 }
 
-// SAFETY: The caller transfers exclusive ownership, including permission to
-// complete on another thread. Rust never dereferences the opaque context.
-unsafe impl Send for Completion {}
+pub(super) struct Completion(Option<Recipient>);
 
 impl Completion {
-    fn finish(mut self, result: Result<String>) {
-        let error;
-        let (status, data, message) = match result {
-            Ok(text) => (0, text, ptr::null()),
-            Err(e) if is_missing(&e) => (1, String::new(), ptr::null()),
-            Err(e) => {
-                error = CString::new(format!("{e:#}").replace('\0', " ")).unwrap();
-                (-1, String::new(), error.as_ptr())
+    pub(super) fn new(done: cxx::UniquePtr<bridge::ffi::Completion>) -> Self {
+        Self(Some(Recipient::Native(done)))
+    }
+
+    fn deliver(&mut self, status: i32, data: &[u8], error: &[u8]) {
+        match self.0.take() {
+            Some(Recipient::Native(mut done)) => {
+                if let Some(callback) = done.as_mut() {
+                    callback.complete(status, data, error);
+                }
             }
-        };
-        self.done.take().unwrap()(
-            self.context,
-            status,
-            data.as_ptr().cast(),
-            data.len(),
-            message,
-        );
+            #[cfg(test)]
+            Some(Recipient::Test(tx)) => {
+                let _ = tx.send((status, String::from_utf8_lossy(error).into_owned()));
+            }
+            None => {}
+        }
+    }
+
+    fn finish(mut self, result: Result<String>) {
+        match result {
+            Ok(text) => self.deliver(0, text.as_bytes(), &[]),
+            Err(e) if is_missing(&e) => self.deliver(1, &[], &[]),
+            Err(e) => self.deliver(-1, &[], format!("{e:#}").replace('\0', " ").as_bytes()),
+        }
     }
 }
 
 impl Drop for Completion {
     fn drop(&mut self) {
         // Includes unwind during submission and abandonment of queued jobs.
-        if let Some(done) = self.done.take() {
-            done(
-                self.context,
-                -1,
-                ptr::null(),
-                0,
-                c"metadata read cancelled".as_ptr(),
-            );
-        }
+        self.deliver(-1, &[], b"metadata read cancelled");
     }
 }
 
@@ -187,104 +184,38 @@ fn run(
     }
 }
 
-/// # Safety
-/// Session must remain valid through the call from the Nix signal thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_interrupt(session: *const CacheReadSession) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(session) = unsafe { session.as_ref() } {
-            session.interrupt.send_replace(());
-        }
-    }));
+pub(super) fn narinfo_key(key: &str) -> Result<()> {
+    store_hash(
+        key.strip_suffix(".narinfo")
+            .context("expected narinfo key")?,
+    )?;
+    Ok(())
 }
 
-/// # Safety
-/// Inputs are borrowed through submission. The non-throwing callback takes
-/// ownership of context exactly once, possibly inline or on another thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_narinfo(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    connections: usize,
-    done: Done,
-    context: *mut c_void,
-) {
-    unsafe {
-        submit(
-            session,
-            repository,
-            settings,
-            key,
-            connections,
-            Completion {
-                done: Some(done),
-                context,
-            },
-            |key| {
-                store_hash(
-                    key.strip_suffix(".narinfo")
-                        .context("expected narinfo key")?,
-                )?;
-                Ok(())
-            },
-        );
-    }
+pub(super) fn realisation_key(key: &str) -> Result<()> {
+    ensure!(
+        cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
+        "expected native realisation key"
+    );
+    Ok(())
 }
 
-/// # Safety
-/// Inputs are borrowed through submission. The non-throwing callback takes
-/// ownership of context exactly once, possibly inline or on another thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_read_session_realisation(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    connections: usize,
-    done: Done,
-    context: *mut c_void,
-) {
-    unsafe {
-        submit(
-            session,
-            repository,
-            settings,
-            key,
-            connections,
-            Completion {
-                done: Some(done),
-                context,
-            },
-            |key| {
-                ensure!(
-                    cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
-                    "expected native realisation key"
-                );
-                Ok(())
-            },
-        );
-    }
-}
-
-unsafe fn submit(
-    session: *const CacheReadSession,
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
+pub(super) fn submit(
+    session: &CacheReadSession,
+    repository: &[u8],
+    settings: &bridge::ffi::Settings<'_>,
+    key: &[u8],
     connections: usize,
     completion: Completion,
     validate_key: impl FnOnce(&str) -> Result<()>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let prepare = || -> Result<_> {
-            let session = unsafe { session.as_ref() }.context("null read session")?;
-            let key = unsafe { input(key)? };
+            let key = bridge::text(key)?;
             validate_key(key)?;
             let request = Request {
-                repository: unsafe { input(repository)? }.to_owned(),
-                settings: unsafe { transport_settings(settings)? },
+                repository: bridge::text(repository)?.to_owned(),
+                settings: settings.owned()?,
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
@@ -318,23 +249,8 @@ mod tests {
 
     type Reply = (c_int, String);
 
-    extern "C" fn record(
-        ctx: *mut c_void,
-        status: c_int,
-        _: *const c_char,
-        _: usize,
-        message: *const c_char,
-    ) {
-        // Each test keeps the sender alive until after the driver drains.
-        let sender = unsafe { &*ctx.cast::<sync::Sender<Reply>>() };
-        let text = if message.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(message) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        let _ = sender.send((status, text));
+    fn record(tx: &sync::Sender<Reply>) -> Completion {
+        Completion(Some(Recipient::Test(tx.clone())))
     }
 
     #[test]
@@ -420,7 +336,6 @@ mod tests {
     #[test]
     fn rejection_and_unwind_each_complete_once() {
         let (tx, rx) = sync::channel::<Reply>();
-        let context = ptr::from_ref(&tx).cast_mut().cast();
         let session = CacheReadSession::default();
         let (sender, receiver) = mpsc::unbounded_channel();
         drop(receiver);
@@ -428,30 +343,28 @@ mod tests {
             sender: Some(sender),
             thread: None,
         });
-        let settings = StrataTransportSettings {
-            netrc_file: c"".as_ptr(),
-            ca_file: c"".as_ptr(),
+        let settings = bridge::ffi::Settings {
+            netrc_file: b"",
+            ca_file: b"",
             connect_timeout: 1,
             stalled_download_timeout: 1,
         };
-        for target in [ptr::null(), &session] {
-            unsafe {
-                strata_cache_read_session_narinfo(
-                    target,
-                    c"oci://example.invalid/cache".as_ptr(),
-                    &settings,
-                    c"00000000000000000000000000000000.narinfo".as_ptr(),
-                    1,
-                    record,
-                    context,
-                );
-            }
+        for key in [
+            b"invalid".as_slice(),
+            b"00000000000000000000000000000000.narinfo",
+        ] {
+            submit(
+                &session,
+                b"oci://example.invalid/cache",
+                &settings,
+                key,
+                1,
+                record(&tx),
+                narinfo_key,
+            );
         }
         let panic = std::panic::catch_unwind(|| {
-            let _guard = Completion {
-                done: Some(record),
-                context,
-            };
+            let _guard = record(&tx);
             panic!("submission interrupted");
         });
         assert!(panic.is_err());
@@ -460,7 +373,7 @@ mod tests {
         assert_eq!(
             replies,
             [
-                (-1, "null read session".into()),
+                (-1, "expected narinfo key".into()),
                 (-1, "metadata driver closed".into()),
                 (-1, "metadata read cancelled".into()),
             ]
@@ -470,11 +383,10 @@ mod tests {
     #[test]
     fn realisation_submission_only_accepts_native_build_trace_keys() {
         let (tx, rx) = sync::channel::<Reply>();
-        let context = ptr::from_ref(&tx).cast_mut().cast();
         let session = CacheReadSession::default();
-        let settings = StrataTransportSettings {
-            netrc_file: c"".as_ptr(),
-            ca_file: c"".as_ptr(),
+        let settings = bridge::ffi::Settings {
+            netrc_file: b"",
+            ca_file: b"",
             connect_timeout: 1,
             stalled_download_timeout: 1,
         };
@@ -487,15 +399,15 @@ mod tests {
             c"build-trace-v2/00000000000000000000000000000000-test.drv/...doi",
         ];
         let accepted = c"build-trace-v2/00000000000000000000000000000000-test.drv/out.doi";
-        let submit = |key: &CStr| unsafe {
-            strata_cache_read_session_realisation(
+        let submit = |key: &CStr| {
+            submit(
                 &session,
-                c"oci://example.invalid/cache".as_ptr(),
+                b"oci://example.invalid/cache",
                 &settings,
-                key.as_ptr(),
+                key.to_bytes(),
                 1,
-                record,
-                context,
+                record(&tx),
+                realisation_key,
             );
         };
         for key in rejected {
@@ -531,7 +443,7 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         for i in 0..3 {
             if i == 2 {
-                unsafe { strata_cache_read_session_interrupt(&session) };
+                bridge::interrupt(&session);
             }
             let request = Request {
                 repository: String::new(),
@@ -541,10 +453,7 @@ mod tests {
                 recovery: session.recovery.clone(),
                 limit: 1,
             };
-            let completion = Completion {
-                done: Some(record),
-                context: ptr::from_ref(&tx).cast_mut().cast(),
-            };
+            let completion = record(&tx);
             sender.send((request, completion)).unwrap();
         }
         drop(sender);

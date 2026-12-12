@@ -1,0 +1,387 @@
+//! Synchronous CXX entry points. The existing session drives asynchronous work.
+use crate::{
+    CacheReadSession, NarStream, Registry, TransportSettings, cache_get_read, cache_has_read,
+    is_missing, metadata, native, recovery, stream_descriptor,
+};
+use anyhow::{Context, Result, bail, ensure};
+use ffi::{Input, Interrupt, NarRecoverySettings, Output, Settings, SourceResult, Status};
+use std::{os::fd::IntoRawFd, pin::Pin, sync::Arc};
+
+#[cxx::bridge(namespace = "strata")]
+pub(crate) mod ffi {
+    #[derive(Default)]
+    struct Settings<'a> {
+        netrc_file: &'a [u8],
+        ca_file: &'a [u8],
+        connect_timeout: u64,
+        stalled_download_timeout: u64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct NarRecoverySettings {
+        attempts: u32,
+        delay_ms: u32,
+        rate_limited_delay_ms: u32,
+        max_delay_ms: u32,
+        jitter: u8,
+        determinate: u8,
+    }
+
+    #[derive(Default)]
+    struct Status {
+        code: i32,
+        message: String,
+    }
+
+    struct SourceResult {
+        status: Status,
+        fd: i32,
+        digest: String,
+    }
+
+    // SAFETY: these methods are noexcept. Buffers and the probe are borrowed
+    // only for the call. Only Completion is passed by ownership.
+    unsafe extern "C++" {
+        include!("strata/include/callbacks.hh");
+
+        type Interrupt;
+        fn interrupted(self: &Interrupt) -> bool;
+        type Output;
+        fn write(self: Pin<&mut Output>, data: &[u8]) -> i32;
+        type Input;
+        fn read(self: Pin<&mut Input>, data: &mut [u8], count: &mut usize) -> i32;
+        type Completion;
+        fn complete(self: Pin<&mut Completion>, status: i32, data: &[u8], error: &[u8]);
+    }
+
+    extern "Rust" {
+        type CacheReadSession;
+        type NarSlot;
+        fn native_session(
+            policy: NarRecoverySettings,
+            suppress: bool,
+            download_kib: u32,
+            suffix: &[u8],
+        ) -> Box<CacheReadSession>;
+        fn interrupt(session: &CacheReadSession);
+        fn disabled(session: &CacheReadSession, cause: &mut String) -> bool;
+        fn fetch_source(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            reference: &[u8],
+            settings: &Settings<'_>,
+        ) -> SourceResult;
+        fn cache_has(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+        ) -> Status;
+        fn cache_get(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+            sink: Pin<&mut Output>,
+        ) -> Status;
+        fn cache_put(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+            source: Pin<&mut Input>,
+            size_hint: usize,
+        ) -> Status;
+        fn submit_narinfo(
+            session: &CacheReadSession,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+            connections: usize,
+            done: UniquePtr<Completion>,
+        );
+        fn submit_realisation(
+            session: &CacheReadSession,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+            connections: usize,
+            done: UniquePtr<Completion>,
+        );
+        fn nar_open(
+            session: &CacheReadSession,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            policy: NarRecoverySettings,
+            key: &[u8],
+            file_size: u64,
+            status: &mut Status,
+        ) -> Box<NarSlot>;
+        fn nar_read(stream: &mut NarSlot, data: &mut [u8], count: &mut usize) -> Status;
+    }
+}
+
+// SAFETY: the sole owner transfers a Nix callback and a strong Store reference.
+// The submission or delivery thread invokes it once and destroys it locally.
+// It is never shared, and neither synchronous adapter leaves its caller.
+unsafe impl Send for ffi::Completion {}
+
+impl Settings<'_> {
+    pub(super) fn owned(&self) -> Result<TransportSettings> {
+        Ok(TransportSettings {
+            netrc_file: text(self.netrc_file)?.to_owned(),
+            ca_file: text(self.ca_file)?.to_owned(),
+            connect_timeout: self.connect_timeout,
+            stalled_download_timeout: self.stalled_download_timeout,
+        })
+    }
+}
+
+pub(super) fn call(f: impl FnOnce() -> Result<()>) -> Status {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => Status::default(),
+        Ok(Err(e)) => Status {
+            code: if is_missing(&e) { 1 } else { -1 },
+            message: format!("{e:#}").replace('\0', " "),
+        },
+        Err(_) => Status {
+            code: -1,
+            message: "Rust transport panic".into(),
+        },
+    }
+}
+
+pub(super) fn text(value: &[u8]) -> Result<&str> {
+    ensure!(!value.contains(&0), "unexpected NUL in native input");
+    Ok(std::str::from_utf8(value)?)
+}
+
+fn native_session(
+    policy: NarRecoverySettings,
+    suppress: bool,
+    download_kib: u32,
+    suffix: &[u8],
+) -> Box<CacheReadSession> {
+    let mut recovery = recovery::Recovery::new(policy, suppress);
+    recovery.options = oci_transport::RequestOptions {
+        download_kib,
+        agent_suffix: suffix.to_vec(),
+    };
+    Box::new(CacheReadSession {
+        recovery: Arc::new(recovery),
+        ..Default::default()
+    })
+}
+
+pub(super) fn interrupt(session: &CacheReadSession) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.interrupt.send_replace(());
+    }));
+}
+
+fn disabled(session: &CacheReadSession, cause: &mut String) -> bool {
+    if let Some(message) = session.recovery.cause() {
+        *cause = message.replace('\0', " ");
+        true
+    } else {
+        false
+    }
+}
+
+fn fetch_source(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    reference: &[u8],
+    settings: &Settings<'_>,
+) -> SourceResult {
+    source_result(session, Some(probe), reference, settings)
+}
+
+pub(super) fn source_result(
+    session: &CacheReadSession,
+    probe: Option<&Interrupt>,
+    reference: &[u8],
+    settings: &Settings<'_>,
+) -> SourceResult {
+    let mut fd = -1;
+    let mut digest = String::new();
+    let status = call(|| {
+        let (file, id) = session.run_sync(
+            probe,
+            session
+                .recovery
+                .run(crate::source_get(text(reference)?, &settings.owned()?)),
+        )?;
+        digest = id;
+        fd = file.into_raw_fd();
+        Ok(())
+    });
+    SourceResult { status, fd, digest }
+}
+
+fn cache_has(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+) -> Status {
+    let mut exists = false;
+    let mut status = call(|| {
+        exists = session.run_sync(
+            Some(probe),
+            session.recovery.run(cache_has_read(
+                text(repository)?,
+                &settings.owned()?,
+                text(key)?,
+                Some(&session.pool),
+            )),
+        )?;
+        Ok(())
+    });
+    if status.code == 0 && !exists {
+        status.code = 1;
+    }
+    status
+}
+
+fn cache_get(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+    mut sink: Pin<&mut Output>,
+) -> Status {
+    call(|| {
+        let file = session.run_sync(
+            Some(probe),
+            session.recovery.run(cache_get_read(
+                text(repository)?,
+                &settings.owned()?,
+                text(key)?,
+                Some(&session.pool),
+            )),
+        )?;
+        native::transfer(file, |data| sink.as_mut().write(data))
+    })
+}
+
+fn cache_put(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+    mut source: Pin<&mut Input>,
+    size_hint: usize,
+) -> Status {
+    call(|| {
+        let key = text(key)?;
+        let bytes = native::read_upload(
+            |data, count| source.as_mut().read(data, count),
+            size_hint,
+            native::is_metadata(key)?,
+        )?;
+        session.run_sync(
+            Some(probe),
+            session.recovery.options.scope(crate::cache_put(
+                text(repository)?,
+                &settings.owned()?,
+                key,
+                bytes,
+                size_hint,
+            )),
+        )
+    })
+}
+
+fn submit_narinfo(
+    session: &CacheReadSession,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+    connections: usize,
+    done: cxx::UniquePtr<ffi::Completion>,
+) {
+    metadata::submit(
+        session,
+        repository,
+        settings,
+        key,
+        connections,
+        metadata::Completion::new(done),
+        metadata::narinfo_key,
+    );
+}
+fn submit_realisation(
+    session: &CacheReadSession,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+    connections: usize,
+    done: cxx::UniquePtr<ffi::Completion>,
+) {
+    metadata::submit(
+        session,
+        repository,
+        settings,
+        key,
+        connections,
+        metadata::Completion::new(done),
+        metadata::realisation_key,
+    );
+}
+
+// A failed open has no stream. A successful open has one exclusive owner
+// whose destructor preserves NarStream's existing abort and join behavior.
+pub(crate) struct NarSlot(Option<NarStream>);
+
+pub(super) fn nar_open(
+    session: &CacheReadSession,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    recovery: NarRecoverySettings,
+    key: &[u8],
+    file_size: u64,
+    status: &mut Status,
+) -> Box<NarSlot> {
+    let mut out = Box::new(NarSlot(None));
+    *status = call(|| {
+        let mut interrupt = session.interrupt.subscribe();
+        let d = stream_descriptor(text(key)?, file_size)?;
+        let r = session.recovery.options.sync_scope(|| {
+            Registry::new_read(text(repository)?, &settings.owned()?, Some(&session.pool))
+        })?;
+        // Leave four native reader chunks of room for download/restore overlap.
+        let (reader, writer) = tokio::io::duplex(256 * 1024);
+        let failures = session.recovery.clone();
+        let stream = NarStream::spawn(session, reader, async move {
+            tokio::select! {
+                biased;
+                Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
+                result = failures.run(async {
+                    r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
+                    r.transport.stage_blob(
+                        &r.reference, &d, writer, recovery.policy(),
+                        |retry| tokio::time::sleep(recovery.delay(retry)),
+                    ).await
+                }) => result,
+            }
+        })?;
+        out.0 = Some(stream);
+        Ok(())
+    });
+    out
+}
+
+pub(super) fn nar_read(stream: &mut NarSlot, data: &mut [u8], count: &mut usize) -> Status {
+    call(|| {
+        ensure!(!data.is_empty(), "empty NAR buffer");
+        *count = stream.0.as_mut().context("null NAR stream")?.read(data)?;
+        Ok(())
+    })
+}

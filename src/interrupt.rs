@@ -10,11 +10,15 @@ tokio::task_local! {
 }
 
 impl CacheReadSession {
-    pub(crate) fn run_sync<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    pub(crate) fn run_sync<T>(
+        &self,
+        probe: Option<&crate::bridge::ffi::Interrupt>,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let mut signal = self.interrupt.subscribe();
         // A callback copied before subscription might already have fired.
         ensure!(
-            !self.interrupted.is_some_and(|check| check() != 0),
+            !probe.is_some_and(|check| check.interrupted()),
             "OCI transfer interrupted"
         );
         self.runtime()?
@@ -61,10 +65,10 @@ mod tests {
     #[test]
     fn stalled_source_request_interrupts_without_transferring_a_descriptor() {
         use std::{
-            ffi::{CStr, CString},
+            ffi::CString,
             io::{BufRead, BufReader},
             net::TcpListener,
-            ptr, thread,
+            thread,
             time::{Duration, Instant},
         };
 
@@ -107,34 +111,13 @@ mod tests {
             // No response: cancellation and runtime cleanup must close the socket.
             assert_eq!(request.read(&mut [0]).unwrap(), 0);
         });
-        let settings = crate::StrataTransportSettings {
-            netrc_file: c"".as_ptr(),
-            ca_file: c"".as_ptr(),
-            connect_timeout: 0,
-            stalled_download_timeout: 0,
-        };
-        let mut fd = -2;
-        let mut resolved = ptr::null_mut();
-        let mut error = ptr::null_mut();
-        let status = unsafe {
-            crate::strata_session_source_get_fd(
-                &session,
-                reference.as_ptr(),
-                &settings,
-                &mut fd,
-                &mut resolved,
-                &mut error,
-            )
-        };
+        let settings = crate::bridge::ffi::Settings::default();
+        let result = crate::bridge::source_result(&session, None, reference.as_bytes(), &settings);
         drop(session);
         server.join().unwrap();
-        assert_eq!((status, fd), (-1, -1));
-        assert!(resolved.is_null());
-        assert!(!error.is_null());
-        let message = unsafe { CStr::from_ptr(error) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { crate::strata_free(error) };
+        assert_eq!((result.status.code, result.fd), (-1, -1));
+        assert!(result.digest.is_empty());
+        let message = result.status.message;
         assert!(message.contains("interrupted"), "{message}");
     }
 
@@ -143,7 +126,7 @@ mod tests {
         let session = CacheReadSession::default();
         let guard = std::sync::Arc::new(());
         let held = guard.clone();
-        let result = session.run_sync(async {
+        let result = session.run_sync(None, async {
             let _held = held;
             session.interrupt.send_replace(());
             assert!(check().is_err());
@@ -151,6 +134,6 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::sync::Arc::strong_count(&guard), 1);
-        session.run_sync(async { Ok(check()?) }).unwrap();
+        session.run_sync(None, async { Ok(check()?) }).unwrap();
     }
 }

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 mod artifact;
+mod bridge;
 mod cache_files;
 mod cache_objects;
 mod interrupt;
@@ -328,7 +329,6 @@ fn is_missing(error: &anyhow::Error) -> bool {
 pub struct CacheReadSession {
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,
-    interrupted: Option<extern "C" fn() -> c_int>,
     recovery: Arc<recovery::Recovery>,
     pool: Arc<ReadPool>,
     runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,

@@ -129,25 +129,20 @@ struct OCIInputScheme final : InputScheme {
         // Native Nix owns decoding, content addressing and the store object lifetime.
         // OCI always returns a native materialized store object accessor, including
         // when the evaluator lazily handles other source trees.
-        int fdRaw = -1;
-        char * digestRaw = nullptr;
-        char * errorRaw = nullptr;
         NativeTransportSettings transport;
+        NativeInterrupt probe;
         // Nix may invoke a copied callback after unregistration. Keep only
         // the Rust session alive in that copy, never a borrowed descriptor.
-        auto session = std::shared_ptr<strata_cache_read_session>(
-            nativeSession(globalRecovery(), false), strata_cache_read_session_free);
-        auto cancel = createInterruptCallback([session] { strata_cache_read_session_interrupt(session.get()); });
+        auto session = std::make_shared<rust::Box<strata::CacheReadSession>>(nativeSession(globalRecovery(), false));
+        auto cancel = createInterruptCallback([session] { strata::interrupt(**session); });
         checkInterrupt();
-        auto result = strata_session_source_get_fd(session.get(),
-            transportURL(validateURL(reference)).c_str(), &transport.value,
-            &fdRaw, &digestRaw, &errorRaw);
-        AutoCloseFD fd(fdRaw);
-        RustString digest(digestRaw, strata_free), error(errorRaw, strata_free);
+        auto result = strata::fetch_source(**session, probe,
+            bridgeBytes(transportURL(validateURL(reference))), transport.value);
+        AutoCloseFD fd(result.fd);
         checkInterrupt();
-        if (result != 0)
-            throw Error("Strata OCI transfer failed: %s", error ? error.get() : "object unavailable");
-        if (!digest)
+        if (result.status.code != 0)
+            throw Error("Strata OCI transfer failed: %s", result.status.message.empty() ? "object unavailable" : result.status.message.c_str());
+        if (result.digest.empty())
             throw Error("OCI source transport did not return a manifest digest");
         if (!fd)
             throw Error("OCI source transport did not return a file descriptor");
@@ -160,7 +155,7 @@ struct OCIInputScheme final : InputScheme {
             path.erase(at);
         else if (colon != std::string::npos && colon > slash)
             path.erase(colon);
-        path += "@" + std::string(digest.get());
+        path += "@" + std::string(result.digest);
         url.path = pathToUrlPath(std::filesystem::path(path));
         reference = url.to_string();
         if (!pinned(reference))
