@@ -1220,7 +1220,8 @@ pub unsafe extern "C" fn strata_nar_open(
             &unsafe { transport_settings(settings)? },
             Some(&session.pool),
         )?;
-        let (reader, writer) = tokio::io::duplex(1024 * 1024);
+        // Leave four native reader chunks of room for download/restore overlap.
+        let (reader, writer) = tokio::io::duplex(256 * 1024);
         let stream = NarStream::spawn(session, reader, async move {
             tokio::select! {
                 biased;
