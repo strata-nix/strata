@@ -1,4 +1,4 @@
-/// Refuse excess encoded bytes before forwarding any of them to the spool.
+/// Refuse excess encoded bytes before forwarding any of them to the sink.
 /// Unknown descriptor sizes use no arbitrary payload cap.
 pub(crate) struct ExpectedSizeWriter<W> {
     inner: W,
@@ -11,8 +11,9 @@ impl<W> ExpectedSizeWriter<W> {
             remaining: size,
         }
     }
-    pub(crate) fn complete(&self) -> bool {
-        self.remaining == Some(0)
+    /// Check only after the client has verified the digest at transfer EOF.
+    pub(crate) fn matches_declared_size(&self) -> bool {
+        matches!(self.remaining, None | Some(0))
     }
     pub(crate) fn into_inner(self) -> W {
         self.inner
@@ -72,11 +73,18 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let mut writer = ExpectedSizeWriter::new(Vec::new(), Some(3));
-                writer.write_all(b"abc").await.unwrap();
+                writer.write_all(b"ab").await.unwrap();
+                assert!(!writer.matches_declared_size());
+                writer.write_all(b"c").await.unwrap();
+                assert!(writer.matches_declared_size());
                 assert!(writer.write_all(b"d").await.is_err());
                 assert_eq!(writer.into_inner(), b"abc");
+                let mut writer = ExpectedSizeWriter::new(Vec::new(), Some(0));
+                assert!(writer.matches_declared_size());
+                assert!(writer.write_all(b"x").await.is_err());
                 let mut writer = ExpectedSizeWriter::new(Vec::new(), None);
                 writer.write_all(b"unknown native size").await.unwrap();
+                assert!(writer.matches_declared_size());
                 assert_eq!(writer.into_inner(), b"unknown native size");
             });
     }

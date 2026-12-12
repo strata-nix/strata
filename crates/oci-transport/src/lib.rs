@@ -120,21 +120,16 @@ impl Transport {
         use futures_util::future::{Either, select};
         use tokio::io::AsyncReadExt;
 
-        let (mut cancel, mut writer) = tokio::io::split(pipe);
+        let (mut cancel, writer) = tokio::io::split(pipe);
         let pull = async {
-            // A legacy Nix32 key without FileSize has only a digest. Keep
-            // the verified spool for that case, behind the same native gate.
-            if d.size == -1 {
-                let mut file = tokio::fs::File::from_std(self.pull_blob(reference, d).await?);
-                tokio::io::copy(&mut file, &mut writer).await?;
-                return Ok(());
-            }
-            crate::validate_descriptor(d, false)?;
-            let mut output = streaming::ExpectedSizeWriter::new(writer, Some(d.size as u64));
+            // Only a native Nix32 key without FileSize can carry the -1 sentinel.
+            crate::validate_descriptor(d, true)?;
+            let mut output =
+                streaming::ExpectedSizeWriter::new(writer, (d.size >= 0).then_some(d.size as u64));
             self.client
                 .pull_blob(reference, d.digest.as_str(), &mut output)
                 .await?;
-            ensure!(output.complete(), "blob identity mismatch");
+            ensure!(output.matches_declared_size(), "blob identity mismatch");
             Ok(())
         };
         // Only the producer writes. EOF in the reverse direction means the sink quit.
