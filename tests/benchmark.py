@@ -410,11 +410,11 @@ http:
                         assert sorted(absent) == baseline_absent[workload], "transport trials have different initial stores"
                         trial_config = os.environ["NIX_CONFIG"] + "trusted-public-keys = " + public.read_text().strip() + "\n"
                         sandbox = [str(Path(args.tools) / "bin/bwrap"), "--die-with-parent", "--unshare-user",
-                                   "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run",
+                                   "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp",
                                    "--ro-bind", str(work), str(work),
                                    "--bind", str(trial_root / "store/nix/store"), "/nix/store",
                                    "--bind", str(trial_root / "store/nix/var/nix"), "/nix/var/nix",
-                                   "--bind", str(trial_work), str(trial_work), "--tmpfs", "/tmp", "--clearenv",
+                                   "--bind", str(trial_work), str(trial_work), "--clearenv",
                                    "--setenv", "HOME", str(trial_work / "home"), "--setenv", "XDG_CACHE_HOME", str(trial_work / "cache"),
                                    "--setenv", "TMPDIR", str(trial_work / "tmp"), "--setenv", "PATH", os.environ["PATH"],
                                    "--setenv", "NIX_REMOTE", "local", "--setenv", "NIX_CONF_DIR", str(trial_work / "conf"),

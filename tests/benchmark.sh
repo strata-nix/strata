@@ -79,7 +79,7 @@ if [[ -n $seed_prefix ]]; then
   "$launcher" --die-with-parent --unshare-user --ro-bind / / --proc /proc --dev /dev \
     --ro-bind "$seed_prefix/nix/store" /nix/store \
     --ro-bind "$seed_prefix/nix/var/nix" /nix/var/nix \
-    --bind "$root" "$root" --tmpfs /tmp --clearenv \
+    --tmpfs /tmp --bind "$root" "$root" --clearenv \
     --setenv HOME "$root/work/home" --setenv TMPDIR "$root/tmp" \
     --setenv NIX_CONF_DIR "$root/work/conf" --setenv NIX_USER_CONF_FILES /dev/null \
     --setenv NIX_CONFIG 'experimental-features = nix-command read-only-local-store' \
@@ -90,10 +90,10 @@ else
   nix copy --no-check-sigs --to "local?root=$root/producer-store" "$runtime" "$plugin" "$strata" "$tools" "${source_seed[@]}" "$output"
 fi
 "$launcher" --die-with-parent --unshare-user --unshare-net \
-  --ro-bind / / --proc /proc --dev /dev --tmpfs /run \
+  --ro-bind / / --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
   --bind "$root" "$root" "${source_bind[@]}" \
   --bind "$root/producer-store/nix/store" /nix/store \
-  --bind "$root/producer-store/nix/var/nix" /nix/var/nix --tmpfs /tmp \
+  --bind "$root/producer-store/nix/var/nix" /nix/var/nix \
   --clearenv --setenv HOME "$root/work/home" --setenv TMPDIR "$root/tmp" \
   --setenv PATH "$runtime/bin:$strata/bin:$tools/bin" \
   --setenv NIX_REMOTE local --setenv NIX_CONF_DIR "$root/work/conf" \

@@ -26,11 +26,11 @@ for phase in producer consumer; do
 done
 for phase in producer consumer; do
   "$tools/bin/bwrap" --die-with-parent --unshare-user --unshare-net \
-    --ro-bind / / --proc /proc --dev /dev --tmpfs /run \
+    --ro-bind / / --proc /proc --dev /dev --tmpfs /run --tmpfs /tmp \
     --bind "$root/$phase-store/nix/store" /nix/store \
     --bind "$root/$phase-store/nix/var/nix" /nix/var/nix \
     --bind "$root/$phase-work" "$root/$phase-work" \
-    --bind "$root/shared" "$root/shared" --tmpfs /tmp \
+    --bind "$root/shared" "$root/shared" \
     --clearenv --setenv HOME "$root/$phase-work/home" --setenv TMPDIR /tmp \
     --setenv PATH "$nix_package/bin:$strata/bin:$tools/bin" \
     --setenv STRATA_VARIANT "$variant" \
