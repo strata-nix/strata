@@ -6,7 +6,7 @@ mod identity;
 mod streaming;
 use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
-pub use http_transport::{PoolPolicy, ReadPool};
+pub use http_transport::{PoolPolicy, ReadPool, read_attempt};
 pub use identity::{
     FileIdentity, config_descriptor, copy_identity, digest, file_identity, inspect_identity,
     reader_identity, spool, validate_descriptor, verify_manifest_digest,

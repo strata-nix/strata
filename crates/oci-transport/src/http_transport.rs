@@ -6,6 +6,21 @@ use oci_client::{
     transport::{Body, BoxError, EffectiveUrl, Request},
 };
 
+// Keep Retry-After with the read future even on a shared HTTP client.
+// The pinned OCI error type does not expose response headers.
+tokio::task_local! {
+    static RETRY_AFTER: std::cell::RefCell<Option<String>>;
+}
+
+pub async fn read_attempt<T>(read: impl Future<Output = T>) -> (T, Option<String>) {
+    RETRY_AFTER
+        .scope(Default::default(), async {
+            let result = read.await;
+            (result, RETRY_AFTER.with(|hint| hint.take()))
+        })
+        .await
+}
+
 fn validate_policy(config: &ClientConfig) -> Result<()> {
     ensure!(
         !config.accept_invalid_certificates,
@@ -66,6 +81,12 @@ fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
         let http = http.clone();
         async move {
             let response = http.execute(reqwest::Request::try_from(request)?).await?;
+            let _ = RETRY_AFTER.try_with(|hint| {
+                *hint.borrow_mut() = response
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .map(|v| v.to_str().unwrap_or_default().to_owned());
+            });
             let effective_url = response.url().clone();
             let mut response = http::Response::from(response).map(Body::wrap);
             if let Ok(uri) = http::Uri::try_from(effective_url.as_str()) {

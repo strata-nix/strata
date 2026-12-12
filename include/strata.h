@@ -28,8 +28,6 @@ int strata_cache_get(const char *, const strata_transport_settings *settings, co
  * If the last owner is released by a completion, the runner exits after delivery. */
 typedef struct strata_cache_read_session strata_cache_read_session;
 strata_cache_read_session *strata_cache_read_session_new(void);
-/* Non-throwing process interrupt check, valid for the session lifetime. */
-strata_cache_read_session *strata_native_session_new(int (*interrupted)(void));
 int strata_session_source_get_fd(const strata_cache_read_session *, const char *, const strata_transport_settings *, int *, char **, char **);
 void strata_cache_read_session_free(strata_cache_read_session *);
 int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
@@ -42,6 +40,11 @@ typedef struct {
     uint8_t jitter;
     uint8_t determinate;
 } strata_nar_recovery_settings;
+/* Native reads share the SDK retry settings. The non-throwing interrupt
+ * check remains valid for the session lifetime. */
+strata_cache_read_session *strata_native_session_new(int (*interrupted)(void), strata_nar_recovery_settings, uint8_t suppress);
+/* Null when enabled. Free the returned cause with strata_free. */
+char *strata_session_disabled(const strata_cache_read_session *);
 /* Native narFromPath only. On success the caller owns *stream and must free
  * it even on abandonment. Reads are exclusive. A successful zero-byte read
  * is the ONLY verified end. Keep the NAR incomplete until then. */

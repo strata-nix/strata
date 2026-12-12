@@ -54,6 +54,22 @@ struct NativeTransportSettings {
         fileTransferSettings.stalledDownloadTimeout.get()};
 };
 
+strata_nar_recovery_settings globalRecovery()
+{
+    return {
+        fileTransferSettings.tries.get(),
+        fileTransferSettings.retryDelayMs.get(),
+        fileTransferSettings.retryDelayRateLimitedMs.get(),
+        fileTransferSettings.retryMaxDelayMs.get(),
+        fileTransferSettings.retryJitter.get(),
+#ifdef STRATA_DETERMINATE
+        1
+#else
+        0
+#endif
+    };
+}
+
 int interrupted() noexcept
 {
     return getInterrupted() ? 1 : 0;
@@ -263,7 +279,7 @@ struct OCIInputScheme final : InputScheme {
         // Nix may invoke a copied callback after unregistration. Keep only
         // the Rust session alive in that copy, never a borrowed descriptor.
         auto session = std::shared_ptr<strata_cache_read_session>(
-            strata_native_session_new(interrupted), strata_cache_read_session_free);
+            strata_native_session_new(interrupted, globalRecovery(), 0), strata_cache_read_session_free);
         auto cancel = createInterruptCallback([session] { strata_cache_read_session_interrupt(session.get()); });
         checkInterrupt();
         auto result = strata_session_source_get_fd(session.get(),
@@ -325,6 +341,24 @@ struct OCIInputScheme final : InputScheme {
 struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virtual StoreConfig, BinaryCacheStoreConfig {
     std::string scheme = "oci";
     std::string authority;
+    Setting<uint32_t> retryAttempts{this, 0, "retry-attempts", "Total attempts for each OCI read."};
+    Setting<uint32_t> retryDelay{this, 0, "retry-delay", "Initial OCI read retry delay in milliseconds."};
+    Setting<uint32_t> rateDelay{this, 0, "retry-delay-rate-limited", "Initial OCI 429/503 delay in milliseconds."};
+    Setting<uint32_t> maxDelay{this, 0, "retry-max-delay", "Maximum OCI read backoff in milliseconds."};
+
+    strata_nar_recovery_settings recovery() const
+    {
+        auto value = globalRecovery();
+        if (retryAttempts.isOverridden())
+            value.attempts = retryAttempts.get();
+        if (retryDelay.isOverridden())
+            value.delay_ms = retryDelay.get();
+        if (rateDelay.isOverridden())
+            value.rate_limited_delay_ms = rateDelay.get();
+        if (maxDelay.isOverridden())
+            value.max_delay_ms = maxDelay.get();
+        return value;
+    }
 
     OCIStoreConfig(const Params & params) : StoreConfig(params, FilePathType::Unix), BinaryCacheStoreConfig(params)
     {
@@ -349,8 +383,13 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
 
 struct OCIStore final : virtual BinaryCacheStore {
     ref<OCIStoreConfig> config;
+#ifdef STRATA_DETERMINATE
+    const bool suppress = settings.getWorkerSettings().tryFallback.get();
+#else
+    static constexpr bool suppress = true;
+#endif
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
-        readSession{strata_native_session_new(interrupted), strata_cache_read_session_free};
+        readSession{strata_native_session_new(interrupted, config->recovery(), suppress), strata_cache_read_session_free};
     std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
@@ -431,13 +470,27 @@ struct OCIStore final : virtual BinaryCacheStore {
         if (result != 0)
             throw Error("Strata OCI upload failed: %s", error ? error.get() : "unknown transport error");
     }
+    void checkEnabled() const
+    {
+        checkInterrupt();
+        RustString cause(strata_session_disabled(readSession.get()), strata_free);
+        if (!cause)
+            return;
+#ifdef STRATA_DETERMINATE
+        throw SubstituterDisabled("substituter '%s' is disabled", config->getHumanReadableURI());
+#else
+        throw Error("substituter '%s' is temporarily disabled after an OCI transfer failure: %s",
+            config->getHumanReadableURI(), cause.get());
+#endif
+    }
+
     bool fileExists(const std::string & path) override
     {
         if (path == "nix-cache-info")
             return true;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        checkInterrupt();
+        checkEnabled();
         auto result = strata_cache_read_session_has(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(), &errorRaw);
@@ -483,7 +536,7 @@ struct OCIStore final : virtual BinaryCacheStore {
             // A synchronous query from inside delivery cannot wait on its own runner.
             if ((!narinfo && !realisation) || MetadataRead::delivering)
                 return BinaryCacheStore::getFile(path, std::move(callback));
-            checkInterrupt();
+            checkEnabled();
             auto owner = shared_from_this();
             auto repository = transportURL(validateURL(config->scheme + "://" + config->authority));
             NativeTransportSettings transport;
@@ -600,18 +653,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         });
         auto decoder = makeDecompressionSink(codec, *gate);
         NativeTransportSettings transport;
-        const strata_nar_recovery_settings recovery{
-            fileTransferSettings.tries.get(),
-            fileTransferSettings.retryDelayMs.get(),
-            fileTransferSettings.retryDelayRateLimitedMs.get(),
-            fileTransferSettings.retryMaxDelayMs.get(),
-            fileTransferSettings.retryJitter.get(),
-#ifdef STRATA_DETERMINATE
-            1
-#else
-            0
-#endif
-        };
+        auto recovery = config->recovery();
         char * errorRaw = nullptr;
         strata_nar_stream * raw = nullptr;
         auto check = [&](int status) {
@@ -622,7 +664,7 @@ struct OCIStore final : virtual BinaryCacheStore {
             if (status != 0)
                 throw Error("Strata OCI transfer failed: %s", error ? error.get() : "unknown transport error");
         };
-        checkInterrupt();
+        checkEnabled();
         auto result = strata_nar_open(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, &recovery, info->url.c_str(), info->fileSize, &raw, &errorRaw);
@@ -653,7 +695,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-        checkInterrupt();
+        checkEnabled();
         auto result = strata_cache_read_session_get(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),

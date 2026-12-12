@@ -4,6 +4,7 @@ mod cache_files;
 mod cache_objects;
 mod interrupt;
 mod metadata;
+mod recovery;
 mod streaming;
 mod transport;
 pub use artifact::{
@@ -225,10 +226,11 @@ impl Registry {
         configs: &[&str],
         layers: &[&str],
     ) -> Result<(OciImageManifest, String, Option<String>)> {
-        let (bytes, claimed) = self
-            .transport
-            .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
-            .await?;
+        let (bytes, claimed) = recovery::read(|| {
+            self.transport
+                .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
+        })
+        .await?;
         artifact::decode_manifest(
             bytes.as_ref(),
             &claimed,
@@ -256,7 +258,7 @@ impl Registry {
             d.digest.starts_with("sha256:") && d.size >= -1,
             "unsupported blob descriptor"
         );
-        self.transport.pull_blob(&self.reference, d).await
+        recovery::read(|| self.transport.pull_blob(&self.reference, d)).await
     }
     async fn upload_blob(&self, file: File, descriptor: &OciDescriptor) -> Result<()> {
         interrupt::check()?;
@@ -708,7 +710,7 @@ async fn cache_has_read(
         r.transport
             .store_auth_if_needed(&r.reference, &r.auth)
             .await;
-        return r.transport.blob_exists(&r.reference, &d.digest).await;
+        return recovery::read(|| r.transport.blob_exists(&r.reference, &d.digest)).await;
     }
     match cache_get_read(repository, settings, key, pool).await {
         Ok(_) => Ok(true),
@@ -1103,9 +1105,13 @@ pub unsafe extern "C" fn strata_session_source_get_fd(
             "missing source output"
         );
         let session = unsafe { session.as_ref() }.context("null source session")?;
-        let (file, id) = session.run_sync(source_get(unsafe { input(reference)? }, &unsafe {
-            transport_settings(settings)?
-        }))?;
+        let (file, id) = session.run_sync(
+            session
+                .recovery
+                .run(source_get(unsafe { input(reference)? }, &unsafe {
+                    transport_settings(settings)?
+                })),
+        )?;
         // source_get returns the private tempfile at offset zero, only after
         // every existing transport, decoded identity and size check succeeds.
         unsafe {
@@ -1121,6 +1127,7 @@ pub struct CacheReadSession {
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,
     interrupted: Option<extern "C" fn() -> c_int>,
+    recovery: Arc<recovery::Recovery>,
     pool: Arc<ReadPool>,
     runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
 }
@@ -1139,17 +1146,33 @@ impl CacheReadSession {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
-    strata_native_session_new(None)
+    strata_native_session_new(None, Default::default(), 0)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn strata_native_session_new(
     interrupted: Option<extern "C" fn() -> c_int>,
+    policy: transport::NarRecoverySettings,
+    suppress: u8,
 ) -> *mut CacheReadSession {
     Box::into_raw(Box::new(CacheReadSession {
         interrupted,
+        recovery: Arc::new(recovery::Recovery::new(policy, suppress != 0)),
         ..Default::default()
     }))
+}
+
+/// # Safety
+/// Session must remain live until return. Free a non-null result with strata_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_session_disabled(session: *const CacheReadSession) -> *mut c_char {
+    let mut reason = std::ptr::null_mut();
+    if let Some(session) = unsafe { session.as_ref() }
+        && let Some(cause) = session.recovery.cause()
+    {
+        unsafe { set_string(&mut reason, cause) };
+    }
+    reason
 }
 
 /// # Safety
@@ -1176,12 +1199,12 @@ pub unsafe extern "C" fn strata_cache_read_session_get(
 ) -> c_int {
     ffi(error, || {
         let session = unsafe { session.as_ref() }.context("null read session")?;
-        let file = session.run_sync(cache_get_read(
+        let file = session.run_sync(session.recovery.run(cache_get_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
             Some(&session.pool),
-        ))?;
+        )))?;
         transfer(file, sink.context("null sink")?, ctx)
     })
 }
@@ -1287,17 +1310,18 @@ pub unsafe extern "C" fn strata_nar_open(
         )?;
         // Leave four native reader chunks of room for download/restore overlap.
         let (reader, writer) = tokio::io::duplex(256 * 1024);
+        let failures = session.recovery.clone();
         let stream = NarStream::spawn(session, reader, async move {
             tokio::select! {
                 biased;
                 Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
-                result = async {
+                result = failures.run(async {
                     r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
                     r.transport.stage_blob(
                         &r.reference, &d, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
                     ).await
-                } => result,
+                }) => result,
             }
         })?;
         *out = Box::into_raw(Box::new(stream));
@@ -1346,12 +1370,12 @@ pub unsafe extern "C" fn strata_cache_read_session_has(
     let mut exists = false;
     let result = ffi(error, || {
         let session = unsafe { session.as_ref() }.context("null read session")?;
-        exists = session.run_sync(cache_has_read(
+        exists = session.run_sync(session.recovery.run(cache_has_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             unsafe { input(key)? },
             Some(&session.pool),
-        ))?;
+        )))?;
         Ok(())
     });
     if result == 0 && !exists { 1 } else { result }

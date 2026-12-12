@@ -56,6 +56,7 @@ struct Request {
     key: String,
     interrupt: tokio::sync::watch::Receiver<()>,
     limit: usize,
+    recovery: Arc<recovery::Recovery>,
 }
 
 impl Request {
@@ -65,7 +66,7 @@ impl Request {
             // A signal also reaches requests still queued at the time.
             // Closing the sender without a signal drains normally.
             Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
-            result = callback_text(&self.repository, &self.settings, &self.key, &pool) => result,
+            result = self.recovery.run(callback_text(&self.repository, &self.settings, &self.key, &pool)) => result,
         }
     }
 }
@@ -84,9 +85,11 @@ async fn callback_text(
     let bytes = match data {
         Some(data) => artifact::verify_embedded_config(&m.config, &data),
         None => {
-            r.transport
-                .pull_blob_bytes(&r.reference, &m.config, MAX_METADATA_BYTES)
-                .await
+            recovery::read(|| {
+                r.transport
+                    .pull_blob_bytes(&r.reference, &m.config, MAX_METADATA_BYTES)
+            })
+            .await
         }
     }
     .context(ExistingCacheArtifact)?;
@@ -284,6 +287,7 @@ unsafe fn submit(
                 settings: unsafe { transport_settings(settings)? },
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
+                recovery: session.recovery.clone(),
                 limit: if connections == 0 { 25 } else { connections },
             };
             Ok((session.metadata_sender()?, request))
@@ -500,6 +504,7 @@ mod tests {
                 settings: TransportSettings::default(),
                 key: "invalid".into(),
                 interrupt: session.interrupt.subscribe(),
+                recovery: session.recovery.clone(),
                 limit: 1,
             };
             let completion = Completion {

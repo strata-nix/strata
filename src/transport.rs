@@ -7,7 +7,7 @@ use oci_client::client::{
 use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
 use std::{io::Read, sync::Mutex, time::Duration};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct NarRecoverySettings {
     pub attempts: u32,
@@ -28,13 +28,26 @@ impl NarRecoverySettings {
     }
 
     pub(crate) fn delay(self, retry: BlobRetry) -> Duration {
-        let base = match retry.status.map(|status| status.as_u16()) {
+        self.backoff(
+            retry.attempt,
+            retry.status.map(|s| s.as_u16()),
+            retry.retry_after,
+        )
+    }
+
+    pub(crate) fn backoff(
+        self,
+        attempt: u32,
+        status: Option<u16>,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        let base = match status {
             Some(429 | 503) => self.rate_limited_delay_ms,
             _ => self.delay_ms,
         };
-        let shift = retry.attempt.saturating_sub(1).min(31);
+        let shift = attempt.saturating_sub(1).min(31);
         let backoff = ((u64::from(base) << shift).min(u64::from(self.max_delay_ms))) as u32;
-        let floor = retry.retry_after.map_or(0, |delay| {
+        let floor = retry_after.map_or(0, |delay| {
             delay.as_millis().min(u128::from(u32::MAX)) as u32
         });
         let millis = if self.jitter == 0 {
