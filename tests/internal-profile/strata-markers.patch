@@ -35,7 +35,7 @@ index 0ed5c8b..976f797 100644
 +            static_cast<int>(token.size()), token.data(),
 +            static_cast<unsigned long long>(stamp.tv_sec) * 1000000000ULL + stamp.tv_nsec);
 +        if (length > 0 && static_cast<size_t>(length) < sizeof(record))
-+            (void) write(STDERR_FILENO, record, static_cast<size_t>(length));
++            [[maybe_unused]] const auto written = write(STDERR_FILENO, record, static_cast<size_t>(length));
 +    }
 +    errno = savedErrno;
 +}

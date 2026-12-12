@@ -74,7 +74,7 @@
 +        const int size = std::snprintf(
 +            record, sizeof(record), "STRATA_PROFILE %s %.*s %llu\n", event, static_cast<int>(token.size()), token.data(), ns);
 +        if (size > 0 && static_cast<size_t>(size) < sizeof(record))
-+            static_cast<void>(write(STDERR_FILENO, record, static_cast<size_t>(size)));
++            [[maybe_unused]] const auto written = write(STDERR_FILENO, record, static_cast<size_t>(size));
 +    }
 +    errno = savedErrno;
 +}
