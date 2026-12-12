@@ -119,8 +119,10 @@ impl PoolPolicy {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
+        // The locked workspace leaves reqwest's system-proxy feature off,
+        // so automatic proxy discovery on macOS only reads the variables below.
         if validate_policy(config).is_err()
-            || !cfg!(target_os = "linux")
+            || !cfg!(any(target_os = "linux", target_os = "macos"))
             || config.tls_certs_only.is_empty()
             || config.https_proxy.is_some()
             || config.http_proxy.is_some()

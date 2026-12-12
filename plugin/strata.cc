@@ -379,7 +379,7 @@ struct OCIStore final : virtual BinaryCacheStore {
             return true;
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         auto result = strata_cache_read_session_has(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(), &errorRaw);
@@ -589,7 +589,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         Transfer transfer{sink, {}};
         char * errorRaw = nullptr;
         NativeTransportSettings transport;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         auto result = strata_cache_read_session_get(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
             &transport.value, path.c_str(),
