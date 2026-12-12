@@ -20,7 +20,6 @@
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
-#include "nix/store/build-result.hh"
 #include "nix/util/closure.hh"
 #include "nix/util/topo-sort.hh"
 
@@ -559,44 +558,31 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     StorePaths topoSortPaths(const StorePathSet & paths) override
     {
-        if (paths.size() < 2 || MetadataRead::delivering)
+        if (MetadataRead::delivering)
             return Store::topoSortPaths(paths);
 
-        std::unordered_map<StorePath, std::variant<std::shared_ptr<const ValidPathInfo>, std::exception_ptr>> pathInfos;
+        // As in both native HTTP stores, an unavailable requested path
+        // fails the query. Only references within the input set participate.
+        std::unordered_map<StorePath, ref<const ValidPathInfo>> pathInfos;
         StorePathSet queried;
         computeClosure<StorePath>(
             paths,
             queried,
             [store = static_cast<Store *>(this), &pathInfos](const StorePath & path) -> asio::awaitable<StorePathSet> {
-                try {
-                    auto info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
-                        [store, path](Callback<ref<const ValidPathInfo>> callback) {
-                            store->queryPathInfo(path, std::move(callback));
-                        });
-                    pathInfos.emplace(path, info.get_ptr());
-                } catch (InvalidPath &) {
-                    pathInfos.emplace(path, std::shared_ptr<const ValidPathInfo>{});
-                } catch (Interrupted &) {
-                    throw;
-                } catch (...) {
-                    // Report path errors in the same DFS order as Store::topoSortPaths.
-                    pathInfos.emplace(path, std::current_exception());
-                }
-                // All query targets are already roots. The sorter filters references.
+                auto info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
+                    [store, path](Callback<ref<const ValidPathInfo>> callback) {
+                        store->queryPathInfo(path, std::move(callback));
+                    });
+                pathInfos.emplace(path, info);
+                // Every requested path is already a root.
                 co_return StorePathSet{};
             });
 
-        const StorePathSet noReferences;
         auto result = topoSort(paths, [&](const StorePath & path) -> const StorePathSet & {
-            const auto & entry = pathInfos.at(path);
-            if (auto error = std::get_if<std::exception_ptr>(&entry))
-                std::rethrow_exception(*error);
-            const auto & info = std::get<std::shared_ptr<const ValidPathInfo>>(entry);
-            return info ? info->references : noReferences;
+            return pathInfos.at(path)->references;
         });
         if (auto cycle = std::get_if<Cycle<StorePath>>(&result))
-            throw BuildError(
-                BuildResult::Failure::OutputRejected,
+            throw Error(
                 "cycle detected in the references of '%s' from '%s'",
                 printStorePath(cycle->path),
                 printStorePath(cycle->parent));
