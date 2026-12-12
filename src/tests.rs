@@ -1,0 +1,906 @@
+use super::*;
+use oci_transport::reader_identity;
+use sha2::{Digest, Sha256};
+#[test]
+fn explicit_registry_references_preserve_authority() {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    for authority in [
+        "registry",
+        "Registry",
+        "registry-1",
+        "registry:5000",
+        "registry:443",
+        "registry.example",
+        "localhost",
+    ] {
+        for (suffix, tag, hash) in [
+            ("".to_owned(), Some("latest"), None),
+            (":release".to_owned(), Some("release"), None),
+            (format!("@{digest}"), None, Some(digest.as_str())),
+            (
+                format!(":release@{digest}"),
+                Some("release"),
+                Some(digest.as_str()),
+            ),
+        ] {
+            let value = format!("{authority}/team/cache{suffix}");
+            let (selected, reference) = parse_explicit_reference(&value, false).unwrap();
+            assert_eq!(selected, authority);
+            assert_eq!(reference.registry(), authority);
+            assert_eq!(reference.repository(), "team/cache");
+            assert_eq!(reference.tag(), tag);
+            assert_eq!(reference.digest(), hash);
+        }
+    }
+    for authority in [
+        "",
+        "registry name",
+        "-registry",
+        "registry-",
+        "registry:port",
+    ] {
+        assert!(
+            parse_explicit_reference(&format!("{authority}/team/cache"), false).is_err(),
+            "{authority}"
+        );
+    }
+    assert!(parse_explicit_reference("registry/Team/cache", false).is_err());
+}
+
+#[test]
+fn simple_cache_references_preserve_identity() {
+    let hash = "yny85c6c9zy1kgyqgzyz1s08dxd9xv7i";
+    for authority in ["127.0.0.1:15001", "localhost", "reg:443", "cache-1.example"] {
+        for repo in ["cache", "team/a.b_c-d", "other/a.b_c-d", &"a".repeat(255)] {
+            for path in [repo.to_owned(), format!("{repo}:{hash}")] {
+                let direct = simple_cache_reference(authority, &path).unwrap();
+                let value = format!("{authority}/{path}");
+                let expected = parse_explicit_reference(&value, false).unwrap();
+                assert_eq!((authority, direct), expected);
+                assert_eq!(parse_explicit_reference(&value, true).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_read_reference_matches_original_parser() {
+    fn check(value: &str) {
+        match (
+            parse_explicit_reference(value, false),
+            parse_explicit_reference(value, true),
+        ) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "{value:?}"),
+            (Err(a), Err(b)) => {
+                use oci_spec::distribution::ParseError;
+                assert_eq!(
+                    a.downcast_ref::<ParseError>(),
+                    b.downcast_ref::<ParseError>()
+                );
+                assert_eq!(format!("{a:#}"), format!("{b:#}"), "{value:?}");
+            }
+            results => panic!("{value:?}: {results:?}"),
+        }
+    }
+    for host in [
+        "registry",
+        "Registry",
+        "localhost",
+        "docker.io",
+        "index.docker.io",
+        "example.org",
+        "reg:5000",
+        "bad:port",
+        "bad..host",
+        "user@reg",
+        "[::1]:443",
+    ] {
+        for path in [
+            "cache",
+            "a/b",
+            "a__b",
+            "a--b",
+            "a//b",
+            "a/../b",
+            "a/B",
+            "a%2fb",
+            "a:tag",
+            "a:héllo",
+            "a@sha256:abc",
+            &"a".repeat(256),
+            &format!("a:tag@sha256:{}", "f".repeat(64)),
+        ] {
+            check(&format!("{host}/{path}"));
+        }
+    }
+    // Change one byte at every position, including every delimiter and the hash.
+    let seed = b"cache-1.example:5000/team/a_b.c-d:yny85c6c9zy1kgyqgzyz1s08dxd9xv7i";
+    for i in 0..seed.len() {
+        for b in 0..=127 {
+            let mut bytes = *seed;
+            bytes[i] = b;
+            check(std::str::from_utf8(&bytes).unwrap());
+        }
+    }
+}
+
+#[test]
+fn source_fd_reports_failure_without_transferring_a_file() {
+    let settings = StrataTransportSettings {
+        netrc_file: c"/dev/null".as_ptr(),
+        ca_file: c"".as_ptr(),
+        connect_timeout: 2,
+        stalled_download_timeout: 2,
+    };
+    let mut fd = -2;
+    let mut resolved = std::ptr::null_mut();
+    let mut error = std::ptr::null_mut();
+    let result = unsafe {
+        strata_source_get_fd(
+            c"not-an-oci-reference".as_ptr(),
+            &settings,
+            &mut fd,
+            &mut resolved,
+            &mut error,
+        )
+    };
+    assert_eq!(result, -1);
+    assert_eq!(fd, -1);
+    assert!(resolved.is_null());
+    assert!(!error.is_null());
+    unsafe { strata_free(error) };
+}
+
+#[test]
+fn native_read_session_retains_one_runtime_across_callers() {
+    let session = CacheReadSession::default();
+    let first = session.runtime().unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let first = &first;
+            let session = &session;
+            scope.spawn(move || {
+                let runtime = session.runtime().unwrap();
+                assert!(Arc::ptr_eq(first, &runtime));
+                assert_eq!(runtime.block_on(async { i }), i);
+            });
+        }
+    });
+}
+
+#[test]
+fn nar_stream_binds_encoded_size_to_the_cached_key() {
+    let id = Sha256::digest(b"blob");
+    let key = format!("nar/{id:x}-4.nar");
+    for size in [0, 4] {
+        assert_eq!(stream_descriptor(&key, size).unwrap().size, 4);
+    }
+    assert!(stream_descriptor(&key, 5).is_err());
+    assert!(stream_descriptor(&format!("nar/{id:x}--1.nar"), 0).is_err());
+    for suffix in [".nar.zst", ".nar.xz", ".nar"] {
+        let key = format!("nar/{}{suffix}", nix_base32(&id));
+        let descriptor = stream_descriptor(&key, 4).unwrap();
+        assert_eq!(descriptor.digest, digest(b"blob"));
+        assert_eq!(descriptor.size, 4);
+        assert_eq!(stream_descriptor(&key, 0).unwrap().size, -1);
+        assert!(stream_descriptor(&key, u64::MAX).is_err());
+    }
+}
+
+#[test]
+fn nar_stream_requires_producer_success_before_eof() {
+    use tokio::io::AsyncWriteExt;
+    for fail in [false, true] {
+        let session = CacheReadSession::default();
+        let (reader, mut writer) = tokio::io::duplex(4);
+        let mut stream = NarStream::spawn(&session, reader, async move {
+            writer.write_all(b"blob").await?;
+            ensure!(!fail, "late verification error");
+            Ok(())
+        })
+        .unwrap();
+        let mut buf = [0; 4];
+        assert_eq!(stream.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"blob");
+        let end = stream.read(&mut buf);
+        if fail {
+            assert_eq!(end.unwrap_err().to_string(), "late verification error");
+        } else {
+            assert_eq!(end.unwrap(), 0);
+        }
+        assert!(stream.producer.is_none());
+    }
+}
+
+#[test]
+fn native_nar_stream_recovers_but_requires_the_final_digest() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    for (suffix, expected_status) in [("ob", 0), ("xx", -1)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repository = CString::new(format!(
+            "oci+http://{}/cache",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let blob_hash = digest(b"blob");
+        let key = CString::new(format!(
+            "nar/{}-4.nar",
+            blob_hash.strip_prefix("sha256:").unwrap()
+        ))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            for resume in [false, true] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&socket)
+                    .lines()
+                    .map(|line| line.unwrap().to_ascii_lowercase())
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(headers.iter().any(|line| line == "range: bytes=2-"), resume);
+                if resume {
+                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{suffix}").unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbl").unwrap();
+                }
+            }
+        });
+        let session = CacheReadSession::default();
+        let settings = StrataTransportSettings {
+            netrc_file: c"/dev/null".as_ptr(),
+            ca_file: c"".as_ptr(),
+            connect_timeout: 2,
+            stalled_download_timeout: 2,
+        };
+        let recovery = transport::NarRecoverySettings {
+            attempts: 2,
+            delay_ms: 0,
+            rate_limited_delay_ms: 0,
+            max_delay_ms: 0,
+            jitter: 0,
+            determinate: 0,
+        };
+        let mut stream = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        let status = unsafe {
+            strata_nar_open(
+                &session,
+                repository.as_ptr(),
+                &settings,
+                &recovery,
+                key.as_ptr(),
+                4,
+                &mut stream,
+                &mut error,
+            )
+        };
+        assert_eq!(status, 0);
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 4];
+        let end = loop {
+            let mut count = 0;
+            let status = unsafe {
+                strata_nar_read(
+                    stream,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &mut count,
+                    &mut error,
+                )
+            };
+            if status != 0 || count == 0 {
+                break status;
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+        };
+        unsafe { strata_nar_free(stream) };
+        if !error.is_null() {
+            let message = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy();
+            assert!(message.contains("Digest error"), "{message}");
+            unsafe { strata_free(error) };
+        }
+        assert_eq!(end, expected_status);
+        assert_eq!(bytes, format!("bl{suffix}").as_bytes());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn nar_stream_full_pipe_does_not_block_the_shared_driver() {
+    use std::{sync::mpsc, thread, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    let session = CacheReadSession::default();
+    let (ready, rx) = mpsc::channel();
+    let open = |data: &'static [u8]| {
+        let (reader, mut writer) = tokio::io::duplex(1);
+        let ready = ready.clone();
+        NarStream::spawn(&session, reader, async move {
+            writer.write_all(&data[..1]).await?;
+            ready.send(thread::current().id())?;
+            writer.write_all(&data[1..]).await?;
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    // Neither consumer has entered block_on. The second task must make
+    // progress on the very same thread while the first pipe is full.
+    let slow = open(b"ab");
+    let driver = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut fast = open(b"x");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), driver);
+    let mut buf = [0];
+    assert_eq!(fast.read(&mut buf).unwrap(), 1);
+    assert_eq!(&buf, b"x");
+    assert_eq!(fast.read(&mut buf).unwrap(), 0);
+
+    let task = slow.producer.as_ref().unwrap().abort_handle();
+    assert!(!task.is_finished());
+    drop(slow);
+    assert!(task.is_finished());
+}
+
+#[test]
+fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let repository = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+    let id = digest(b"blob");
+    let key = format!("nar/{}-4.nar", id.strip_prefix("sha256:").unwrap());
+    let server = std::thread::spawn(move || {
+        for method in ["HEAD", "GET"] {
+            for authorized in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!("{method} /v2/cache/blobs/{id} HTTP/1.1")
+                );
+                let auth = lines
+                    .take_while(|s| !s.is_empty())
+                    .find(|s| s.to_ascii_lowercase().starts_with("authorization:"));
+                assert_eq!(
+                    auth.as_deref().map(|s| s.split_once(':').unwrap().1.trim()),
+                    authorized.then_some("Basic dXNlcjpwYXNz")
+                );
+                let reply = if authorized {
+                    "200 OK\r\nContent-Length: 4"
+                } else {
+                    "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"registry\"\r\nContent-Length: 0"
+                };
+                write!(stream, "HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n").unwrap();
+                if authorized && method == "GET" {
+                    stream.write_all(b"blob").unwrap();
+                }
+            }
+        }
+    });
+
+    let mut netrc = tempfile::NamedTempFile::new().unwrap();
+    writeln!(netrc, "machine 127.0.0.1 login user password pass").unwrap();
+    let settings = TransportSettings {
+        netrc_file: netrc.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let rt = runtime().unwrap();
+    assert!(
+        rt.block_on(cache_has(&repository, &settings, &key))
+            .unwrap()
+    );
+    let mut blob = rt
+        .block_on(cache_get(&repository, &settings, &key))
+        .unwrap();
+    let mut bytes = Vec::new();
+    blob.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"blob");
+    server.join().unwrap();
+}
+
+#[test]
+fn registry_missing_envelopes_are_cache_misses() {
+    use oci_client::errors::OciDistributionError;
+    for code in [
+        "MANIFEST_UNKNOWN",
+        "NAME_UNKNOWN",
+        "BLOB_UNKNOWN",
+        "NOT_FOUND",
+    ] {
+        let envelope =
+            serde_json::from_value(serde_json::json!({"errors":[{"code":code}]})).unwrap();
+        let error = OciDistributionError::RegistryError {
+            code: 404,
+            envelope,
+            url: "https://registry.example/v2/test".into(),
+        };
+        assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), 1);
+    }
+    for codes in [
+        vec!["UNAUTHORIZED"],
+        vec!["DENIED"],
+        vec!["MANIFEST_UNKNOWN", "DENIED"],
+        vec![],
+    ] {
+        let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();
+        let error = OciDistributionError::RegistryError {
+            code: 404,
+            envelope,
+            url: "https://registry.example/v2/test".into(),
+        };
+        assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+    }
+}
+#[test]
+fn non_404_missing_envelopes_remain_errors() {
+    use oci_client::errors::OciDistributionError;
+    for status in [400, 401, 403, 409, 429, 500, 503] {
+        let envelope = serde_json::from_value(serde_json::json!({
+            "errors": [{"code": "MANIFEST_UNKNOWN"}]
+        }))
+        .unwrap();
+        let error = OciDistributionError::RegistryError {
+            code: status,
+            envelope,
+            url: "https://registry.example/v2/test".into(),
+        };
+        assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+    }
+}
+#[test]
+#[ignore = "requires disposable registry in STRATA_TEST_REGISTRY and STRATA_TEST_NETRC credentials"]
+fn registry_cache_miss() {
+    let repository = CString::new(std::env::var("STRATA_TEST_REGISTRY").unwrap()).unwrap();
+    let netrc_file = CString::new(std::env::var("STRATA_TEST_NETRC").unwrap()).unwrap();
+    let ca_file = CString::new("").unwrap();
+    let settings = StrataTransportSettings {
+        netrc_file: netrc_file.as_ptr(),
+        ca_file: ca_file.as_ptr(),
+        connect_timeout: 15,
+        stalled_download_timeout: 300,
+    };
+    let key = CString::new("00000000000000000000000000000000.narinfo").unwrap();
+    let mut error = std::ptr::null_mut();
+    let result = unsafe {
+        strata_cache_get(
+            repository.as_ptr(),
+            &settings,
+            key.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            &mut error,
+        )
+    };
+    let message = if error.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    unsafe {
+        strata_free(error);
+    }
+    assert_eq!(result, 1, "{message}");
+}
+extern "C" fn cursor_source(
+    ctx: *mut c_void,
+    buffer: *mut u8,
+    capacity: usize,
+    count: *mut usize,
+) -> c_int {
+    let cursor = unsafe { &mut *ctx.cast::<std::io::Cursor<Vec<u8>>>() };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+    match cursor.read(bytes) {
+        Ok(n) => {
+            unsafe {
+                *count = n;
+            }
+            0
+        }
+        Err(_) => -1,
+    }
+}
+#[test]
+fn native_callback_reader() {
+    let bytes = vec![42u8; 100_000];
+    let mut cursor = std::io::Cursor::new(bytes.clone());
+    let result = read_source(
+        Some(cursor_source),
+        (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+        bytes.len(),
+        false,
+    )
+    .unwrap();
+    let mut result = result;
+    assert_eq!(
+        file_identity(&mut result).unwrap(),
+        reader_identity(&mut std::io::Cursor::new(bytes)).unwrap()
+    );
+}
+#[test]
+fn native_callback_metadata_honors_small_declared_size() {
+    let mut cursor = std::io::Cursor::new(b"ordinary metadata".to_vec());
+    assert!(
+        read_source(
+            Some(cursor_source),
+            (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+            3,
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(cursor.position(), 4);
+    let mut cursor = std::io::Cursor::new(b"ordinary metadata".to_vec());
+    assert!(
+        read_source(
+            Some(cursor_source),
+            (&mut cursor as *mut std::io::Cursor<Vec<u8>>).cast(),
+            MAX_METADATA_BYTES as usize + 1,
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(cursor.position(), 0);
+}
+#[test]
+fn streaming_codec_roundtrips_and_compressed_identities() {
+    for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
+        let mut raw = tempfile::tempfile().unwrap();
+        let chunk = [42u8; 65536];
+        for _ in 0..64 {
+            raw.write_all(&chunk).unwrap();
+        }
+        let expected = file_identity(&mut raw).unwrap();
+        let mut encoded = encode(raw, compression).unwrap();
+        let proof = NarProof::inspect(&mut encoded, compression).unwrap();
+        assert_eq!(proof.raw, expected);
+        if compression != Compression::None {
+            assert!(proof.encoded.size < proof.raw.size);
+        }
+        let key = format!(
+            "nar/{}.nar{}",
+            nix_base32(&proof.encoded.hash),
+            match compression {
+                Compression::None => "",
+                Compression::Zstd => ".zst",
+                Compression::Xz => ".xz",
+            }
+        );
+        assert_eq!(
+            native_nar_descriptor(&key).unwrap().digest,
+            proof.encoded.digest()
+        );
+    }
+}
+#[test]
+fn canonical_oci_protocols() {
+    assert!(!protocol_is_plaintext("oci").unwrap());
+    assert!(protocol_is_plaintext("oci+http").unwrap());
+    assert!(!protocol_is_plaintext("https").unwrap());
+    assert!(protocol_is_plaintext("http").unwrap());
+    for bytes in [[0u8; 32], [255u8; 32], Sha256::digest(b"native NAR").into()] {
+        assert_eq!(decode_nix32(&nix_base32(&bytes)).unwrap(), bytes);
+    }
+}
+#[test]
+#[ignore = "requires STRATA_TEST_REGISTRY and STRATA_TEST_CACHE pointing at disposable registry and native cache"]
+fn registry_native_cache_write() {
+    let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
+    let netrc_file = TransportSettings {
+        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+        ..Default::default()
+    };
+    let directory = std::path::PathBuf::from(std::env::var("STRATA_TEST_CACHE").unwrap());
+    let metadata = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "narinfo"))
+        .unwrap();
+    let key = metadata.file_name().unwrap().to_str().unwrap();
+    let text = std::fs::read_to_string(&metadata).unwrap();
+    let f = fields(&text).unwrap();
+    let url = f["URL"];
+    let nar = std::fs::read(directory.join(url)).unwrap();
+    let rt = runtime().unwrap();
+    rt.block_on(cache_put(
+        &repository,
+        &netrc_file,
+        url,
+        spool(&mut std::io::Cursor::new(&nar)).unwrap(),
+        nar.len(),
+    ))
+    .unwrap();
+    rt.block_on(cache_put(
+        &repository,
+        &netrc_file,
+        key,
+        spool(&mut std::io::Cursor::new(text.as_bytes())).unwrap(),
+        text.len(),
+    ))
+    .unwrap();
+    assert!(
+        rt.block_on(cache_has(&repository, &netrc_file, url))
+            .unwrap()
+    );
+    assert!(
+        rt.block_on(cache_has(&repository, &netrc_file, key))
+            .unwrap()
+    );
+    let mut read = Vec::new();
+    rt.block_on(cache_get(&repository, &netrc_file, url))
+        .unwrap()
+        .read_to_end(&mut read)
+        .unwrap();
+    assert_eq!(read, nar);
+    let mut stored = String::new();
+    rt.block_on(cache_get(&repository, &netrc_file, key))
+        .unwrap()
+        .read_to_string(&mut stored)
+        .unwrap();
+    let sf = fields(&stored).unwrap();
+    assert!(sf["URL"].starts_with("nar/"));
+    assert!(
+        rt.block_on(cache_has(&repository, &netrc_file, sf["URL"]))
+            .unwrap()
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|l| !l.starts_with("URL: "))
+            .collect::<Vec<_>>(),
+        stored
+            .lines()
+            .filter(|l| !l.starts_with("URL: "))
+            .collect::<Vec<_>>()
+    );
+}
+#[test]
+#[ignore = "requires STRATA_TEST_REGISTRY, STRATA_TEST_NETRC and STRATA_TEST_NAR for disposable source codec publication"]
+fn registry_source_codec_roundtrips_and_legacy_raw() {
+    let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
+    let netrc = TransportSettings {
+        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+        ..Default::default()
+    };
+    let path = std::env::var("STRATA_TEST_NAR").unwrap();
+    let expected = file_identity(&mut File::open(&path).unwrap()).unwrap();
+    let rt = runtime().unwrap();
+    for (name, compression) in [
+        ("none", Compression::None),
+        ("zstd", Compression::Zstd),
+        ("xz", Compression::Xz),
+    ] {
+        let registry = Registry::new(&format!("{repository}:source-{name}"), &netrc).unwrap();
+        let source = PreparedSource::new(File::open(&path).unwrap(), compression).unwrap();
+        assert_eq!(source.nar_hash(), expected.sri());
+        let reference = rt.block_on(registry.publish_source(source)).unwrap();
+        let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
+        assert_eq!(file_identity(&mut received).unwrap(), expected);
+    }
+    let registry = Registry::new(&format!("{repository}:source-legacy"), &netrc).unwrap();
+    rt.block_on(registry.transport.auth(
+        &registry.reference,
+        &registry.auth,
+        RegistryOperation::Push,
+    ))
+    .unwrap();
+    let descriptor = expected.descriptor(Compression::None.media_type()).unwrap();
+    rt.block_on(registry.upload_blob(File::open(path).unwrap(), &descriptor))
+        .unwrap();
+    let reference = rt
+        .block_on(registry.publish_metadata(
+            SOURCE,
+            SOURCE_CONFIG,
+            br#"{"version":1}"#.to_vec(),
+            descriptor,
+        ))
+        .unwrap();
+    let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
+    assert_eq!(file_identity(&mut received).unwrap(), expected);
+}
+#[test]
+fn source_destinations_exclude_digests_before_authentication() {
+    for tag in ["", ":release"] {
+        let url = format!(
+            "oci://registry.example/source{tag}@sha256:{}",
+            "a".repeat(64)
+        );
+        let registry = Registry::new(&url, &TransportSettings::default()).unwrap();
+        assert!(registry.reference.digest().is_some());
+        let file = spool(&mut nar::regular_file().as_slice()).unwrap();
+        let source = PreparedSource::new(file, Compression::None).unwrap();
+        let error = runtime()
+            .unwrap()
+            .block_on(registry.publish_source(source))
+            .unwrap_err();
+        assert!(error.to_string().contains("tag destination"));
+    }
+}
+
+#[test]
+fn explicit_reference() {
+    let r: Reference = "example.com/team/source:latest".parse().unwrap();
+    assert_eq!(r.repository(), "team/source");
+    assert!(Registry::new("example.com/source:tag", &TransportSettings::default()).is_err());
+}
+#[test]
+fn package_transcoding_preserves_native_identity_and_optional_metadata() {
+    let h = "00000000000000000000000000000000";
+    for compression in [Compression::None, Compression::Xz, Compression::Zstd] {
+        for (with_file_hash, with_file_size) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let raw = spool(&mut nar::regular_file().as_slice()).unwrap();
+            let mut input = encode(raw, compression).unwrap();
+            let original = NarProof::inspect(&mut input, compression).unwrap();
+            let mut text = format!(
+                "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: {}\nNarHash: {}\nNarSize: {}\nReferences: \nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{}\n",
+                match compression {
+                    Compression::None => "none",
+                    Compression::Xz => "xz",
+                    Compression::Zstd => "zstd",
+                },
+                original.raw.sri(),
+                original.raw.size,
+                nix_base32(&original.raw.hash),
+            );
+            if with_file_hash {
+                text.push_str(&format!("FileHash: {}\n", original.encoded.sri()));
+            }
+            if with_file_size {
+                text.push_str(&format!("FileSize: {}\n", original.encoded.size));
+            }
+            narinfo_syntax::validate(&text).unwrap();
+            assert_eq!(
+                oci_transport::inspect_identity(
+                    &mut streaming::decoded_reader(&mut input, compression).unwrap(),
+                    nar::validate
+                )
+                .unwrap(),
+                original.raw
+            );
+            validate_cache_fields(&text, &original).unwrap();
+            let (mut output, proof) = package_zstd(input, original.clone()).unwrap();
+            assert_eq!(proof.raw, original.raw);
+            assert_eq!(proof.compression, Compression::Zstd);
+            assert_eq!(
+                NarProof::inspect(&mut output, Compression::Zstd).unwrap(),
+                proof
+            );
+            if compression == Compression::Zstd {
+                assert_eq!(proof.encoded, original.encoded);
+            }
+            let normalized = package_metadata(&text, &proof).unwrap();
+            check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
+            validate_cache_fields(&normalized, &proof).unwrap();
+            let fields = fields(&normalized).unwrap();
+            assert_eq!(fields["Compression"], "zstd");
+            assert_eq!(fields.contains_key("FileHash"), with_file_hash);
+            assert_eq!(fields.contains_key("FileSize"), with_file_size);
+            if with_file_hash && compression != Compression::Zstd {
+                assert_eq!(
+                    fields["FileHash"],
+                    format!("sha256:{}", nix_base32(&proof.encoded.hash))
+                );
+            }
+            let native_fields = |value: &str| {
+                value
+                    .lines()
+                    .filter(|line| {
+                        !["URL: ", "Compression: ", "FileHash: ", "FileSize: "]
+                            .iter()
+                            .any(|prefix| line.starts_with(prefix))
+                    })
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(native_fields(&text), native_fields(&normalized));
+        }
+    }
+}
+#[test]
+fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
+    let h = "00000000000000000000000000000000";
+    let mut file = spool(&mut nar::regular_file().as_slice()).unwrap();
+    let proof = NarProof::inspect(&mut file, Compression::None).unwrap();
+    let text = format!(
+        "StorePath: /nix/store/{h}-hello\nURL: nar/local.nar\nCompression: none\nNarHash: {}\nNarSize: {}\nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{}\n",
+        proof.raw.sri(),
+        proof.raw.size,
+        nix_base32(&proof.raw.hash)
+    );
+    for optional in [
+        String::new(),
+        format!(
+            "FileHash: {}\nFileSize: {}\nReferences: \n",
+            proof.encoded.sri(),
+            proof.encoded.size
+        ),
+    ] {
+        let original = format!("{text}{optional}");
+        narinfo_syntax::validate(&original).unwrap();
+        validate_cache_fields(&original, &proof).unwrap();
+        let descriptor = proof.descriptor().unwrap();
+        let rewritten = rewritten_metadata(&original, &descriptor);
+        check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
+        validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
+        assert_eq!(
+            original
+                .lines()
+                .filter(|l| !l.starts_with("URL: "))
+                .collect::<Vec<_>>(),
+            rewritten
+                .lines()
+                .filter(|l| !l.starts_with("URL: "))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fields(&rewritten).unwrap().contains_key("FileSize"),
+            !optional.is_empty()
+        );
+    }
+    assert!(validate_cache_fields(&format!("{text}FileSize: 1\n"), &proof).is_err());
+    assert!(
+        validate_cache_descriptor(
+            &fields("FileSize: 1\n").unwrap(),
+            &proof.descriptor().unwrap()
+        )
+        .is_err()
+    );
+}
+#[test]
+fn config_missing_after_manifest_is_not_a_cache_miss() {
+    let missing = anyhow::Error::new(
+        oci_client::errors::OciDistributionError::ImageManifestNotFoundError(
+            "ordinary absent tag".into(),
+        ),
+    );
+    assert!(is_missing(&missing));
+    let existing = missing.context(ExistingCacheArtifact);
+    assert!(!is_missing(&existing));
+}
+#[test]
+fn metadata_budget_is_independent_of_nar_descriptors() {
+    let mut d = artifact::config_descriptor(NARINFO, b"metadata").unwrap();
+    d.size = MAX_METADATA_BYTES as i64;
+    ensure_metadata_size(&d).unwrap();
+    d.size += 1;
+    assert!(ensure_metadata_size(&d).is_err());
+    d.media_type = NAR.into();
+    artifact::validate_descriptor(&d, false).unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(MAX_METADATA_BYTES + 1).unwrap();
+    assert!(read_metadata(file).is_err());
+}
+#[test]
+fn native_cache_path_basename() {
+    let h = "00000000000000000000000000000000";
+    let basename = format!("{h}-hello-tools+1.0");
+    assert_eq!(native_store_path_hash(&basename).unwrap(), h);
+    assert!(native_store_path_hash("incomplete-store-path").is_err());
+}
+#[test]
+fn native_metadata() {
+    let h = "00000000000000000000000000000000";
+    let text = format!(
+        "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
+    );
+    check_narinfo(&fields(&text).unwrap(), h).unwrap();
+    assert_eq!(store_hash(h).unwrap(), h);
+}
+#[test]
+fn native_nix_base32() {
+    assert_eq!(
+        nix_base32(&Sha256::digest(b"hello")),
+        "094qif9n4cq4fdg459qzbhg1c6wywawwaaivx0k0x8xhbyx4vwic"
+    );
+}
+#[test]
+fn content_identity() {
+    assert_eq!(
+        digest(b"hello"),
+        "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    );
+}
