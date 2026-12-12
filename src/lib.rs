@@ -1139,22 +1139,45 @@ fn stream_descriptor(key: &str, file_size: u64) -> Result<OciDescriptor> {
 // invoking one, and own all producer inputs until completion or cancellation.
 pub struct NarStream {
     runtime: Arc<tokio::runtime::Runtime>,
-    reader: Option<tokio::io::DuplexStream>,
-    producer: Option<std::thread::JoinHandle<Result<()>>>,
+    reader: tokio::io::DuplexStream,
+    producer: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl NarStream {
+    fn spawn(
+        session: &CacheReadSession,
+        reader: tokio::io::DuplexStream,
+        pull: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<Self> {
+        session.ensure_read_driver()?;
+        let runtime = session.runtime()?;
+        let producer = runtime.spawn(pull);
+        Ok(Self {
+            runtime,
+            reader,
+            producer: Some(producer),
+        })
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         use tokio::io::AsyncReadExt;
-        let reader = self.reader.as_mut().context("NAR stream closed")?;
-        let count = self.runtime.block_on(reader.read(buf))?;
+        // Nix calls this synchronously, including during metadata delivery
+        // outside block_on. Runtime::block_on can drive the shared scheduler
+        // itself when that callback is occupying the driver thread.
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "synchronous NAR read inside Tokio"
+        );
+        let count = self.runtime.block_on(self.reader.read(buf))?;
         if count == 0 {
             // Pipe EOF alone says nothing about the final digest or size.
-            self.producer
+            let producer = self
+                .producer
                 .take()
-                .context("NAR stream already finished")?
-                .join()
-                .map_err(|_| anyhow::anyhow!("NAR producer panicked"))??;
+                .context("NAR stream already finished")?;
+            self.runtime
+                .block_on(producer)
+                .context("NAR producer failed")??;
         }
         Ok(count)
     }
@@ -1162,10 +1185,12 @@ impl NarStream {
 
 impl Drop for NarStream {
     fn drop(&mut self) {
-        // Wake a blocked writer or a pull waiting for network EOF before joining.
-        self.reader.take();
         if let Some(producer) = self.producer.take() {
-            let _ = producer.join();
+            // Abandonment must also stop a pull stalled before its next write.
+            producer.abort();
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = self.runtime.block_on(producer);
+            }
         }
     }
 }
@@ -1189,7 +1214,6 @@ pub unsafe extern "C" fn strata_nar_open(
         let session = unsafe { session.as_ref() }.context("null read session")?;
         let recovery = *unsafe { recovery.as_ref() }.context("null NAR recovery settings")?;
         let mut interrupt = session.interrupt.subscribe();
-        let runtime = session.runtime()?;
         let d = stream_descriptor(unsafe { input(key)? }, file_size)?;
         let r = Registry::new_read(
             unsafe { input(repository)? },
@@ -1197,27 +1221,20 @@ pub unsafe extern "C" fn strata_nar_open(
             Some(&session.pool),
         )?;
         let (reader, writer) = tokio::io::duplex(1024 * 1024);
-        let driver = runtime.clone();
-        let producer = std::thread::Builder::new().spawn(move || {
-            driver.block_on(async {
-                r.transport
-                    .store_auth_if_needed(&r.reference, &r.auth)
-                    .await;
-                tokio::select! {
-                    biased;
-                    Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
-                    result = r.transport.stage_blob(
+        let stream = NarStream::spawn(session, reader, async move {
+            tokio::select! {
+                biased;
+                Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
+                result = async {
+                    r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
+                    r.transport.stage_blob(
                         &r.reference, &d, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
-                    ) => result,
-                }
-            })
+                    ).await
+                } => result,
+            }
         })?;
-        *out = Box::into_raw(Box::new(NarStream {
-            runtime,
-            reader: Some(reader),
-            producer: Some(producer),
-        }));
+        *out = Box::into_raw(Box::new(stream));
         Ok(())
     })
 }
@@ -1606,19 +1623,14 @@ mod tests {
     fn nar_stream_requires_producer_success_before_eof() {
         use tokio::io::AsyncWriteExt;
         for fail in [false, true] {
-            let runtime = Arc::new(runtime().unwrap());
-            let driver = runtime.clone();
+            let session = CacheReadSession::default();
             let (reader, mut writer) = tokio::io::duplex(4);
-            let producer = std::thread::spawn(move || {
-                driver.block_on(writer.write_all(b"blob"))?;
+            let mut stream = NarStream::spawn(&session, reader, async move {
+                writer.write_all(b"blob").await?;
                 ensure!(!fail, "late verification error");
                 Ok(())
-            });
-            let mut stream = NarStream {
-                runtime,
-                reader: Some(reader),
-                producer: Some(producer),
-            };
+            })
+            .unwrap();
             let mut buf = [0; 4];
             assert_eq!(stream.read(&mut buf).unwrap(), 4);
             assert_eq!(&buf, b"blob");
@@ -1724,6 +1736,42 @@ mod tests {
             assert_eq!(bytes, format!("bl{suffix}").as_bytes());
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn nar_stream_full_pipe_does_not_block_the_shared_driver() {
+        use std::{sync::mpsc, thread, time::Duration};
+        use tokio::io::AsyncWriteExt;
+
+        let session = CacheReadSession::default();
+        let (ready, rx) = mpsc::channel();
+        let open = |data: &'static [u8]| {
+            let (reader, mut writer) = tokio::io::duplex(1);
+            let ready = ready.clone();
+            NarStream::spawn(&session, reader, async move {
+                writer.write_all(&data[..1]).await?;
+                ready.send(thread::current().id())?;
+                writer.write_all(&data[1..]).await?;
+                Ok(())
+            })
+            .unwrap()
+        };
+
+        // Neither consumer has entered block_on. The second task must make
+        // progress on the very same thread while the first pipe is full.
+        let slow = open(b"ab");
+        let driver = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut fast = open(b"x");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), driver);
+        let mut buf = [0];
+        assert_eq!(fast.read(&mut buf).unwrap(), 1);
+        assert_eq!(&buf, b"x");
+        assert_eq!(fast.read(&mut buf).unwrap(), 0);
+
+        let task = slow.producer.as_ref().unwrap().abort_handle();
+        assert!(!task.is_finished());
+        drop(slow);
+        assert!(task.is_finished());
     }
 
     #[test]
