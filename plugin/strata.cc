@@ -10,10 +10,12 @@
 #include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
 #include <exception>
 #include <memory>
+#include <type_traits>
 #include <unistd.h>
 
 #ifndef STRATA_NIX_VERSION
@@ -301,6 +303,7 @@ struct OCIStore final : virtual BinaryCacheStore {
 #ifdef __linux__
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
         readSession{strata_cache_read_session_new(), strata_cache_read_session_free};
+    std::unique_ptr<InterruptCallback> metadataInterrupt;
 #endif
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
@@ -309,6 +312,13 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void init() override
     {
+#ifdef __linux__
+        // Nix can copy the interrupt handler before unregistering it.
+        metadataInterrupt = createInterruptCallback([weak = weak_from_this(), session = readSession.get()] {
+            if (auto owner = weak.lock())
+                strata_cache_read_session_interrupt(session);
+        });
+#endif
         auto cacheKey = config->getReference().render(/*withParams=*/false);
 #ifdef STRATA_DETERMINATE
         if (auto cacheInfo = diskCache->upToDateCacheExists(cacheKey)) {
@@ -370,6 +380,57 @@ struct OCIStore final : virtual BinaryCacheStore {
             return result == 0;
         throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
     }
+#ifdef __linux__
+    struct NarInfoRead {
+        std::shared_ptr<Store> owner;
+        Callback<std::optional<std::string>> callback;
+        static inline thread_local bool delivering = false;
+
+        static void complete(void * context, int status, const char * data, size_t size, const char * error) noexcept
+        {
+            std::unique_ptr<NarInfoRead> read(static_cast<NarInfoRead *>(context));
+            delivering = true;
+            try {
+                checkInterrupt();
+                if (status == 1)
+                    read->callback(std::nullopt);
+                else if (status == 0)
+                    read->callback(std::string(data, size));
+                else
+                    throw Error("Strata OCI transfer failed: %s", error ? error : "object unavailable");
+            } catch (...) {
+                read->callback.rethrow();
+            }
+            delivering = false;
+        }
+    };
+
+    void getFile(const std::string & path, Callback<std::optional<std::string>> callback) noexcept override
+    {
+        // A synchronous query from inside delivery cannot wait on its own runner.
+        if (!path.ends_with(".narinfo") || path.find('/') != std::string::npos || NarInfoRead::delivering)
+            return BinaryCacheStore::getFile(path, std::move(callback));
+        try {
+            checkInterrupt();
+            auto owner = shared_from_this();
+            auto repository = transportURL(validateURL(config->scheme + "://" + config->authority));
+            NativeTransportSettings transport;
+            auto connections = fileTransferSettings.httpConnections.get();
+            // Nothing may throw after moving the callback. Keep a second owner
+            // until submission returns, even if Rust completes immediately.
+            static_assert(std::is_nothrow_move_constructible_v<decltype(callback)>);
+            auto read = new NarInfoRead{owner, std::move(callback)};
+            strata_cache_read_session_narinfo(
+                readSession.get(), repository.c_str(), &transport.value, path.c_str(), connections,
+                NarInfoRead::complete, read);
+            // Cover an interrupt between checkInterrupt() and subscription.
+            if (getInterrupted())
+                strata_cache_read_session_interrupt(readSession.get());
+        } catch (...) {
+            callback.rethrow();
+        }
+    }
+#endif
     void getFile(const std::string & path, Sink & sink) override
     {
         if (path == "nix-cache-info") {

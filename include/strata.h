@@ -17,19 +17,30 @@ typedef int (*strata_sink)(void *, const unsigned char *, size_t);
 /* Return 0 success, 1 missing object, -1 other error. Sink returns zero on success.
  * Cache keys are <storehash>.narinfo, nar/<sha256hex>-<decimal-size>.nar,
  * or native nar/<52-character-Nix32-SHA256>.nar[.zst|.xz]. NAR writes precede metadata.
- * Output strings belong to Rust; free each with strata_free. Calls are synchronous.
+ * Output strings belong to Rust; free each with strata_free. Calls are synchronous unless marked async.
  * All input/output pointers must remain valid for the call. */
 /* On success, owns and returns the already verified, rewound NAR file descriptor.
  * The caller closes it exactly once. On failure *fd is -1; no file is transferred. */
 int strata_source_get_fd(const char *, const strata_transport_settings *settings, int *fd, char **resolved_digest, char **error);
 int strata_cache_get(const char *, const strata_transport_settings *settings, const char *, strata_sink, void *, char **error);
 /* Read session owns connection pool and runtime; only the HTTP transport is retained.
- * The caller must free it after all synchronous read operations have returned. */
+ * Free only after all calls have returned. Free drains accepted metadata reads.
+ * If the last owner is released by a completion, the runner exits after delivery. */
 typedef struct strata_cache_read_session strata_cache_read_session;
 strata_cache_read_session *strata_cache_read_session_new(void);
 void strata_cache_read_session_free(strata_cache_read_session *);
 int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
 int strata_cache_read_session_has(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, char **);
+/* Async narinfo only. Inputs are copied before return. Ownership of context
+ * passes on entry, including on rejection. The non-null, non-throwing callback
+ * runs exactly once, possibly inline or on another thread. Result bytes and
+ * error text are borrowed only for that callback (0 success, 1 missing, -1 error). */
+typedef void (*strata_narinfo_done)(void *, int, const char *, size_t, const char *);
+void strata_cache_read_session_narinfo(const strata_cache_read_session *, const char *,
+    const strata_transport_settings *, const char *, size_t connections,
+    strata_narinfo_done done, void *context);
+/* Cancel pending metadata on a Nix interrupt. The session must remain live. */
+void strata_cache_read_session_interrupt(const strata_cache_read_session *);
 /* Read source returns 0 with bytes read, 0 bytes for EOF, -1 on failure. */
 typedef int (*strata_read_source)(void *, unsigned char *, size_t, size_t *);
 int strata_cache_put(const char *, const strata_transport_settings *settings, const char *, strata_read_source, void *, size_t size_hint, char **error);

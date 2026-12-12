@@ -1,0 +1,323 @@
+//! One live driver for a native read session's current-thread Tokio runtime.
+use super::*;
+use std::{collections::HashMap, ptr, thread};
+use tokio::{sync::mpsc, task::JoinSet};
+
+type Done = extern "C" fn(*mut c_void, c_int, *const c_char, usize, *const c_char);
+
+struct Completion {
+    done: Option<Done>,
+    context: *mut c_void,
+}
+
+// SAFETY: The caller transfers exclusive ownership, including permission to
+// complete on another thread. Rust never dereferences the opaque context.
+unsafe impl Send for Completion {}
+
+impl Completion {
+    fn finish(mut self, result: Result<String>) {
+        let error;
+        let (status, data, message) = match result {
+            Ok(text) => (0, text, ptr::null()),
+            Err(e) if is_missing(&e) => (1, String::new(), ptr::null()),
+            Err(e) => {
+                error = CString::new(format!("{e:#}").replace('\0', " ")).unwrap();
+                (-1, String::new(), error.as_ptr())
+            }
+        };
+        self.done.take().unwrap()(
+            self.context,
+            status,
+            data.as_ptr().cast(),
+            data.len(),
+            message,
+        );
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // Includes unwind during submission and abandonment of queued jobs.
+        if let Some(done) = self.done.take() {
+            done(
+                self.context,
+                -1,
+                ptr::null(),
+                0,
+                c"metadata read cancelled".as_ptr(),
+            );
+        }
+    }
+}
+
+struct Request {
+    repository: String,
+    settings: TransportSettings,
+    key: String,
+    interrupt: tokio::sync::watch::Receiver<()>,
+}
+
+impl Request {
+    async fn read(mut self, pool: Arc<ReadPool>) -> Result<String> {
+        tokio::select! {
+            biased;
+            // A signal also reaches requests still queued at the time.
+            // Closing the sender without a signal drains normally.
+            Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
+            result = cache_get_read(&self.repository, &self.settings, &self.key, Some(&pool)) => {
+                read_metadata(result?)
+            }
+        }
+    }
+}
+
+type Job = (Request, Completion);
+
+pub(super) struct Runner {
+    sender: Option<mpsc::UnboundedSender<Job>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.sender.take();
+        // A Nix callback can release the last store reference. In that case
+        // the driver owns the runtime and pool until it leaves its loop.
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != thread::current().id()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl CacheReadSession {
+    fn metadata_sender(&self, connections: usize) -> Result<mpsc::UnboundedSender<Job>> {
+        let mut slot = self
+            .metadata
+            .lock()
+            .map_err(|_| anyhow::anyhow!("metadata driver unavailable"))?;
+        if let Some(driver) = slot.as_ref() {
+            return Ok(driver.sender.as_ref().unwrap().clone());
+        }
+        let runtime = self.runtime()?;
+        let pool = self.pool.clone();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        // Snapshot Nix's per-store limit at first use. For unlimited (0),
+        // retain the normal Nix default as a finite in-flight bound.
+        let limit = if connections == 0 { 25 } else { connections };
+        let thread = thread::Builder::new()
+            .name("strata-narinfo".into())
+            .spawn(move || run(runtime, pool, receiver, limit))?;
+        *slot = Some(Runner {
+            sender: Some(sender.clone()),
+            thread: Some(thread),
+        });
+        Ok(sender)
+    }
+}
+
+fn run(
+    runtime: Arc<tokio::runtime::Runtime>,
+    pool: Arc<ReadPool>,
+    mut receiver: mpsc::UnboundedReceiver<Job>,
+    limit: usize,
+) {
+    // Keep C++ ownership out of the tasks. Even panic/abort is delivered
+    // outside block_on, where a callback may safely do synchronous Nix I/O.
+    let mut tasks = JoinSet::new();
+    let mut pending = HashMap::new();
+    while let Some((completion, result)) = runtime.block_on(async {
+        loop {
+            tokio::select! {
+                biased;
+                Some(done) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    let (id, result) = done.unwrap_or_else(|e| {
+                        (e.id(), Err(anyhow::anyhow!("metadata task failed")))
+                    });
+                    break Some((pending.remove(&id).unwrap(), result));
+                }
+                Some((request, completion)) = receiver.recv(), if tasks.len() < limit => {
+                    let task = tasks.spawn(request.read(pool.clone()));
+                    pending.insert(task.id(), completion);
+                }
+                else => break None,
+            }
+        }
+    }) {
+        completion.finish(result);
+    }
+}
+
+/// # Safety
+/// Session must remain valid through the call from the Nix signal thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_interrupt(session: *const CacheReadSession) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(session) = unsafe { session.as_ref() } {
+            session.interrupt.send_replace(());
+        }
+    }));
+}
+
+/// # Safety
+/// Inputs are borrowed through submission. The non-throwing callback takes
+/// ownership of context exactly once, possibly inline or on another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_read_session_narinfo(
+    session: *const CacheReadSession,
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    connections: usize,
+    done: Done,
+    context: *mut c_void,
+) {
+    let completion = Completion {
+        done: Some(done),
+        context,
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let prepare = || -> Result<_> {
+            let session = unsafe { session.as_ref() }.context("null read session")?;
+            let key = unsafe { input(key)? };
+            store_hash(
+                key.strip_suffix(".narinfo")
+                    .context("expected narinfo key")?,
+            )?;
+            let request = Request {
+                repository: unsafe { input(repository)? }.to_owned(),
+                settings: unsafe { transport_settings(settings)? },
+                key: key.to_owned(),
+                interrupt: session.interrupt.subscribe(),
+            };
+            Ok((session.metadata_sender(connections)?, request))
+        };
+        match prepare() {
+            Err(e) => completion.finish(Err(e)),
+            Ok((sender, request)) => {
+                if let Err(mpsc::error::SendError((_, completion))) =
+                    sender.send((request, completion))
+                {
+                    completion.finish(Err(anyhow::anyhow!("metadata driver closed")));
+                }
+            }
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc as sync;
+
+    type Reply = (c_int, String);
+
+    extern "C" fn record(
+        ctx: *mut c_void,
+        status: c_int,
+        _: *const c_char,
+        _: usize,
+        message: *const c_char,
+    ) {
+        // Each test keeps the sender alive until after the driver drains.
+        let sender = unsafe { &*ctx.cast::<sync::Sender<Reply>>() };
+        let text = if message.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(message) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let _ = sender.send((status, text));
+    }
+
+    #[test]
+    fn rejection_and_unwind_each_complete_once() {
+        let (tx, rx) = sync::channel::<Reply>();
+        let context = ptr::from_ref(&tx).cast_mut().cast();
+        let session = CacheReadSession::default();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        *session.metadata.lock().unwrap() = Some(Runner {
+            sender: Some(sender),
+            thread: None,
+        });
+        let settings = StrataTransportSettings {
+            netrc_file: c"".as_ptr(),
+            ca_file: c"".as_ptr(),
+            connect_timeout: 1,
+            stalled_download_timeout: 1,
+        };
+        for target in [ptr::null(), &session] {
+            unsafe {
+                strata_cache_read_session_narinfo(
+                    target,
+                    c"oci://example.invalid/cache".as_ptr(),
+                    &settings,
+                    c"00000000000000000000000000000000.narinfo".as_ptr(),
+                    1,
+                    record,
+                    context,
+                );
+            }
+        }
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = Completion {
+                done: Some(record),
+                context,
+            };
+            panic!("submission interrupted");
+        });
+        assert!(panic.is_err());
+        drop(session);
+        let replies = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            replies,
+            [
+                (-1, "null read session".into()),
+                (-1, "metadata driver closed".into()),
+                (-1, "metadata read cancelled".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancellation_reaches_queued_reads_without_poisoning_the_session() {
+        let (tx, rx) = sync::channel::<Reply>();
+        let session = CacheReadSession::default();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        for i in 0..3 {
+            if i == 2 {
+                unsafe { strata_cache_read_session_interrupt(&session) };
+            }
+            let request = Request {
+                repository: String::new(),
+                settings: TransportSettings::default(),
+                key: "invalid".into(),
+                interrupt: session.interrupt.subscribe(),
+            };
+            let completion = Completion {
+                done: Some(record),
+                context: ptr::from_ref(&tx).cast_mut().cast(),
+            };
+            sender.send((request, completion)).unwrap();
+        }
+        drop(sender);
+        run(
+            session.runtime().unwrap(),
+            session.pool.clone(),
+            receiver,
+            1,
+        );
+        let replies = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            replies,
+            [
+                (-1, "metadata read interrupted".into()),
+                (-1, "metadata read interrupted".into()),
+                (-1, "unsupported cache key".into()),
+            ]
+        );
+    }
+}

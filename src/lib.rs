@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 mod artifact;
 mod cache_files;
 mod cache_objects;
+mod metadata;
 mod streaming;
 mod transport;
 pub use artifact::{
@@ -1063,7 +1064,9 @@ pub unsafe extern "C" fn strata_source_get_fd(
 /// Owns the OCI read client and its I/O runtime for one native store.
 #[derive(Default)]
 pub struct CacheReadSession {
-    pool: ReadPool,
+    metadata: Mutex<Option<metadata::Runner>>,
+    interrupt: tokio::sync::watch::Sender<()>,
+    pool: Arc<ReadPool>,
     runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
 }
 impl CacheReadSession {
@@ -1085,7 +1088,8 @@ pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
 }
 
 /// # Safety
-/// Session must be null or owned by the caller and have no active operations.
+/// Session must be null or owned by the caller. All calls into the session must
+/// have returned. Accepted metadata requests own their inputs and drain on close.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strata_cache_read_session_free(session: *mut CacheReadSession) {
     if !session.is_null() {
