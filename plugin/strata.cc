@@ -382,14 +382,14 @@ struct OCIStore final : virtual BinaryCacheStore {
         throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
     }
 #ifdef __linux__
-    struct NarInfoRead {
+    struct MetadataRead {
         std::shared_ptr<Store> owner;
         Callback<std::optional<std::string>> callback;
         static inline thread_local bool delivering = false;
 
         static void complete(void * context, int status, const char * data, size_t size, const char * error) noexcept
         {
-            std::unique_ptr<NarInfoRead> read(static_cast<NarInfoRead *>(context));
+            std::unique_ptr<MetadataRead> read(static_cast<MetadataRead *>(context));
             delivering = true;
             try {
                 checkInterrupt();
@@ -408,22 +408,29 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void getFile(const std::string & path, Callback<std::optional<std::string>> callback) noexcept override
     {
-        // A synchronous query from inside delivery cannot wait on its own runner.
-        if (!path.ends_with(".narinfo") || path.find('/') != std::string::npos || NarInfoRead::delivering)
-            return BinaryCacheStore::getFile(path, std::move(callback));
+        const bool narinfo = path.ends_with(".narinfo") && path.find('/') == std::string::npos;
+        // Both pinned BinaryCacheStore implementations use this key family.
+        // Rust validates the derivation basename and output name before I/O.
+        const bool realisation = path.starts_with("build-trace-v2/") && path.ends_with(".doi");
         try {
+            if (realisation && path.find('\0') != std::string::npos)
+                throw Error("Invalid Strata OCI realisation key");
+            // A synchronous query from inside delivery cannot wait on its own runner.
+            if ((!narinfo && !realisation) || MetadataRead::delivering)
+                return BinaryCacheStore::getFile(path, std::move(callback));
             checkInterrupt();
             auto owner = shared_from_this();
             auto repository = transportURL(validateURL(config->scheme + "://" + config->authority));
             NativeTransportSettings transport;
             auto connections = fileTransferSettings.httpConnections.get();
+            auto submit = realisation ? strata_cache_read_session_realisation : strata_cache_read_session_narinfo;
             // Nothing may throw after moving the callback. Keep a second owner
             // until submission returns, even if Rust completes immediately.
             static_assert(std::is_nothrow_move_constructible_v<decltype(callback)>);
-            auto read = new NarInfoRead{owner, std::move(callback)};
-            strata_cache_read_session_narinfo(
+            auto read = new MetadataRead{owner, std::move(callback)};
+            submit(
                 readSession.get(), repository.c_str(), &transport.value, path.c_str(), connections,
-                NarInfoRead::complete, read);
+                MetadataRead::complete, read);
             // Cover an interrupt between checkInterrupt() and subscription.
             if (getInterrupted())
                 strata_cache_read_session_interrupt(readSession.get());
