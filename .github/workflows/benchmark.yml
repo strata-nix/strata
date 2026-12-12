@@ -38,44 +38,28 @@ jobs:
         run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Measure Strata producer operations on the qualified PR head
+      - name: Prepare userspace minor-fault sampling on this disposable runner
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=1
+          if ! perf stat -e minor-faults:u -- true; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq linux-tools-generic
+          fi
+          for binary in /usr/lib/linux-tools/*/perf /usr/bin/perf; do
+            if [ -x "$binary" ] && "$binary" stat -e minor-faults:u -- true; then
+              if "$binary" record -q -e minor-faults:u -c 23 --call-graph dwarf,8192 -o "$RUNNER_TEMP/strata-perf-probe.data" -- env sh -c 'i=0; while [ "$i" -lt 100000 ]; do i=$((i+1)); done'; then
+                echo "STRATA_BENCH_PERF=$binary" >> "$GITHUB_ENV"
+                exit 0
+              fi
+            fi
+          done
+          echo "Userspace minor-fault sampling not usable on this runner" >&2
+          exit 1
+      - name: Compare first-touch call stacks on matched signed OCI and HTTP reads
         env:
           TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          product=d82187591fb794f808a0a0e291cacae142e2e5d1
-          result="$RUNNER_TEMP/strata-hosted-results-${{ matrix.variant }}"
-          mkdir -p "$result"
-          product_dir=$(mktemp -d "$RUNNER_TEMP/strata-product.XXXXXXXX")
-          git worktree add --detach "$product_dir" "$product"
-          cat > "$result/identity.txt" <<EOF
-          product=$(git -C "$product_dir" rev-parse HEAD)
-          controller=$(git rev-parse HEAD)
-          meter_sha256=$(sha256sum tests/streaming.py | cut -d' ' -f1)
-          EOF
-          cp tests/streaming.py "$product_dir/tests/streaming.py"
-          cd "$product_dir"
-          tests/functional.sh "${{ matrix.variant }}"
-          python3 - "$RUNNER_TEMP" "$result" <<'PYTHON'
-          import json
-          import sys
-          from pathlib import Path
-          receipts, = Path(sys.argv[1]).glob("strata-functional.*/producer-work/receipts.json")
-          payload = json.loads(receipts.read_text())
-          def walk(data):
-              if isinstance(data, dict):
-                  if "streaming_measurements" in data:
-                      yield data
-                  for value in data.values():
-                      yield from walk(value)
-              elif isinstance(data, list):
-                  for value in data:
-                      yield from walk(value)
-          measurements, = walk(payload)
-          rows = measurements["streaming_measurements"]
-          assert len(rows) == 10 and all(row["wall_seconds"] >= 0 and row["peak_rss_kib"] > 0 for row in rows)
-          Path(sys.argv[2], "producer-measurements.json").write_text(json.dumps(measurements, indent=2) + "\n")
-          PYTHON
+        run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
       - name: Retain bounded benchmark receipts
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
