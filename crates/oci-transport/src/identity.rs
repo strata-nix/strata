@@ -77,23 +77,38 @@ impl FileIdentity {
         })
     }
 }
-struct HashWriter<'a>(&'a mut Sha256);
-impl Write for HashWriter<'_> {
+struct HashWriter<'a, W> {
+    hash: &'a mut Sha256,
+    out: &'a mut W,
+}
+impl<W: Write> Write for HashWriter<'_, W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
+        let written = self.out.write(b)?;
+        self.hash.update(&b[..written]);
+        Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.out.flush()
     }
 }
-pub fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
+
+/// Copy into the destination and compute the SHA-256 identity of the bytes written.
+pub fn copy_identity(reader: &mut dyn Read, out: &mut impl Write) -> Result<FileIdentity> {
     let mut hash = Sha256::new();
-    let size = std::io::copy(reader, &mut HashWriter(&mut hash))?;
+    let size = std::io::copy(
+        reader,
+        &mut HashWriter {
+            hash: &mut hash,
+            out,
+        },
+    )?;
     Ok(FileIdentity {
         hash: hash.finalize().into(),
         size,
     })
+}
+pub fn reader_identity(reader: &mut dyn Read) -> Result<FileIdentity> {
+    copy_identity(reader, &mut std::io::sink())
 }
 pub fn file_identity(file: &mut File) -> Result<FileIdentity> {
     file.seek(SeekFrom::Start(0))?;

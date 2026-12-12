@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 pub use http_transport::{PoolPolicy, ReadPool};
 pub use identity::{
-    FileIdentity, config_descriptor, digest, file_identity, reader_identity, spool,
+    FileIdentity, config_descriptor, copy_identity, digest, file_identity, reader_identity, spool,
     validate_descriptor, verify_manifest_digest,
 };
 use oci_client::client::Client;

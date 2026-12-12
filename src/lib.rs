@@ -10,7 +10,7 @@ pub use artifact::{
 };
 pub use oci_transport::{FileIdentity, file_identity};
 use oci_transport::{Transport, spool};
-use streaming::{NarProof, decoded_reader, encode, package_zstd};
+use streaming::{NarProof, decode_source, encode, package_zstd};
 use transport::ReadPool;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
@@ -497,24 +497,12 @@ pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result
         .get("narSize")
         .and_then(|v| v.as_u64())
         .context("missing source narSize")?;
-    let mut raw = if compression == Compression::None {
-        encoded
+    let (raw, identity) = if compression == Compression::None {
+        let identity = file_identity(&mut encoded)?;
+        (encoded, identity)
     } else {
-        let mut raw = tempfile::tempfile()?;
-        let mut decoder = decoded_reader(&mut encoded, compression)?;
-        let limit = expected_size
-            .checked_add(1)
-            .context("source narSize is too large")?;
-        let count = std::io::copy(&mut decoder.by_ref().take(limit), &mut raw)?;
-        ensure!(count == expected_size, "decoded source NAR size mismatch");
-        let mut trailing = [0u8; 1];
-        ensure!(
-            decoder.read(&mut trailing)? == 0,
-            "decoded source exceeds narSize"
-        );
-        raw
+        decode_source(&mut encoded, compression, expected_size)?
     };
-    let identity = file_identity(&mut raw)?;
     ensure!(
         config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
             && expected_size == identity.size,
