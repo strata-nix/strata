@@ -38,7 +38,7 @@ jobs:
         run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Profile native Nix memory on matched signed HTTP and OCI reads
+      - name: Compare baseline and shared NAR producer against native HTTP
         env:
           TMPDIR: ${{ runner.temp }}
         run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"

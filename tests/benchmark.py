@@ -10,12 +10,10 @@ import json
 import os
 from pathlib import Path
 import resource
-import re
 import shutil
 import socket
 import statistics
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -299,77 +297,6 @@ def evaluation(source_expression):
             'in { source = toString source; value = pkgs.hello.name; }')
 
 
-STATUS_FIELDS = {"VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "VmData", "VmStk", "Threads"}
-MAPPING = re.compile(r"^[0-9a-f]+-[0-9a-f]+ [rwxps-]{4} \S+ \S+ \d+\s*(.*)$")
-
-
-def memory_maps(proc):
-    buckets = {}
-    bucket = "unknown"
-    for line in (proc / "smaps").read_text().splitlines():
-        mapping = MAPPING.match(line)
-        if mapping:
-            name = mapping[1]
-            if not name or name.startswith("[anon:"):
-                bucket = "anonymous"
-            elif name.startswith("[") or name.startswith("/memfd:"):
-                bucket = name
-            elif name.startswith("/nix/store/") and ".so" in name.rsplit("/", 1)[-1]:
-                bucket = name.rsplit("/", 1)[-1]
-            else:
-                bucket = "other_file"
-        elif line.startswith("Rss:"):
-            buckets[bucket] = buckets.get(bucket, 0) + int(line.split()[1])
-    return dict(sorted(buckets.items(), key=lambda item: item[1], reverse=True)[:40])
-
-
-def run_memory_profile(command, output):
-    """Sample only the native command, never the fixture or orchestration process."""
-    samples = []
-    maps_at_peak = None
-    mapped_at = 0
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        with subprocess.Popen(command, stdout=stdout, stderr=stderr) as child:
-            proc = Path("/proc") / str(child.pid)
-            started = time.monotonic_ns()
-            while child.poll() is None:
-                try:
-                    sample = {}
-                    for line in (proc / "status").read_text().splitlines():
-                        key, _, rest = line.partition(":")
-                        if key in STATUS_FIELDS:
-                            sample[key] = int(rest.split()[0])
-                    if "VmRSS" in sample:
-                        sample["elapsed_ns"] = time.monotonic_ns() - started
-                        samples.append(sample)
-                        if sample["VmRSS"] > mapped_at + 1024:
-                            try:
-                                maps = memory_maps(proc)
-                                if maps:
-                                    maps_at_peak = {"sample": sample, "mapping_rss_kib": maps}
-                                    mapped_at = sample["VmRSS"]
-                            except (FileNotFoundError, ProcessLookupError):
-                                pass
-                except (FileNotFoundError, ProcessLookupError):
-                    pass
-                time.sleep(0.005)
-            if child.returncode:
-                stdout.seek(0)
-                stderr.seek(0)
-                raise RuntimeError(f"Native command failed ({child.returncode}): {stdout.read()!r} {stderr.read()!r}")
-    assert len(samples) >= 5 and maps_at_peak is not None, "Incomplete Nix memory sampling"
-    peak = max(samples, key=lambda sample: sample["VmRSS"])
-    output.write_text(json.dumps({
-        "status_rss_units": "KiB",
-        "sample_sleep_ms": 5,
-        "peak_status_sample": peak,
-        "highest_observed_kernel_hwm_kib": max(s["VmHWM"] for s in samples),
-        "max_threads": max(s["Threads"] for s in samples),
-        "mapping_capture_near_peak": maps_at_peak,
-        "samples": samples,
-    }, indent=2) + "\n")
-
-
 def worker(args):
     """Run the measured operation inside a store and cache unique to one trial."""
     if args.route == "oci-source":
@@ -380,9 +307,6 @@ def worker(args):
         if args.stage:
             assert args.workload == "package-closure" and args.route == "oci-cache"
             run("nix", "copy", "--from", args.uri, target, env=dict(os.environ, STRATA_BENCH_STAGE="1"))
-        elif args.memory_report:
-            assert args.workload == "package-closure"
-            run_memory_profile(["nix", "copy", "--from", args.uri, target], Path(args.memory_report))
         else:
             run("nix", "copy", "--from", args.uri, target)
         if args.workload == "source-eval":
@@ -400,9 +324,7 @@ def orchestrate(args):
     if args.source_tree != "-":
         imported = run("nix", "store", "add-path", "--name", "source", args.source_tree)
         assert imported == args.source, "seeded source differs from expected locked store path"
-    memory_profile = os.environ.get("STRATA_BENCH_MEMORY") == "1"
     metadata = {
-        "memory_profile": memory_profile,
         "variant": args.variant, "nix_version": run("nix", "--version"),
         "ssl_cert_file": run("nix", "config", "show", "ssl-cert-file"),
         "nix_executable": shutil.which("nix"), "plugin_sha256": digest(args.plugin),
@@ -597,10 +519,7 @@ http:
                             cursor = meters[route].cursor()
                             before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             start_ns = time.monotonic_ns()
-                            memory = trial_work / "memory.json"
-                            profiling = memory_profile and workload == "package-closure" and temperature == "cold"
-                            measured = [*command, "--memory-report", str(memory)] if profiling else command
-                            result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *measured)
+                            result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *command)
                             elapsed = (time.monotonic_ns() - start_ns) / 1e9
                             after_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             process_seconds, rss = measurement.read_text().split()
@@ -620,8 +539,6 @@ http:
                                    "initially_missing_raw_nar_bytes": sum(expected[path]["narSize"] for path in absent),
                                    "process_elapsed_seconds": float(process_seconds), "peak_rss_kib": int(rss),
                                    "result": result, "network": counters}
-                            if profiling:
-                                shutil.copyfile(memory, work / f"memory-{route}-{trial + 1}.json")
                             rows.append(row)
                             (work / "measurements.json").write_text(json.dumps(rows, indent=2) + "\n")
                             print(json.dumps({key: value for key, value in row.items() if key not in ("result", "network", "initially_absent_paths", "preseeded_dependency_paths")} | {"requests": counters["requests"], "response_body_bytes": counters["response_body_bytes"]}), flush=True)
@@ -666,7 +583,6 @@ def main():
     inner = subparsers.add_parser("worker")
     inner.add_argument("--stage", action="store_true")
     inner.add_argument("--route", choices=("http-cache", "oci-cache", "oci-source"), required=True)
-    inner.add_argument("--memory-report")
     inner.add_argument("--workload", choices=("source-eval", "package-closure"), required=True)
     for name in ("source", "output", "uri"):
         inner.add_argument("--" + name, required=True)
