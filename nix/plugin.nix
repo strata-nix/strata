@@ -32,7 +32,7 @@ stdenv.mkDerivation {
       ${lib.optionalString (variant == "determinate") "-DSTRATA_DETERMINATE"} \
       -DSTRATA_NIX_VERSION='"${if variant == "determinate" then "2.35.6" else nix.version}"' \
       $(pkg-config --cflags nix-store nix-fetchers) -I${transport}/include \
-      plugin/strata.cc ${transport}/lib/libstrata.a \
+      plugin/strata.cc plugin/source.cc plugin/store.cc ${transport}/lib/libstrata.a \
       ${lib.optionalString (variant == "upstream") "$(pkg-config --libs aws-lc)"} \
       $(pkg-config --libs libzstd liblzma) -lpthread -lm \
       ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
