@@ -1,6 +1,8 @@
 """Exercise both pinned Nix SDKs' native binary-cache side files."""
 import hashlib
 import json
+import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import urllib.parse
@@ -31,6 +33,28 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     # Generate native reference objects independently, using the same SDK and options.
     reference = root / "auxiliary-cache"
     run("nix", "copy", "--to", reference.as_uri() + options, installable)
+    # Seed only the opaque output. An unsupported write codec then fails
+    # specifically at build-trace publication, after native path copying.
+    trace_repo = cache_uri + "-trace-order"
+    trace_home = root / "trace-cache"
+    trace_home.mkdir()
+    env = os.environ | {"NIX_CACHE_HOME": str(trace_home)}
+    run("nix", "copy", "--to", trace_repo, out, env=env)
+    failed = subprocess.run(["nix", "copy", "--to", trace_repo + "?compression=xz", installable],
+                            env=env, text=True, capture_output=True)
+    assert failed.returncode > 0 and "requires compression=zstd" in failed.stderr, failed.stderr
+    database, = trace_home.glob("binary-cache-*.sqlite")
+    def trace_rows():
+        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+            return db.execute("select outputPath from BuildTrace where drvPath=? and outputName='out' "
+                              "and outputPath is not null", (Path(drv).name,)).fetchall()
+    assert not trace_rows()
+    trace_key = "build-trace-v2/" + Path(drv).name + "/out.doi"
+    cold = subprocess.run(["strata", "cache", "get", trace_repo, trace_key], capture_output=True)
+    assert cold.returncode > 0 and not cold.stdout
+    run("nix", "copy", "--to", trace_repo + "?secret-key=" + str(secret), installable, env=env)
+    assert trace_rows() == [(Path(out).name,)]
+    assert json.loads(run("strata", "cache", "get", trace_repo, trace_key))["outPath"] == Path(out).name
     run("nix", "copy", "--to", cache_uri + options, installable)
     run("nix", "copy", "--to", cache_uri + "?secret-key=" + str(secret), drv)
     run("nix", "store", "copy-log", "--to", cache_uri, drv)
@@ -39,7 +63,6 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
 
     listing_key = Path(out).name.split("-", 1)[0] + ".ls"
     debug_key = "debuginfo/" + build_id + ".debug"
-    trace_key = "build-trace-v2/" + Path(drv).name + "/out.doi"
     for key in (listing_key, debug_key, trace_key):
         actual = run("strata", "cache", "get", cache_uri, key)
         assert actual == (reference / key).read_text().strip(), key

@@ -29,6 +29,7 @@
 
 #include <exception>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -378,6 +379,23 @@ struct OCIStore final : virtual BinaryCacheStore {
     }
 
     std::optional<TrustedFlag> isTrustedClient() override { return std::nullopt; }
+#ifdef STRATA_DETERMINATE
+    using BinaryCacheStore::registerDrvOutput;
+    void registerDrvOutput(const Realisation & info) override
+#else
+    void registerDrvOutputUnchecked(const Realisation & info) override
+#endif
+    {
+        // Use the SDK's key and signed representation, but only advertise a
+        // local hit once the registry has accepted the complete publication.
+        BinaryCacheStore::upsertFile(
+            makeRealisationPath(info.id),
+            static_cast<nlohmann::json>(static_cast<const UnkeyedRealisation &>(info)).dump(),
+            "application/json");
+        if (diskCache)
+            diskCache->upsertRealisation(config->getReference().render(/*withParams=*/false), info);
+    }
+
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
         if (config->compression != CompressionAlgo::zstd)
