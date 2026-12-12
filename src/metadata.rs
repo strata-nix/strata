@@ -288,7 +288,13 @@ unsafe fn submit(
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
-                limit: if connections == 0 { 25 } else { connections },
+                // Zero is unlimited. This bounds jobs in this runner only;
+                // it is not the native curl worker's global TCP socket cap.
+                limit: if connections == 0 {
+                    usize::MAX
+                } else {
+                    connections
+                },
             };
             Ok((session.metadata_sender()?, request))
         };
@@ -343,6 +349,7 @@ mod tests {
             nar_key(&layer),
             layer.digest
         );
+        let text = format!("{text}Comment: {}\n", "x".repeat(1200));
         let config = artifact::config_descriptor(NARINFO, text.as_bytes()).unwrap();
         let (inline, _) =
             artifact::encode_manifest(CACHE, config.clone(), layer, text.as_bytes()).unwrap();
@@ -355,6 +362,7 @@ mod tests {
         let server = thread::spawn(move || {
             let tag = format!("/v2/cache/manifests/{hash}");
             for (path, body) in [
+                (tag.clone(), Vec::new()),
                 (tag.clone(), inline),
                 (tag, legacy),
                 (format!("/v2/cache/blobs/{}", config.digest), blob),
@@ -362,22 +370,48 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
                 assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
-                for _ in lines.take_while(|line| !line.is_empty()) {}
+                let headers = lines
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| line.to_ascii_lowercase().starts_with("user-agent: ")
+                            && line.ends_with(" strata-test"))
+                );
+                if body.is_empty() {
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nDocker-Content-Digest: {}\r\nConnection: close\r\n\r\n", body.len(), digest(&body)).unwrap();
                 stream.write_all(&body).unwrap();
             }
         });
         let runtime = runtime().unwrap();
         let pool = ReadPool::default();
+        let mut recovery = recovery::Recovery::new(
+            transport::NarRecoverySettings {
+                attempts: 2,
+                ..Default::default()
+            },
+            true,
+        );
+        recovery.options.agent_suffix = b"strata-test".to_vec();
+        // The intentional per-frame delay exceeds the network read timeout.
+        recovery.options.download_kib = 1;
         for _ in 0..2 {
             let result = runtime
-                .block_on(callback_text(
+                .block_on(recovery.run(callback_text(
                     &repo,
-                    &TransportSettings::default(),
+                    &TransportSettings {
+                        stalled_download_timeout: 1,
+                        ..Default::default()
+                    },
                     &format!("{hash}.narinfo"),
                     &pool,
-                ))
+                )))
                 .unwrap();
+            assert!(recovery.cause().is_none());
             assert_eq!(result, text);
         }
         server.join().unwrap();

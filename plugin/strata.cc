@@ -74,6 +74,12 @@ int interrupted() noexcept
     return getInterrupted() ? 1 : 0;
 }
 
+strata_cache_read_session * nativeSession(strata_nar_recovery_settings policy, bool suppress)
+{
+    return strata_native_session_new(interrupted, policy, suppress,
+        fileTransferSettings.downloadSpeed.get(), fileTransferSettings.userAgentSuffix.get().c_str());
+}
+
 // C++ exceptions must never cross the Rust callback boundary.
 struct Transfer {
     Sink & sink;
@@ -278,7 +284,7 @@ struct OCIInputScheme final : InputScheme {
         // Nix may invoke a copied callback after unregistration. Keep only
         // the Rust session alive in that copy, never a borrowed descriptor.
         auto session = std::shared_ptr<strata_cache_read_session>(
-            strata_native_session_new(interrupted, globalRecovery(), 0), strata_cache_read_session_free);
+            nativeSession(globalRecovery(), false), strata_cache_read_session_free);
         auto cancel = createInterruptCallback([session] { strata_cache_read_session_interrupt(session.get()); });
         checkInterrupt();
         auto result = strata_session_source_get_fd(session.get(),
@@ -388,7 +394,7 @@ struct OCIStore final : virtual BinaryCacheStore {
     static constexpr bool suppress = true;
 #endif
     std::unique_ptr<strata_cache_read_session, decltype(&strata_cache_read_session_free)>
-        readSession{strata_native_session_new(interrupted, config->recovery(), suppress), strata_cache_read_session_free};
+        readSession{nativeSession(config->recovery(), suppress), strata_cache_read_session_free};
     std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {

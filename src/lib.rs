@@ -1146,18 +1146,28 @@ impl CacheReadSession {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn strata_cache_read_session_new() -> *mut CacheReadSession {
-    strata_native_session_new(None, Default::default(), 0)
+    Box::into_raw(Box::new(CacheReadSession::default()))
 }
 
+/// # Safety
+/// The suffix must be a valid C string for this call. The interrupt
+/// function must remain callable throughout the session.
 #[unsafe(no_mangle)]
-pub extern "C" fn strata_native_session_new(
+pub unsafe extern "C" fn strata_native_session_new(
     interrupted: Option<extern "C" fn() -> c_int>,
     policy: transport::NarRecoverySettings,
     suppress: u8,
+    download_kib: u32,
+    agent_suffix: *const c_char,
 ) -> *mut CacheReadSession {
+    let mut recovery = recovery::Recovery::new(policy, suppress != 0);
+    recovery.options = oci_transport::RequestOptions {
+        download_kib,
+        agent_suffix: unsafe { CStr::from_ptr(agent_suffix) }.to_bytes().to_vec(),
+    };
     Box::into_raw(Box::new(CacheReadSession {
         interrupted,
-        recovery: Arc::new(recovery::Recovery::new(policy, suppress != 0)),
+        recovery: Arc::new(recovery),
         ..Default::default()
     }))
 }
@@ -1303,11 +1313,13 @@ pub unsafe extern "C" fn strata_nar_open(
         let recovery = *unsafe { recovery.as_ref() }.context("null NAR recovery settings")?;
         let mut interrupt = session.interrupt.subscribe();
         let d = stream_descriptor(unsafe { input(key)? }, file_size)?;
-        let r = Registry::new_read(
-            unsafe { input(repository)? },
-            &unsafe { transport_settings(settings)? },
-            Some(&session.pool),
-        )?;
+        let r = session.recovery.options.sync_scope(|| {
+            Registry::new_read(
+                unsafe { input(repository)? },
+                &unsafe { transport_settings(settings)? },
+                Some(&session.pool),
+            )
+        })?;
         // Leave four native reader chunks of room for download/restore overlap.
         let (reader, writer) = tokio::io::duplex(256 * 1024);
         let failures = session.recovery.clone();
@@ -1508,13 +1520,13 @@ pub unsafe extern "C" fn strata_session_cache_put(
         };
         let bytes = read_source(source, ctx, size_hint, metadata)?;
         let session = unsafe { session.as_ref() }.context("null upload session")?;
-        session.run_sync(cache_put(
+        session.run_sync(session.recovery.options.scope(cache_put(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             key,
             bytes,
             size_hint,
-        ))
+        )))
     })
 }
 /// # Safety

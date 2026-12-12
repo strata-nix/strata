@@ -42,7 +42,8 @@ typedef struct {
 } strata_nar_recovery_settings;
 /* Native reads share the SDK retry settings. The non-throwing interrupt
  * check remains valid for the session lifetime. */
-strata_cache_read_session *strata_native_session_new(int (*interrupted)(void), strata_nar_recovery_settings, uint8_t suppress);
+strata_cache_read_session *strata_native_session_new(int (*interrupted)(void), strata_nar_recovery_settings, uint8_t suppress,
+    uint32_t download_kib, const char *agent_suffix);
 /* Null when enabled. Free the returned cause with strata_free. */
 char *strata_session_disabled(const strata_cache_read_session *);
 /* Native narFromPath only. On success the caller owns *stream and must free

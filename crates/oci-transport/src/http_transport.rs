@@ -21,6 +21,78 @@ pub async fn read_attempt<T>(read: impl Future<Output = T>) -> (T, Option<String
         .await
 }
 
+/// Per-operation settings, applied after client selection. They do not change
+/// TLS, redirects, authentication, or the pool's identity.
+#[derive(Clone, Default)]
+pub struct RequestOptions {
+    pub download_kib: u32,
+    pub agent_suffix: Vec<u8>,
+}
+
+tokio::task_local! {
+    static OPTIONS: RequestOptions;
+}
+
+impl RequestOptions {
+    pub fn sync_scope<T>(&self, create: impl FnOnce() -> T) -> T {
+        OPTIONS.sync_scope(self.clone(), create)
+    }
+
+    pub async fn scope<T>(&self, work: impl Future<Output = T>) -> T {
+        OPTIONS.scope(self.clone(), work).await
+    }
+}
+
+fn paced() -> bool {
+    OPTIONS
+        .try_with(|options| options.download_kib != 0)
+        .unwrap_or(false)
+}
+
+async fn network_wait<T>(
+    timeout: Option<std::time::Duration>,
+    work: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, BoxError> {
+    if let Some(timeout) = timeout {
+        return Ok(tokio::time::timeout(timeout, work)
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??);
+    }
+    Ok(work.await?)
+}
+
+// Limit delivery per response, in KiB/s as in Nix. Reqwest resets its body
+// timer before handing off a chunk. For paced responses time only network
+// waits so neither our own sleep nor a slow downstream sink counts as a stall.
+fn paced_response(
+    mut response: reqwest::Response,
+    kib: u32,
+    timeout: Option<std::time::Duration>,
+) -> http::Response<Body> {
+    use tokio::time::{Duration, Instant, sleep_until};
+
+    if kib == 0 {
+        return http::Response::from(response).map(Body::wrap);
+    }
+    let mut head = http::Response::new(());
+    *head.status_mut() = response.status();
+    *head.version_mut() = response.version();
+    std::mem::swap(head.headers_mut(), response.headers_mut());
+    std::mem::swap(head.extensions_mut(), response.extensions_mut());
+    let stream = futures_util::stream::try_unfold(response, move |mut response| async move {
+        let start = Instant::now();
+        let chunk = network_wait(timeout, response.chunk()).await?;
+        if let Some(bytes) = &chunk {
+            let budget = Duration::from_secs_f64(bytes.len() as f64 / (f64::from(kib) * 1024.0));
+            if start.elapsed() < budget {
+                sleep_until(start + budget).await;
+            }
+        }
+        Ok::<_, BoxError>(chunk.map(|bytes| (bytes, response)))
+    });
+    head.map(|_| Body::wrap(reqwest::Body::wrap_stream(stream)))
+}
+
 fn validate_policy(config: &ClientConfig) -> Result<()> {
     ensure!(
         !config.accept_invalid_certificates,
@@ -56,7 +128,9 @@ fn build_http(config: &ClientConfig) -> Result<reqwest::Client> {
         .map(reqwest::Certificate::try_from)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     builder = builder.tls_certs_merge(extra_certs);
-    if let Some(timeout) = config.read_timeout {
+    if let Some(timeout) = config.read_timeout
+        && !paced()
+    {
         builder = builder.read_timeout(timeout);
     }
     if let Some(timeout) = config.connect_timeout {
@@ -77,10 +151,23 @@ fn build_http(config: &ClientConfig) -> Result<reqwest::Client> {
 
 fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
     // Pass the fully prepared OCI requests through the standard HTTP stack.
-    let service = tower::service_fn(move |request: Request| {
+    let agent = config.user_agent;
+    let timeout = config.read_timeout.filter(|_| paced());
+    let service = tower::service_fn(move |mut request: Request| {
         let http = http.clone();
         async move {
-            let response = http.execute(reqwest::Request::try_from(request)?).await?;
+            let options = OPTIONS.try_with(Clone::clone).unwrap_or_default();
+            if !options.agent_suffix.is_empty() {
+                let mut value = agent.as_bytes().to_vec();
+                value.push(b' ');
+                value.extend_from_slice(&options.agent_suffix);
+                request.headers_mut().insert(
+                    http::header::USER_AGENT,
+                    http::HeaderValue::from_bytes(&value)?,
+                );
+            }
+            let response =
+                network_wait(timeout, http.execute(reqwest::Request::try_from(request)?)).await?;
             let _ = RETRY_AFTER.try_with(|hint| {
                 *hint.borrow_mut() = response
                     .headers()
@@ -88,7 +175,7 @@ fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
                     .map(|v| v.to_str().unwrap_or_default().to_owned());
             });
             let effective_url = response.url().clone();
-            let mut response = http::Response::from(response).map(Body::wrap);
+            let mut response = paced_response(response, options.download_kib, timeout);
             if let Ok(uri) = http::Uri::try_from(effective_url.as_str()) {
                 response.extensions_mut().insert(EffectiveUrl(uri));
             }
@@ -118,6 +205,7 @@ pub struct PoolPolicy {
     user_agent: &'static str,
     connect_timeout: Option<std::time::Duration>,
     read_timeout: Option<std::time::Duration>,
+    paced: bool,
     roots: Vec<(bool, Vec<u8>)>,
     extra_roots: Vec<(bool, Vec<u8>)>,
 }
@@ -182,6 +270,7 @@ impl PoolPolicy {
             user_agent: config.user_agent,
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
+            paced: paced(),
             roots: certificate_key(&config.tls_certs_only),
             extra_roots: certificate_key(&config.extra_root_certificates),
         }

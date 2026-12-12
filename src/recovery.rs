@@ -90,6 +90,7 @@ pub(crate) async fn read<T, F: Future<Output = Result<T>>>(
 #[derive(Default)]
 pub(crate) struct Recovery {
     policy: NarRecoverySettings,
+    pub(crate) options: oci_transport::RequestOptions,
     suppress: bool,
     disabled: Mutex<Option<(Instant, String)>>,
 }
@@ -99,12 +100,12 @@ impl Recovery {
         Self {
             policy,
             suppress,
-            disabled: Mutex::default(),
+            ..Default::default()
         }
     }
 
     pub(crate) async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let result = POLICY.scope(self.policy, work).await;
+        let result = self.options.scope(POLICY.scope(self.policy, work)).await;
         if self.suppress
             && let Err(error) = &result
             && classify(error, self.policy.determinate != 0).is_some()
