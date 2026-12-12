@@ -2,6 +2,7 @@
 import contextlib
 import http.client
 import http.server
+import socket
 import unittest
 
 from benchmark import Meter, RegistryReader, serve
@@ -17,6 +18,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         pass
 
     def respond(self):
+        assert self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
         if self.headers.get("X-Request-Hop") is not None:
             self.send_error(400, "request hop header reached backend")
             return
@@ -89,6 +91,10 @@ class MeterTests(unittest.TestCase):
             self.response(client, "GET", "/close", chunked=True)
             self.response(client, "GET", "/fixed", length=length)
             receipt = meter.since(0)
+            for event in receipt["events"]:
+                self.assertLessEqual(event["started_ns"], event["upstream_headers_ns"])
+                self.assertLessEqual(event["upstream_headers_ns"], event["headers_sent_ns"])
+                self.assertLessEqual(event["headers_sent_ns"], event["finished_ns"])
             self.assertEqual(receipt["requests"], 5)
             self.assertEqual(receipt["response_body_bytes"], 4 * len(PAYLOAD))
             self.assertEqual(receipt["downstream_connections"], 1)

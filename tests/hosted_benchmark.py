@@ -1,10 +1,13 @@
-"""Manual historical spool comparison of two immutable transport commits.
+"""Hosted-only, capacity-gated comparison of two immutable transport commits.
 
-Invoke only by manual dispatch in GitHub Actions; this does not qualify current
-code. Both phases use the controller's identical keepalive meter. All fixture
-writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
+Invoke only in GitHub Actions. Both phases use the controller's identical
+keepalive meter; all fixture writes use disk-backed RUNNER_TEMP and only allowlisted receipts survive.
 """
+import collections
 import hashlib
+import math
+import statistics
+import urllib.parse
 import json
 import os
 from pathlib import Path
@@ -16,8 +19,10 @@ import sys
 import tempfile
 import time
 
-BASE = "19fe133b1e9c5c3fe21f6869543950ff033355df"
-CANDIDATE = "3fe8391d8bb3528eb15a4790909aae7523e85e5d"
+BASE = "c75c459099d4646bf2d8c02cd68aebae2048619e"
+CANDIDATE = "b123d6dc1d187172bc58882bb8df024820ac23dc"
+TRIALS = 20
+ROWS_PER_PHASE = TRIALS * 4
 GIB = 1024 ** 3
 
 
@@ -69,9 +74,87 @@ def read_command(*arguments):
     return subprocess.check_output(arguments, text=True).strip()
 
 
+def request_class(route, event, blob_classes):
+    path = urllib.parse.urlsplit(event["path"]).path
+    if route == "http-cache":
+        if path == "/nix-cache-info":
+            role = "cache-info"
+        elif path.endswith(".narinfo"):
+            role = "narinfo"
+        elif path.startswith("/nar/"):
+            role = "nar"
+        else:
+            role = "other"
+    elif "/manifests/" in path:
+        role = "manifest"
+    elif "/blobs/" in path:
+        role = blob_classes.get(path.rsplit("/", 1)[-1], {}).get("class", "other-blob")
+    elif path.rstrip("/") == "/v2":
+        role = "registry-discovery"
+    else:
+        role = "other"
+    return event["method"] + ":" + role
+
+
+def cold_summary(metadata, rows):
+    workload = "package-closure"
+    result = {}
+    routes = ("http-cache", "oci-cache")
+    for route in routes:
+        selected = [row for row in rows if row["workload"] == workload and row["route"] == route and row["temperature"] == "cold"]
+        assert len(selected) == TRIALS
+        samples = []
+        for row in selected:
+            network = row["network"]
+            events = network["events"]
+            classes = collections.Counter()
+            body_bytes = collections.Counter()
+            unique = collections.defaultdict(set)
+            for event in events:
+                assert 0 <= event["started_ns"] <= event["headers_sent_ns"] <= event["finished_ns"]
+                if route == "oci-cache":
+                    assert event["started_ns"] <= event["upstream_headers_ns"] <= event["headers_sent_ns"]
+                kind = request_class(route, event, metadata["oci_blob_classes"])
+                classes[kind] += 1
+                body_bytes[kind] += event["response_body_bytes"]
+                unique[kind].add((event["method"], event["path"]))
+            assert sum(classes.values()) == network["requests"]
+            assert sum(body_bytes.values()) == network["response_body_bytes"]
+            samples.append({"trial": row["trial"], "wall_seconds": row["wall_seconds"],
+                            "requests": network["requests"], "response_body_bytes": network["response_body_bytes"],
+                            "downstream_connections": network["downstream_connections"],
+                            "upstream_connections": network["upstream_connections"],
+                            "classes": dict(classes), "class_body_bytes": dict(body_bytes),
+                            "unique_requests_by_class": {k: len(v) for k, v in unique.items()}})
+        times = sorted(row["wall_seconds"] for row in samples)
+        aggregate = {"trials": len(samples), "median_wall_seconds": statistics.median(times),
+                     "p95_wall_seconds_nearest_rank": times[math.ceil(0.95 * len(times)) - 1],
+                     "min_wall_seconds": times[0], "max_wall_seconds": times[-1]}
+        for field in ("requests", "response_body_bytes", "downstream_connections", "upstream_connections"):
+            aggregate["median_" + field] = statistics.median(row[field] for row in samples)
+        for field in ("classes", "class_body_bytes", "unique_requests_by_class"):
+            keys = sorted(set().union(*(row[field].keys() for row in samples)))
+            aggregate["median_" + field] = {k: statistics.median(row[field].get(k, 0) for row in samples) for k in keys}
+        result[route] = {"summary": aggregate, "samples": samples}
+    return result
+
+
+def wire_signature(row):
+    events = row["network"]["events"]
+    assert len(events) == row["network"]["requests"]
+    assert sum(event["response_body_bytes"] for event in events) == row["network"]["response_body_bytes"]
+    return collections.Counter((event["method"], event["path"], event["status"],
+                                event["response_body_bytes"]) for event in events)
+
+
+def discovery_events(wire):
+    return collections.Counter({event: count for event, count in wire.items()
+                                if event[0] == "GET" and event[1].rstrip("/") == "/v2"})
+
+
 def main():
     variant = sys.argv[1]
-    assert variant in ("upstream", "determinate")
+    assert variant == "upstream"
     assert os.environ.get("GITHUB_ACTIONS") == "true", "Hosted execution only"
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
     assert runner_temp.is_dir() and str(runner_temp) not in ("/tmp", "/dev/shm")
@@ -93,7 +176,7 @@ def main():
     harness = owned / "harness"
     harness.mkdir()
     harness_hashes = {}
-    for name in ("benchmark.sh", "benchmark.py", "benchmark-inputs.nix"):
+    for name in ("benchmark.sh", "benchmark.py", "benchmark-inputs.nix", "staged_native.py"):
         data = (repo / "tests" / name).read_bytes()
         (harness / name).write_bytes(data)
         harness_hashes[name] = hashlib.sha256(data).hexdigest()
@@ -120,14 +203,21 @@ def main():
         status["filesystem_devices"] = devices
         if len(set(devices.values())) != 1:
             raise Unavailable("RUNNER_TEMP, Nix store/state and configured build scratch must share one filesystem")
-        # Only the reviewed Rust spool change and meter/docs differ in this pair.
-        changed = set(read_command("git", "diff", "--no-renames", "--name-only", BASE, CANDIDATE).splitlines())
-        assert changed == {"src/lib.rs", "tests/benchmark.py", "tests/benchmark.md",
-                           "tests/benchmark_meter_test.py"}, changed
-        assert read_command("git", "rev-parse", CANDIDATE + ":src/lib.rs") == "6ac4cca9e23e6246e01794c943a10eadbc1f760b"
-        assert not read_command("git", "diff", BASE, CANDIDATE, "--", "flake.nix", "flake.lock", "nix",
-                                "Cargo.toml", "Cargo.lock", "tests/benchmark.sh")
-        for label, commit in (("baseline", BASE), ("candidate", CANDIDATE)):
+        # Controller-only changes are separate from both exact product trees.
+        assert read_command("git", "rev-parse", CANDIDATE + "^") == BASE
+        read_command("git", "merge-base", "--is-ancestor", CANDIDATE, original)
+        assert not read_command("git", "diff", BASE, CANDIDATE, "--", "flake.nix", "flake.lock", "nix/plugin.nix")
+        assert read_command("git", "diff", "--name-only", BASE, CANDIDATE).splitlines() == [
+            "crates/oci-transport/src/lib.rs", "crates/oci-transport/src/streaming.rs",
+            "include/strata.h", "plugin/strata.cc", "src/lib.rs"]
+        lock = read_command("git", "show", CANDIDATE + ":Cargo.lock")
+        assert "1111c4d9a7ee4cdc4481526afe7696d0b5976447" in lock
+        status["trials_per_route"] = TRIALS
+        status["workload"] = "gitMinimal package-closure (original request meter)"
+        shared_signing = owned / "shared-signing"
+        shared_signing.mkdir(mode=0o700)
+        for label, commit, delay in (("baseline", BASE, 0), ("candidate", CANDIDATE, 0),
+                                     ("candidate-delayed", CANDIDATE, 12), ("baseline-delayed", BASE, 12)):
             state = snapshot(runner_temp)
             status["resource_samples"].append({"phase": label + "-prepare", **state})
             (results / "result.json").write_text(json.dumps(status, indent=2) + "\n")
@@ -138,10 +228,15 @@ def main():
                      "--out-link", str(owned / (label + "-inputs")), "--print-out-paths",
                      "--file", str(harness / "benchmark-inputs.nix"), "--argstr", "repo", str(repo),
                      "--argstr", "variant", variant, "--argstr", "package", "gitMinimal", "manifest"],
-                    runner_temp, output=manifest_output)
+                    runner_temp, output=manifest_output, seconds=2700)
             manifest = Path(manifest_output.read_text().strip())
             inputs = json.loads(manifest.read_text())
             assert isinstance(inputs["pin"], dict) and {"rev", "narHash"} <= inputs["pin"].keys(), "Locked source pin must be a JSON object"
+            if label == "baseline":
+                command([inputs["runtime"] + "/bin/nix-store", "--generate-binary-cache-key",
+                         "strata-benchmark", str(shared_signing / "signing-secret"),
+                         str(shared_signing / "signing-public")], runner_temp)
+                (shared_signing / "signing-secret").chmod(0o600)
             seed = [inputs[key] for key in ("plugin", "runtime", "strata", "tools", "source", "output")]
             closure = json.loads(read_command(inputs["runtime"] + "/bin/nix", "path-info", "--recursive",
                                               "--json", "--json-format", "1", *seed))
@@ -170,9 +265,18 @@ def main():
             phase_results = results / label
             phase_results.mkdir()
             env = dict(os.environ, TMPDIR=str(owned), STRATA_BENCH_ROOT=str(phase_root),
-                       STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal")
+                       STRATA_BENCH_INPUTS_JSON=str(manifest), STRATA_BENCH_PACKAGE="gitMinimal",
+                       STRATA_BENCH_SIGNING_KEY_DIR=str(shared_signing), STRATA_BENCH_WORKLOAD="package-closure")
+            staged = commit == CANDIDATE
+            env["STRATA_BENCH_STAGE"] = "1" if staged else "0"
+            env["STRATA_BENCH_DELAY_MS"] = str(delay)
+            if staged:
+                command([sys.executable, "-B", str(harness / "staged_native.py"), inputs["runtime"] + "/bin/nix",
+                         "--plugin", inputs["plugin"] + "/lib/strata/libstrata-nix.so"], runner_temp,
+                        output=phase_results / "native-stage.log", seconds=120, env=env)
+                status.setdefault("native_stage_gate", {})[label] = "passed"
             try:
-                command(["bash", str(harness / "benchmark.sh"), variant, "3"], runner_temp, seconds=1200, env=env)
+                command(["bash", str(harness / "benchmark.sh"), variant, str(TRIALS)], runner_temp, seconds=1500, env=env)
             finally:
                 runs = list(phase_root.glob(variant + ".*"))
                 if len(runs) == 1:
@@ -183,41 +287,73 @@ def main():
                             shutil.copyfile(source, phase_results / name)
             metadata = json.loads((phase_results / "metadata.json").read_text())
             rows = json.loads((phase_results / "measurements.json").read_text())
-            assert len(rows) == 30 and metadata["trials"] == 3
+            assert len(rows) == ROWS_PER_PHASE and metadata["trials"] == TRIALS
+            assert metadata["workload_selection"] == "package-closure"
+            expected_counts = collections.Counter({
+                ("package-closure", route, temp): TRIALS
+                for route in ("http-cache", "oci-cache") for temp in ("cold", "warm")})
+            assert collections.Counter((row["workload"], row["route"], row["temperature"]) for row in rows) == expected_counts
+            assert metadata["compression"] == "zstd"
+            assert metadata["stage_oci"] == staged and metadata["fixed_delay_ms"] == delay
+            assert metadata["nix_version"] == "nix (Nix) 2.36.0"
+            (phase_results / "cold-summary.json").write_text(json.dumps(cold_summary(metadata, rows), indent=2) + "\n")
             assert metadata["base_commit"] == commit
             assert metadata["candidate_diff_sha256"] == hashlib.sha256(b"").hexdigest()
-            assert metadata["meter_protocol"] == "http11-keepalive-v1"
+            assert metadata["meter_protocol"] == "http11-keepalive-nodelay-trace-v3"
             assert metadata["benchmark_script_sha256"] == harness_hashes["benchmark.py"]
             assert metadata["benchmark_launcher_sha256"] == harness_hashes["benchmark.sh"]
             status["phase_identities"][label] = {"commit": commit, "plugin": inputs["plugin"],
                 "strata": inputs["strata"], "plugin_sha256": metadata["plugin_sha256"],
                 "strata_sha256": metadata["strata_sha256"]}
+            assert hashlib.sha256(Path(inputs["plugin"] + "/lib/strata/libstrata-nix.so").read_bytes()).hexdigest() == metadata["plugin_sha256"]
+            assert hashlib.sha256(Path(inputs["strata"] + "/bin/strata").read_bytes()).hexdigest() == metadata["strata_sha256"]
+            assert read_command("git", "rev-parse", "HEAD") == commit
+            assert not read_command("git", "status", "--porcelain")
             phases.append((inputs, metadata, rows))
             # Remove only this helper's own phase, after receipt extraction.
             for directory, _, _ in os.walk(phase_root):
                 Path(directory).chmod(0o700)
             shutil.rmtree(phase_root)
-        before, after = phases
-        for key in ("runtime", "tools", "source", "output", "pin", "package"):
-            assert before[0][key] == after[0][key], key
-        for key in ("nix_version", "pin", "source", "package_output", "meter_protocol", "benchmark_script_sha256",
-                    "benchmark_launcher_sha256", "http_cache_encoded_bytes", "oci_cache_layer_bytes"):
-            assert before[1][key] == after[1][key], key
-        assert before[1]["plugin_sha256"] != after[1]["plugin_sha256"], "Expected distinct baseline/candidate plugins"
-        assert before[1]["strata_sha256"] != after[1]["strata_sha256"], "Expected distinct baseline/candidate CLIs"
-        assert before[1]["native_paths"].keys() == after[1]["native_paths"].keys()
-        for path, info in before[1]["native_paths"].items():
-            for field in ("narHash", "narSize", "references", "deriver", "ca"):
-                assert info[field] == after[1]["native_paths"][path][field], (path, field)
-        matched_fields = ("trial", "workload", "route", "temperature", "initially_absent_paths",
-                          "preseeded_dependency_paths", "initially_missing_raw_nar_bytes", "result")
-        assert [tuple(row[key] for key in matched_fields) for row in before[2]] == [
-            tuple(row[key] for key in matched_fields) for row in after[2]], "Workload/results differ"
+        status["comparisons"] = {}
+        for condition, before, after in (("loopback", phases[0], phases[1]),
+                                          ("fixed-delay", phases[3], phases[2])):
+            for key in ("runtime", "tools", "source", "output", "pin", "package"):
+                assert before[0][key] == after[0][key], key
+            for key in ("nix_version", "pin", "source", "package_output", "meter_protocol", "benchmark_script_sha256",
+                        "benchmark_launcher_sha256", "http_cache_encoded_bytes", "oci_cache_layer_bytes", "package_payloads", "ssl_cert_file"):
+                assert before[1][key] == after[1][key], key
+            assert before[1]["plugin_sha256"] != after[1]["plugin_sha256"], "Expected distinct baseline/candidate plugins"
+            same_cli_bytes = before[1]["strata_sha256"] == after[1]["strata_sha256"]
+            assert before[1]["native_paths"].keys() == after[1]["native_paths"].keys()
+            for path, info in before[1]["native_paths"].items():
+                for field in ("narHash", "narSize", "references", "deriver", "ca"):
+                    assert info[field] == after[1]["native_paths"][path][field], (path, field)
+                assert sorted(info["signatures"]) == sorted(after[1]["native_paths"][path]["signatures"]), (path, "signatures")
+            matched_fields = ("trial", "workload", "route", "temperature", "initially_absent_paths",
+                              "preseeded_dependency_paths", "initially_missing_raw_nar_bytes", "result")
+            assert [tuple(row[key] for key in matched_fields) for row in before[2]] == [
+                tuple(row[key] for key in matched_fields) for row in after[2]], "Workload/results differ"
+            assert before[1]["oci_manifests"] == after[1]["oci_manifests"], "Published artifacts changed"
+            compared = []
+            unexpected = []
+            for old, new in zip(before[2], after[2]):
+                old_wire, new_wire = wire_signature(old), wire_signature(new)
+                old_probes, new_probes = discovery_events(old_wire), discovery_events(new_wire)
+                expected = old_wire == new_wire and not old_probes and not new_probes
+                compared.append({"trial": old["trial"], "route": old["route"], "temperature": old["temperature"],
+                                 "before_requests": sum(old_wire.values()), "after_requests": sum(new_wire.values()),
+                                 "before_probes": sum(old_probes.values()), "after_probes": sum(new_probes.values()),
+                                 "other_requests_match": expected})
+                if not expected or (old["temperature"] == "warm" and (old_wire or new_wire)):
+                    unexpected.append(compared[-1])
+            status["comparisons"][condition] = {"matched_request_counts": compared, "same_cli_bytes": same_cli_bytes}
+            assert not unexpected, unexpected
         status["status"] = "passed"
-        status["measurements"] = 60
+        status["measurements"] = ROWS_PER_PHASE * 4
     except Unavailable as error:
         status.update(status="unavailable", reason=str(error))
         print("::notice title=Hosted benchmark unavailable::" + str(error))
+        raise
     except Exception as error:
         status.update(status="failed", reason=str(error))
         raise
@@ -227,7 +363,7 @@ def main():
         read_command("git", "checkout", "--detach", original)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
             summary.write(f"Hosted benchmark ({variant}): **{status['status']}**. "
-                          f"{status.get('reason', 'Three matched trials per phase; 60 measurements.')}\n")
+                          f"{status.get('reason', f'{TRIALS} matched package trials per route/phase; {ROWS_PER_PHASE * 4} cold/warm measurements.')}\n")
 
 
 if __name__ == "__main__":

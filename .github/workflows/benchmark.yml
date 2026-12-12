@@ -1,4 +1,4 @@
-name: Historical spool comparison (manual)
+name: Combined Tokio and staged NAR HTTP comparison (manual)
 on:
   workflow_dispatch:
 permissions:
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        variant: [upstream, determinate]
+        variant: [upstream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +38,7 @@ jobs:
         run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Reproduce historical spool comparison within resource limits
+      - name: Compare full signed pulls after native staged-admission checks
         env:
           TMPDIR: ${{ runner.temp }}
         run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"

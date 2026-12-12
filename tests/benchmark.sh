@@ -12,6 +12,11 @@ work_base=${STRATA_BENCH_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/strata-benchmark}
 mkdir -p "$work_base"
 root=$(mktemp -d "$work_base/$variant.XXXXXXXX")
 mkdir -p "$root/tmp" "$root/work/home" "$root/work/conf"
+# Optional shared disposable signing fixture for matched hosted phases.
+if [[ -n ${STRATA_BENCH_SIGNING_KEY_DIR:-} ]]; then
+  install -m 0600 "$STRATA_BENCH_SIGNING_KEY_DIR/signing-secret" "$root/work/signing-secret"
+  install -m 0644 "$STRATA_BENCH_SIGNING_KEY_DIR/signing-public" "$root/work/signing-public"
+fi
 export TMPDIR="$root/tmp"
 printf 'Benchmark evidence: %s\n' "$root"
 package=${STRATA_BENCH_PACKAGE:-nodejs}
@@ -98,7 +103,9 @@ fi
   --setenv PATH "$runtime/bin:$strata/bin:$tools/bin" \
   --setenv NIX_REMOTE local --setenv NIX_CONF_DIR "$root/work/conf" \
   --setenv NIX_USER_CONF_FILES /dev/null \
+  --setenv STRATA_BENCH_DELAY_MS "${STRATA_BENCH_DELAY_MS:-0}" \
   --chdir "$root/work" -- "$tools/bin/python3" benchmark.py orchestrate \
   --root "$root" --runtime "$runtime" --plugin "$plugin/lib/strata/libstrata-nix.so" \
   --strata "$strata" --tools "$tools" --source "$source" --output "$output" \
-  --variant "$variant" --trials "$trials" --source-tree "$source_tree"
+  --variant "$variant" --trials "$trials" --source-tree "$source_tree" \
+  --stage "${STRATA_BENCH_STAGE:-0}" --workload "${STRATA_BENCH_WORKLOAD:-all}" --source-trials "${STRATA_BENCH_SOURCE_TRIALS:-$trials}"
