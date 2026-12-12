@@ -206,7 +206,7 @@ struct OCIInputScheme final : InputScheme {
         auto hash = input.getNarHash();
         if (!pinned(reference) || !hash)
             return std::nullopt;
-        auto fingerprint = "source-v3:" + reference + ":" + hash->to_string(HashFormat::SRI, true);
+        auto fingerprint = "source-v4:" + reference + ":" + hash->to_string(HashFormat::SRI, true);
         // The native flake fingerprint also includes dir, revCount and
         // lastModified; revision identity belongs to this fetcher.
         if (auto rev = input.getRev())
@@ -222,7 +222,7 @@ struct OCIInputScheme final : InputScheme {
         Input input = original;
         auto reference = getStrAttr(input.attrs, "url");
         auto cacheKey = [](const std::string & ref) {
-            return Cache::Key{"strata-oci-source-v1", {{"url", ref}}};
+            return Cache::Key{"strata-oci-source-v2", {{"url", ref}}};
         };
         auto finish = [&](const StorePath & path) {
             store.addTempRoot(path);
@@ -278,6 +278,25 @@ struct OCIInputScheme final : InputScheme {
         if (!pinned(reference))
             throw Error("OCI transport returned an invalid manifest SHA-256");
         input.attrs["url"] = reference;
+        // addToStoreFromDump may hash a buffered suffix that restorePath
+        // doesn't consume. Prove framing before either store or cache writes.
+        {
+            FdSource archive(fd.get());
+            NullFileSystemObjectSink discard;
+            try {
+                parseDump(discard, archive);
+            } catch (EndOfFile &) {
+                throw Error("incomplete OCI source NAR");
+            }
+            char extra;
+            try {
+                static_cast<Source &>(archive).read(&extra, 1);
+                throw Error("trailing decoded bytes after OCI source NAR");
+            } catch (EndOfFile &) {
+                // Test the same buffered source, then discard its read-ahead.
+            }
+        }
+        checkInterrupt();
         if (lseek(fd.get(), 0, SEEK_SET) == -1)
             throw SysError("rewinding OCI source spool");
         FdSource source(fd.get());

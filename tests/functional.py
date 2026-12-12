@@ -309,6 +309,21 @@ try:
         expression = "(builtins.fetchTree { type = \"oci\"; url = " + json.dumps(uncompressed_ref) + "; }).narHash"
         assert run("nix", "eval", "--raw", "--expr", expression) == ordinary_hash
         source_fetch_matches(ordinary_ref, ordinary)
+        # Distinct roots force native admission on both sides of the buffer threshold.
+        for limit, codec in [(65536, "none"), (1, "zstd")]:
+            tree = root / ("admission-" + codec)
+            tree.mkdir()
+            (tree / "message").write_text(codec)
+            ref = run("strata", "source", "publish", "--compression", codec, "--to",
+                      source_repo + ":admission-" + codec, str(tree)).splitlines()[-1]
+            expression = '(builtins.fetchTree { type = "oci"; url = ' + json.dumps(ref) + '; }).outPath'
+            admitted = run("nix", "--option", "nar-buffer-size", str(limit),
+                           "eval", "--raw", "--expr", expression)
+            expected = subprocess.check_output(["nix-store", "--dump", str(tree)])
+            assert (len(expected) < limit) == (codec == "none")
+            assert subprocess.check_output(["nix-store", "--dump", admitted]) == expected
+            receipts.append({"native_source_admission": {"codec": codec, "nar_buffer_size": limit,
+                             "canonical_sha256": hashlib.sha256(expected).hexdigest()}})
         nested = root / "nested"
         nested.mkdir()
         (nested / "flake.nix").write_text('''{
