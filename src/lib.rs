@@ -1177,6 +1177,7 @@ pub unsafe extern "C" fn strata_nar_open(
     session: *const CacheReadSession,
     repository: *const c_char,
     settings: *const StrataTransportSettings,
+    recovery: *const transport::NarRecoverySettings,
     key: *const c_char,
     file_size: u64,
     out: *mut *mut NarStream,
@@ -1186,6 +1187,7 @@ pub unsafe extern "C" fn strata_nar_open(
         let out = unsafe { out.as_mut() }.context("null stream output")?;
         *out = std::ptr::null_mut();
         let session = unsafe { session.as_ref() }.context("null read session")?;
+        let recovery = *unsafe { recovery.as_ref() }.context("null NAR recovery settings")?;
         let mut interrupt = session.interrupt.subscribe();
         let runtime = session.runtime()?;
         let d = stream_descriptor(unsafe { input(key)? }, file_size)?;
@@ -1204,7 +1206,10 @@ pub unsafe extern "C" fn strata_nar_open(
                 tokio::select! {
                     biased;
                     Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
-                    result = r.transport.stage_blob(&r.reference, &d, writer) => result,
+                    result = r.transport.stage_blob(
+                        &r.reference, &d, writer, recovery.policy(),
+                        |retry| tokio::time::sleep(recovery.delay(retry)),
+                    ) => result,
                 }
             })
         })?;
@@ -1624,6 +1629,100 @@ mod tests {
                 assert_eq!(end.unwrap(), 0);
             }
             assert!(stream.producer.is_none());
+        }
+    }
+
+    #[test]
+    fn native_nar_stream_recovers_but_requires_the_final_digest() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        for (suffix, expected_status) in [("ob", 0), ("xx", -1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let repository = CString::new(format!(
+                "oci+http://{}/cache",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let blob_hash = digest(b"blob");
+            let key = CString::new(format!(
+                "nar/{}-4.nar",
+                blob_hash.strip_prefix("sha256:").unwrap()
+            ))
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                for resume in [false, true] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let headers = BufReader::new(&socket)
+                        .lines()
+                        .map(|line| line.unwrap().to_ascii_lowercase())
+                        .take_while(|line| !line.is_empty())
+                        .collect::<Vec<_>>();
+                    assert_eq!(headers.iter().any(|line| line == "range: bytes=2-"), resume);
+                    if resume {
+                        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{suffix}").unwrap();
+                    } else {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbl").unwrap();
+                    }
+                }
+            });
+            let session = CacheReadSession::default();
+            let settings = StrataTransportSettings {
+                netrc_file: c"/dev/null".as_ptr(),
+                ca_file: c"".as_ptr(),
+                connect_timeout: 2,
+                stalled_download_timeout: 2,
+            };
+            let recovery = transport::NarRecoverySettings {
+                attempts: 2,
+                delay_ms: 0,
+                rate_limited_delay_ms: 0,
+                max_delay_ms: 0,
+                jitter: 0,
+                determinate: 0,
+            };
+            let mut stream = std::ptr::null_mut();
+            let mut error = std::ptr::null_mut();
+            let status = unsafe {
+                strata_nar_open(
+                    &session,
+                    repository.as_ptr(),
+                    &settings,
+                    &recovery,
+                    key.as_ptr(),
+                    4,
+                    &mut stream,
+                    &mut error,
+                )
+            };
+            assert_eq!(status, 0);
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4];
+            let end = loop {
+                let mut count = 0;
+                let status = unsafe {
+                    strata_nar_read(
+                        stream,
+                        buffer.as_mut_ptr(),
+                        buffer.len(),
+                        &mut count,
+                        &mut error,
+                    )
+                };
+                if status != 0 || count == 0 {
+                    break status;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+            };
+            unsafe { strata_nar_free(stream) };
+            if !error.is_null() {
+                let message = unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy();
+                assert!(message.contains("Digest error"), "{message}");
+                unsafe { strata_free(error) };
+            }
+            assert_eq!(end, expected_status);
+            assert_eq!(bytes, format!("bl{suffix}").as_bytes());
+            server.join().unwrap();
         }
     }
 

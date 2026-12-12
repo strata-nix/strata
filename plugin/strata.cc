@@ -544,6 +544,18 @@ struct OCIStore final : virtual BinaryCacheStore {
         });
         auto decoder = makeDecompressionSink(codec, *gate);
         NativeTransportSettings transport;
+        const strata_nar_recovery_settings recovery{
+            fileTransferSettings.tries.get(),
+            fileTransferSettings.retryDelayMs.get(),
+            fileTransferSettings.retryDelayRateLimitedMs.get(),
+            fileTransferSettings.retryMaxDelayMs.get(),
+            fileTransferSettings.retryJitter.get(),
+#ifdef STRATA_DETERMINATE
+            1
+#else
+            0
+#endif
+        };
         char * errorRaw = nullptr;
         strata_nar_stream * raw = nullptr;
         auto check = [&](int status) {
@@ -557,7 +569,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         checkInterrupt();
         auto result = strata_nar_open(
             readSession.get(), transportURL(validateURL(config->scheme + "://" + config->authority)).c_str(),
-            &transport.value, info->url.c_str(), info->fileSize, &raw, &errorRaw);
+            &transport.value, &recovery, info->url.c_str(), info->fileSize, &raw, &errorRaw);
         std::unique_ptr<strata_nar_stream, decltype(&strata_nar_free)> stream(raw, strata_nar_free);
         check(result);
         std::vector<unsigned char> buffer(64 * 1024);

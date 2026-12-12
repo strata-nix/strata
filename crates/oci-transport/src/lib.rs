@@ -111,12 +111,18 @@ impl Transport {
 
     /// The native reader must keep the NAR incomplete until this returns Ok.
     /// Dropping the consumer also cancels a stalled pull, including a wait for EOF.
-    pub async fn stage_blob(
+    pub async fn stage_blob<Wait, Waiting>(
         &self,
         reference: &Reference,
         d: &OciDescriptor,
         pipe: tokio::io::DuplexStream,
-    ) -> Result<()> {
+        recovery: oci_client::client::BlobRecovery,
+        wait_before_retry: Wait,
+    ) -> Result<()>
+    where
+        Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
+        Waiting: std::future::Future<Output = ()>,
+    {
         use futures_util::future::{Either, select};
         use tokio::io::AsyncReadExt;
 
@@ -124,10 +130,17 @@ impl Transport {
         let pull = async {
             // Only a native Nix32 key without FileSize can carry the -1 sentinel.
             crate::validate_descriptor(d, true)?;
-            let mut output =
-                streaming::ExpectedSizeWriter::new(writer, (d.size >= 0).then_some(d.size as u64));
+            let size = u64::try_from(d.size).ok();
+            let mut output = streaming::ExpectedSizeWriter::new(writer, size);
             self.client
-                .pull_blob(reference, d.digest.as_str(), &mut output)
+                .pull_blob_with_recovery(
+                    reference,
+                    &d.digest,
+                    size,
+                    &mut output,
+                    recovery,
+                    wait_before_retry,
+                )
                 .await?;
             ensure!(output.matches_declared_size(), "blob identity mismatch");
             Ok(())

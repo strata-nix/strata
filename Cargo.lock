@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "oci-client"
 version = "0.19.0"
-source = "git+https://github.com/strata-nix/rust-oci-client.git?rev=1111c4d9a7ee4cdc4481526afe7696d0b5976447#1111c4d9a7ee4cdc4481526afe7696d0b5976447"
+source = "git+https://github.com/strata-nix/rust-oci-client.git?rev=12f5e43128709b9547f46c08631c0e49331d8361#12f5e43128709b9547f46c08631c0e49331d8361"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1055,6 +1055,7 @@ dependencies = [
  "http-auth",
  "http-body",
  "http-body-util",
+ "hyper",
  "jiff",
  "oci-spec",
  "olpc-cjson",
@@ -1708,6 +1709,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "fastrand",
  "oci-client",
  "oci-spec",
  "oci-transport",

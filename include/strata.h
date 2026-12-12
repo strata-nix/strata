@@ -30,11 +30,21 @@ typedef struct strata_cache_read_session strata_cache_read_session;
 strata_cache_read_session *strata_cache_read_session_new(void);
 void strata_cache_read_session_free(strata_cache_read_session *);
 int strata_cache_read_session_get(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, strata_sink, void *, char **);
+/* Native NAR recovery settings, copied during strata_nar_open. */
+typedef struct {
+    uint32_t attempts;
+    uint32_t delay_ms;
+    uint32_t rate_limited_delay_ms;
+    uint32_t max_delay_ms;
+    uint8_t jitter;
+    uint8_t determinate;
+} strata_nar_recovery_settings;
 /* Native narFromPath only. On success the caller owns *stream and must free
  * it even on abandonment. Reads are exclusive. A successful zero-byte read
  * is the ONLY verified end. Keep the NAR incomplete until then. */
 typedef struct strata_nar_stream strata_nar_stream;
-int strata_nar_open(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, uint64_t file_size, strata_nar_stream **stream, char **error);
+int strata_nar_open(const strata_cache_read_session *, const char *, const strata_transport_settings *,
+    const strata_nar_recovery_settings *, const char *, uint64_t file_size, strata_nar_stream **stream, char **error);
 int strata_nar_read(strata_nar_stream *, unsigned char *, size_t capacity, size_t *count, char **error);
 void strata_nar_free(strata_nar_stream *);
 int strata_cache_read_session_has(const strata_cache_read_session *, const char *, const strata_transport_settings *, const char *, char **);

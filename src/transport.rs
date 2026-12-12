@@ -1,9 +1,50 @@
 //! Map native Nix transport settings to the existing OCI client configuration.
 use crate::TransportSettings;
 use anyhow::{Context, Result, ensure};
-use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
+use oci_client::client::{
+    BlobRecovery, BlobRetry, Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
+};
 use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct NarRecoverySettings {
+    pub attempts: u32,
+    pub delay_ms: u32,
+    pub rate_limited_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub jitter: u8,
+    pub determinate: u8,
+}
+
+impl NarRecoverySettings {
+    pub(crate) fn policy(self) -> BlobRecovery {
+        BlobRecovery {
+            max_attempts: self.attempts,
+            replay_without_ranges: self.determinate != 0,
+            retry_timeouts: self.determinate != 0,
+        }
+    }
+
+    pub(crate) fn delay(self, retry: BlobRetry) -> Duration {
+        let base = match retry.status.map(|status| status.as_u16()) {
+            Some(429 | 503) => self.rate_limited_delay_ms,
+            _ => self.delay_ms,
+        };
+        let shift = retry.attempt.saturating_sub(1).min(31);
+        let backoff = ((u64::from(base) << shift).min(u64::from(self.max_delay_ms))) as u32;
+        let floor = retry.retry_after.map_or(0, |delay| {
+            delay.as_millis().min(u128::from(u32::MAX)) as u32
+        });
+        let millis = if self.jitter == 0 {
+            floor.max(backoff)
+        } else {
+            fastrand::u32(floor..=floor.saturating_add(backoff))
+        };
+        Duration::from_millis(u64::from(millis))
+    }
+}
 
 pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Transport> {
     Transport::new(client_config(plaintext, settings)?)
@@ -153,6 +194,51 @@ mod policy_tests {
         assert!(matches!(config.protocol, ClientProtocol::Http));
         assert_eq!(config.connect_timeout, None);
         assert_eq!(config.read_timeout, None);
+    }
+
+    #[test]
+    fn native_nar_retry_policy_and_delay() {
+        let mut settings = NarRecoverySettings {
+            attempts: 5,
+            delay_ms: 100,
+            rate_limited_delay_ms: 5000,
+            max_delay_ms: 60000,
+            jitter: 0,
+            determinate: 0,
+        };
+        let mut retry = BlobRetry {
+            attempt: 1,
+            status: None,
+            retry_after: None,
+        };
+        let policy = settings.policy();
+        assert_eq!(policy.max_attempts, 5);
+        assert!(!policy.replay_without_ranges);
+        assert!(!policy.retry_timeouts);
+        assert_eq!(settings.delay(retry), Duration::from_millis(100));
+        retry.attempt = 2;
+        assert_eq!(settings.delay(retry), Duration::from_millis(200));
+        retry.status = Some(503_u16.try_into().unwrap());
+        assert_eq!(settings.delay(retry), Duration::from_millis(10000));
+        retry.attempt = 50;
+        assert_eq!(settings.delay(retry), Duration::from_secs(60));
+        retry.retry_after = Some(Duration::from_secs(70));
+        assert_eq!(settings.delay(retry), Duration::from_secs(70));
+
+        settings.jitter = 1;
+        settings.determinate = 1;
+        let policy = settings.policy();
+        assert!(policy.replay_without_ranges);
+        assert!(policy.retry_timeouts);
+        assert!(
+            (Duration::from_secs(70)..=Duration::from_secs(130)).contains(&settings.delay(retry))
+        );
+
+        retry.retry_after = Some(Duration::from_secs(u32::MAX.into()));
+        assert_eq!(
+            settings.delay(retry),
+            Duration::from_millis(u32::MAX.into())
+        );
     }
 
     #[test]
