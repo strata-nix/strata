@@ -1,0 +1,339 @@
+--- a/tests/benchmark.py
++++ b/tests/benchmark.py
+@@ -8,6 +8,8 @@
+ import http.server
+ import json
+ import os
++import re
++import resource
+ from pathlib import Path
+ import shutil
+ import socket
+@@ -296,6 +298,53 @@
+             'in { source = toString source; value = pkgs.hello.name; }')
+
+
++def copy_with_profile(args, target):
++    before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
++    assert before <= time.monotonic_ns() <= time.clock_gettime_ns(time.CLOCK_MONOTONIC)
++    environment = dict(os.environ)
++    environment.pop("STRATA_INTERNAL_PROFILE", None)
++    if args.profile_trace:
++        environment["STRATA_INTERNAL_PROFILE"] = "1"
++    if args.stage:
++        environment["STRATA_BENCH_STAGE"] = "1"
++    usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
++    start = time.monotonic_ns()
++    process = subprocess.Popen(["nix", "copy", "--from", args.uri, target], env=environment,
++                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++    _, stderr = process.communicate()
++    waited = time.monotonic_ns()
++    usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
++    if process.returncode:
++        failure = stderr.lower()
++        classifications = {
++            "signature admission": ("lacks a signature", "trusted key"),
++            "encoded verification": ("invalid digest", "blob identity mismatch", "declared descriptor size"),
++            "native nar verification": ("hash mismatch importing", "size mismatch importing"),
++            "staged completion": ("incomplete staged nar", "trailing decoded bytes", "nix sink rejected"),
++            "transport": ("response body error", "connection refused", "transfer failed"),
++            "interrupt": ("interrupted by user",),
++        }
++        reason = next((category for category, phrases in classifications.items()
++                       if any(phrase in failure for phrase in phrases)), "unclassified")
++        raise RuntimeError(f"profile copy failed with exit {process.returncode} ({args.route}, {reason})")
++    events = []
++    for line in stderr.splitlines():
++        if "STRATA_PROFILE" not in line:
++            continue
++        match = re.fullmatch(r"STRATA_PROFILE ([a-z][a-z0-9.]+) ([0-9abcdfghijklmnpqrsvwxyz]{32}|[0-9a-f]{64}) ([0-9]+)", line)
++        assert match, "malformed internal marker"
++        event, token, stamp = match.groups()
++        stamp = int(stamp)
++        assert start <= stamp <= waited, "marker escaped child lifetime"
++        events.append({"event": event, "token": token, "ns": stamp})
++    assert args.profile_trace or not events, "disabled profile emitted markers"
++    assert len(events) <= 4096, "internal marker count exceeded bound"
++    return {"child_start_ns": start, "child_wait_ns": waited,
++            "child_user_cpu_ns": round((usage_after.ru_utime - usage_before.ru_utime) * 1e9),
++            "child_system_cpu_ns": round((usage_after.ru_stime - usage_before.ru_stime) * 1e9),
++            "events": events, "trace_enabled": args.profile_trace}
++
++
+ def worker(args):
+     """Run the measured operation inside a store and cache unique to one trial."""
+     if args.route == "oci-source":
+@@ -303,7 +352,10 @@
+         result = run("nix", "eval", "--impure", "--json", "--expr", expression)
+     else:
+         target = args.source if args.workload == "source-eval" else args.output
+-        if args.stage:
++        if args.profile_copy:
++            assert args.workload == "package-closure"
++            profile = copy_with_profile(args, target)
++        elif args.stage:
+             assert args.workload == "package-closure" and args.route == "oci-cache"
+             run("nix", "copy", "--from", args.uri, target, env=dict(os.environ, STRATA_BENCH_STAGE="1"))
+         else:
+@@ -312,12 +364,24 @@
+             result = run("nix", "eval", "--impure", "--json", "--expr", evaluation(json.dumps(args.source)))
+         else:
+             result = json.dumps({"output": args.output})
+-    print(result)
++    if args.profile_copy:
++        profile["worker_emit_ns"] = time.monotonic_ns()
++        print(json.dumps({"result": json.loads(result), "internal_profile": profile}))
++    else:
++        print(result)
+
+
+ def orchestrate(args):
+     root = Path(args.root)
+     work = root / "work"
++    profile_inputs = json.loads(Path(args.profile_inputs).read_text()) if args.profile_inputs else None
++    if profile_inputs:
++        assert args.workload == "package-closure" and args.stage == "1" and args.variant == "upstream"
++        assert set(profile_inputs) == {"exact", "probe"}
++        for inputs in profile_inputs.values():
++            assert set(inputs) == {"runtime", "plugin", "strata"}
++            assert all(value.startswith("/nix/store/") for value in inputs.values())
++        assert profile_inputs["exact"] == {"runtime": args.runtime, "plugin": str(Path(args.plugin).parents[2]), "strata": args.strata}
+     assert len(Path("/proc/net/route").read_text().splitlines()) == 1
+     os.environ["NIX_CONFIG"] = CONFIG + "plugin-files = " + args.plugin + "\n"
+     if args.source_tree != "-":
+@@ -332,6 +396,7 @@
+         "inputs_manifest_sha256": digest(work / "inputs.json"),
+         "package_attribute": json.loads((work / "inputs.json").read_text())["package"],
+         "stage_oci": args.stage == "1",
++        "internal_profile_inputs": profile_inputs,
+         "fixed_delay_ms": float(os.environ.get("STRATA_BENCH_DELAY_MS", "0")),
+         "base_commit": (work / "base-commit").read_text().strip(),
+         "candidate_diff_sha256": digest(work / "candidate.diff"),
+@@ -478,70 +543,92 @@
+                     routes = ["http-cache", "oci-cache"] if workload == "package-closure" else ["http-cache", "oci-cache", "oci-source"]
+                     offset = trial % len(routes)
+                     routes = routes[offset:] + routes[:offset]
+-                    for route in routes:
+-                        trial_root = root / f"trial-{trial}-{workload}-{route}"
+-                        trial_work = trial_root / "work"
+-                        trial_work.mkdir(parents=True)
+-                        for directory in ("home", "cache", "conf", "tmp"):
+-                            (trial_work / directory).mkdir()
+-                        run("nix", "copy", "--no-check-sigs", "--to", "local?root=" + str(trial_root / "store"),
+-                            args.runtime, args.strata, str(Path(args.plugin).parents[2]), args.tools)
+-                        targets = [args.source] if workload == "source-eval" else list(json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", args.output)))
+-                        target_root = args.source if workload == "source-eval" else args.output
+-                        assert not (trial_root / "store" / target_root.lstrip("/")).exists(), "fixture root overlaps runtime seed"
+-                        absent = [path for path in targets if not (trial_root / "store" / path.lstrip("/")).exists()]
+-                        seeded = sorted(set(targets) - set(absent))
+-                        baseline_absent.setdefault(workload, sorted(absent))
+-                        assert sorted(absent) == baseline_absent[workload], "transport trials have different initial stores"
+-                        trial_config = os.environ["NIX_CONFIG"] + "trusted-public-keys = " + public.read_text().strip() + "\n"
+-                        sandbox = [str(Path(args.tools) / "bin/bwrap"), "--die-with-parent", "--unshare-user",
+-                                   "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run",
+-                                   "--ro-bind", str(work), str(work),
+-                                   "--bind", str(trial_root / "store/nix/store"), "/nix/store",
+-                                   "--bind", str(trial_root / "store/nix/var/nix"), "/nix/var/nix",
+-                                   "--bind", str(trial_work), str(trial_work), "--tmpfs", "/tmp", "--clearenv",
+-                                   "--setenv", "HOME", str(trial_work / "home"), "--setenv", "XDG_CACHE_HOME", str(trial_work / "cache"),
+-                                   "--setenv", "TMPDIR", str(trial_work / "tmp"), "--setenv", "PATH", os.environ["PATH"],
+-                                   "--setenv", "NIX_REMOTE", "local", "--setenv", "NIX_CONF_DIR", str(trial_work / "conf"),
+-                                   "--setenv", "NIX_USER_CONF_FILES", "/dev/null", "--setenv", "NIX_CONFIG", trial_config,
+-                                   "--chdir", str(trial_work), "--"]
+-                        command = [str(Path(args.tools) / "bin/python3"), str(work / "benchmark.py"), "worker",
+-                                   "--route", route, "--workload", workload, "--source", args.source,
+-                                   "--output", args.output, "--uri", uris[route]]
+-                        if args.stage == "1" and route == "oci-cache":
+-                            assert workload == "package-closure"
+-                            command.append("--stage")
+-                        for temperature in ("cold", "warm"):
+-                            measurement = trial_work / (temperature + ".time")
+-                            cursor = meters[route].cursor()
+-                            start_ns = time.monotonic_ns()
+-                            result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *command)
+-                            elapsed = (time.monotonic_ns() - start_ns) / 1e9
+-                            process_seconds, rss = measurement.read_text().split()
+-                            result = json.loads(result)
+-                            if workload == "source-eval":
+-                                assert result == json.loads(run("nix", "eval", "--impure", "--json", "--expr", evaluation(json.dumps(args.source))))
+-                            counters = meters[route].since(cursor)
+-                            for event in counters["events"]:
+-                                for key in ("started_ns", "headers_sent_ns", "upstream_headers_ns", "finished_ns"):
+-                                    if event[key] is not None:
+-                                        event[key] -= start_ns
+-                            row = {"trial": trial + 1, "workload": workload, "route": route,
+-                                   "temperature": temperature, "wall_seconds": elapsed,
+-                                   "initially_absent_paths": absent, "preseeded_dependency_paths": seeded,
+-                                   "initially_missing_raw_nar_bytes": sum(expected[path]["narSize"] for path in absent),
+-                                   "process_elapsed_seconds": float(process_seconds), "peak_rss_kib": int(rss),
+-                                   "result": result, "network": counters}
+-                            rows.append(row)
+-                            (work / "measurements.json").write_text(json.dumps(rows, indent=2) + "\n")
+-                            print(json.dumps({key: value for key, value in row.items() if key not in ("result", "network", "initially_absent_paths", "preseeded_dependency_paths")} | {"requests": counters["requests"], "response_body_bytes": counters["response_body_bytes"]}), flush=True)
+-                        # Native signature/content verification is outside the measured region.
+-                        run(*sandbox, "nix", "store", "verify", "--sigs-needed", "1", *targets) if route != "oci-source" else None
+-                        # Store directories are read-only; make only this disposable
+-                        # trial tree removable without touching source store files.
+-                        for directory, _, _ in os.walk(trial_root):
+-                            Path(directory).chmod(0o700)
+-                        shutil.rmtree(trial_root)
++                    modes = ["exact", "probe-off", "probe-on"] if profile_inputs else ["exact"]
++                    offset = trial % len(modes)
++                    modes = modes[offset:] + modes[:offset]
++                    if trial % 2:
++                        modes.reverse()
++                    seed_packages = sorted({value for inputs in profile_inputs.values() for value in inputs.values()}) if profile_inputs else [args.runtime, args.strata, str(Path(args.plugin).parents[2])]
++                    for mode in modes:
++                        selected_inputs = profile_inputs["exact" if mode == "exact" else "probe"] if profile_inputs else {"runtime": args.runtime, "plugin": str(Path(args.plugin).parents[2]), "strata": args.strata}
++                        selected_path = selected_inputs["runtime"] + "/bin:" + selected_inputs["strata"] + "/bin:" + args.tools + "/bin"
++                        for route in routes:
++                            trial_root = root / f"trial-{trial}-{workload}-{mode}-{route}"
++                            trial_work = trial_root / "work"
++                            trial_work.mkdir(parents=True)
++                            for directory in ("home", "cache", "conf", "tmp"):
++                                (trial_work / directory).mkdir()
++                            run("nix", "copy", "--no-check-sigs", "--to", "local?root=" + str(trial_root / "store"),
++                                *seed_packages, args.tools)
++                            targets = [args.source] if workload == "source-eval" else list(json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", args.output)))
++                            target_root = args.source if workload == "source-eval" else args.output
++                            assert not (trial_root / "store" / target_root.lstrip("/")).exists(), "fixture root overlaps runtime seed"
++                            absent = [path for path in targets if not (trial_root / "store" / path.lstrip("/")).exists()]
++                            seeded = sorted(set(targets) - set(absent))
++                            baseline_absent.setdefault(workload, sorted(absent))
++                            assert sorted(absent) == baseline_absent[workload], "transport trials have different initial stores"
++                            trial_config = CONFIG + "plugin-files = " + selected_inputs["plugin"] + "/lib/strata/libstrata-nix.so\n" + "trusted-public-keys = " + public.read_text().strip() + "\n"
++                            sandbox = [str(Path(args.tools) / "bin/bwrap"), "--die-with-parent", "--unshare-user",
++                                       "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run",
++                                       "--ro-bind", str(work), str(work),
++                                       "--bind", str(trial_root / "store/nix/store"), "/nix/store",
++                                       "--bind", str(trial_root / "store/nix/var/nix"), "/nix/var/nix",
++                                       "--bind", str(trial_work), str(trial_work), "--tmpfs", "/tmp", "--clearenv",
++                                       "--setenv", "HOME", str(trial_work / "home"), "--setenv", "XDG_CACHE_HOME", str(trial_work / "cache"),
++                                       "--setenv", "TMPDIR", str(trial_work / "tmp"), "--setenv", "PATH", selected_path,
++                                       "--setenv", "NIX_REMOTE", "local", "--setenv", "NIX_CONF_DIR", str(trial_work / "conf"),
++                                       "--setenv", "NIX_USER_CONF_FILES", "/dev/null", "--setenv", "NIX_CONFIG", trial_config,
++                                       "--chdir", str(trial_work), "--"]
++                            command = [str(Path(args.tools) / "bin/python3"), str(work / "benchmark.py"), "worker",
++                                       "--route", route, "--workload", workload, "--source", args.source,
++                                       "--output", args.output, "--uri", uris[route]]
++                            if args.stage == "1" and route == "oci-cache":
++                                assert workload == "package-closure"
++                                command.append("--stage")
++                            if profile_inputs:
++                                command.append("--profile-copy")
++                            for temperature in ("cold", "warm"):
++                                measurement = trial_work / (temperature + ".time")
++                                cursor = meters[route].cursor()
++                                start_ns = time.monotonic_ns()
++                                timed_command = command + (["--profile-trace"] if mode == "probe-on" and temperature == "cold" else [])
++                                result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *timed_command)
++                                elapsed = (time.monotonic_ns() - start_ns) / 1e9
++                                process_seconds, rss = measurement.read_text().split()
++                                result = json.loads(result)
++                                profile = result.pop("internal_profile") if profile_inputs else None
++                                if profile:
++                                    result = result["result"]
++                                    for key in ("child_start_ns", "child_wait_ns", "worker_emit_ns"):
++                                        profile[key] -= start_ns
++                                    for event in profile["events"]:
++                                        event["ns"] -= start_ns
++                                    assert 0 <= profile["child_start_ns"] <= profile["child_wait_ns"] <= profile["worker_emit_ns"] <= round(elapsed * 1e9)
++                                if workload == "source-eval":
++                                    assert result == json.loads(run("nix", "eval", "--impure", "--json", "--expr", evaluation(json.dumps(args.source))))
++                                counters = meters[route].since(cursor)
++                                for event in counters["events"]:
++                                    for key in ("started_ns", "headers_sent_ns", "upstream_headers_ns", "finished_ns"):
++                                        if event[key] is not None:
++                                            event[key] -= start_ns
++                                row = {"trial": trial + 1, "mode": mode, "workload": workload, "route": route,
++                                       "temperature": temperature, "wall_seconds": elapsed,
++                                       "initially_absent_paths": absent, "preseeded_dependency_paths": seeded,
++                                       "initially_missing_raw_nar_bytes": sum(expected[path]["narSize"] for path in absent),
++                                       "process_elapsed_seconds": float(process_seconds), "peak_rss_kib": int(rss),
++                                       "result": result, "network": counters}
++                                if profile is not None:
++                                    row["internal_profile"] = profile
++                                rows.append(row)
++                                (work / "measurements.json").write_text(json.dumps(rows, indent=2) + "\n")
++                                print(json.dumps({key: value for key, value in row.items() if key not in ("result", "network", "initially_absent_paths", "preseeded_dependency_paths", "internal_profile")} | {"requests": counters["requests"], "response_body_bytes": counters["response_body_bytes"]}), flush=True)
++                            # Native signature/content verification is outside the measured region.
++                            run(*sandbox, "nix", "store", "verify", "--sigs-needed", "1", *targets) if route != "oci-source" else None
++                            # Store directories are read-only; make only this disposable
++                            # trial tree removable without touching source store files.
++                            for directory, _, _ in os.walk(trial_root):
++                                Path(directory).chmod(0o700)
++                            shutil.rmtree(trial_root)
+     finally:
+         registry.terminate()
+         registry.wait()
+@@ -549,9 +636,9 @@
+         (work / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+         (work / "measurements.json").write_text(json.dumps(rows, indent=2) + "\n")
+     summary = []
+-    for workload, route, temperature in sorted({(row["workload"], row["route"], row["temperature"]) for row in rows}):
+-        selected = [row for row in rows if (row["workload"], row["route"], row["temperature"]) == (workload, route, temperature)]
+-        summary.append({"workload": workload, "route": route, "temperature": temperature, "samples": len(selected),
++    for workload, route, temperature, mode in sorted({(row["workload"], row["route"], row["temperature"], row["mode"]) for row in rows}):
++        selected = [row for row in rows if (row["workload"], row["route"], row["temperature"]) == (workload, route, temperature) and row["mode"] == mode]
++        summary.append({"mode": mode, "workload": workload, "route": route, "temperature": temperature, "samples": len(selected),
+                         "median_wall_seconds": statistics.median(row["wall_seconds"] for row in selected),
+                         "median_peak_rss_kib": statistics.median(row["peak_rss_kib"] for row in selected),
+                         "median_response_body_bytes": statistics.median(row["network"]["response_body_bytes"] for row in selected),
+@@ -567,12 +654,15 @@
+     outer = subparsers.add_parser("orchestrate")
+     for name in ("root", "runtime", "plugin", "strata", "tools", "source", "output", "variant"):
+         outer.add_argument("--" + name, required=True)
++    outer.add_argument("--profile-inputs")
+     outer.add_argument("--stage", choices=("0", "1"), default="0")
+     outer.add_argument("--trials", type=int, default=3)
+     outer.add_argument("--source-trials", type=int)
+     outer.add_argument("--source-tree", default="-")
+     outer.add_argument("--workload", choices=("all", "source-eval", "package-closure"), default="all")
+     inner = subparsers.add_parser("worker")
++    inner.add_argument("--profile-copy", action="store_true")
++    inner.add_argument("--profile-trace", action="store_true")
+     inner.add_argument("--stage", action="store_true")
+     inner.add_argument("--route", choices=("http-cache", "oci-cache", "oci-source"), required=True)
+     inner.add_argument("--workload", choices=("source-eval", "package-closure"), required=True)
+--- a/tests/benchmark.sh
++++ b/tests/benchmark.sh
+@@ -31,6 +31,20 @@
+     --argstr variant "$variant" --argstr package "$package" manifest)
+ fi
+ cp "$input_manifest" "$root/work/inputs.json"
++profile_args=()
++profile_seed=()
++if [[ -n ${STRATA_INTERNAL_PROFILE_INPUTS:-} ]]; then
++  cp "$STRATA_INTERNAL_PROFILE_INPUTS" "$root/work/profile-inputs.json"
++  profile_args=(--profile-inputs "$root/work/profile-inputs.json")
++  profile_resolved=$(STRATA_PROFILE_MANIFEST="$root/work/profile-inputs.json" nix eval --impure --raw --expr '
++    let p = builtins.fromJSON (builtins.readFile (builtins.getEnv "STRATA_PROFILE_MANIFEST"));
++    in builtins.concatStringsSep "\n" (builtins.concatMap (mode: [p.${mode}.runtime p.${mode}.plugin p.${mode}.strata]) ["exact" "probe"])')
++  mapfile -t profile_seed <<< "$profile_resolved"
++  [[ ${#profile_seed[@]} == 6 ]] || exit 2
++  for profile_path in "${profile_seed[@]}"; do
++    [[ $profile_path == /nix/store/* && -e $profile_path ]] || exit 2
++  done
++fi
+ # Reading the materialized map does not resolve or snapshot the checkout again.
+ resolved=$(STRATA_BENCH_MANIFEST="$root/work/inputs.json" STRATA_BENCH_VARIANT="$variant" \
+   nix eval --impure --raw --expr '
+@@ -89,10 +103,10 @@
+     --setenv NIX_CONF_DIR "$root/work/conf" --setenv NIX_USER_CONF_FILES /dev/null \
+     --setenv NIX_CONFIG 'experimental-features = nix-command read-only-local-store' \
+     -- "$runtime/bin/nix" copy --from 'local?read-only=true' --no-check-sigs \
+-    --to "local?root=$root/producer-store" "$runtime" "$plugin" "$strata" "$tools" "${source_seed[@]}" "$output"
++    --to "local?root=$root/producer-store" "$runtime" "$plugin" "$strata" "$tools" "${source_seed[@]}" "${profile_seed[@]}" "$output"
+ else
+   launcher=$tools/bin/bwrap
+-  nix copy --no-check-sigs --to "local?root=$root/producer-store" "$runtime" "$plugin" "$strata" "$tools" "${source_seed[@]}" "$output"
++  nix copy --no-check-sigs --to "local?root=$root/producer-store" "$runtime" "$plugin" "$strata" "$tools" "${source_seed[@]}" "${profile_seed[@]}" "$output"
+ fi
+ "$launcher" --die-with-parent --unshare-user --unshare-net \
+   --ro-bind / / --proc /proc --dev /dev --tmpfs /run \
+@@ -108,4 +122,4 @@
+   --root "$root" --runtime "$runtime" --plugin "$plugin/lib/strata/libstrata-nix.so" \
+   --strata "$strata" --tools "$tools" --source "$source" --output "$output" \
+   --variant "$variant" --trials "$trials" --source-tree "$source_tree" \
+-  --stage "${STRATA_BENCH_STAGE:-0}" --workload "${STRATA_BENCH_WORKLOAD:-all}" --source-trials "${STRATA_BENCH_SOURCE_TRIALS:-$trials}"
++  "${profile_args[@]}" --stage "${STRATA_BENCH_STAGE:-0}" --workload "${STRATA_BENCH_WORKLOAD:-all}" --source-trials "${STRATA_BENCH_SOURCE_TRIALS:-$trials}"
