@@ -103,7 +103,6 @@ fi
   --setenv PATH "$runtime/bin:$strata/bin:$tools/bin" \
   --setenv NIX_REMOTE local --setenv NIX_CONF_DIR "$root/work/conf" \
   --setenv NIX_USER_CONF_FILES /dev/null \
-  --setenv STRATA_BENCH_PERF "${STRATA_BENCH_PERF:-}" \
   --setenv STRATA_BENCH_DELAY_MS "${STRATA_BENCH_DELAY_MS:-0}" \
   --chdir "$root/work" -- "$tools/bin/python3" benchmark.py orchestrate \
   --root "$root" --runtime "$runtime" --plugin "$plugin/lib/strata/libstrata-nix.so" \

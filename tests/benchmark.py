@@ -324,9 +324,7 @@ def orchestrate(args):
     if args.source_tree != "-":
         imported = run("nix", "store", "add-path", "--name", "source", args.source_tree)
         assert imported == args.source, "seeded source differs from expected locked store path"
-    profiler = os.environ.get("STRATA_BENCH_PERF")
     metadata = {
-        "page_fault_profile": bool(profiler),
         "variant": args.variant, "nix_version": run("nix", "--version"),
         "ssl_cert_file": run("nix", "config", "show", "ssl-cert-file"),
         "nix_executable": shutil.which("nix"), "plugin_sha256": digest(args.plugin),
@@ -521,13 +519,7 @@ http:
                             cursor = meters[route].cursor()
                             before_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             start_ns = time.monotonic_ns()
-                            timed = [str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *command]
-                            sample = None
-                            if profiler and temperature == "cold" and workload == "package-closure":
-                                sample = work / f"profile-{route}-{trial + 1}"
-                                timed = [profiler, "record", "-q", "-e", "minor-faults:u", "-c", "23", "--call-graph",
-                                         "dwarf,8192", "-o", str(sample.with_suffix(".data")), "--", *timed]
-                            result = run(*timed)
+                            result = run(str(Path(args.tools) / "bin/time"), "-f", "%e %M", "-o", str(measurement), *sandbox, *command)
                             elapsed = (time.monotonic_ns() - start_ns) / 1e9
                             after_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
                             process_seconds, rss = measurement.read_text().split()
@@ -547,12 +539,6 @@ http:
                                    "initially_missing_raw_nar_bytes": sum(expected[path]["narSize"] for path in absent),
                                    "process_elapsed_seconds": float(process_seconds), "peak_rss_kib": int(rss),
                                    "result": result, "network": counters}
-                            if sample is not None:
-                                raw_profile = sample.with_suffix(".data")
-                                report = run(profiler, "report", "-i", str(raw_profile), "--stdio", "--percent-limit", "0.3", "--show-nr-samples",
-                                             "--sort", "comm,dso,symbol", "--no-children")
-                                sample.with_suffix(".txt").write_text(report + "\n")
-                                raw_profile.unlink()
                             rows.append(row)
                             (work / "measurements.json").write_text(json.dumps(rows, indent=2) + "\n")
                             print(json.dumps({key: value for key, value in row.items() if key not in ("result", "network", "initially_absent_paths", "preseeded_dependency_paths")} | {"requests": counters["requests"], "response_body_bytes": counters["response_body_bytes"]}), flush=True)
