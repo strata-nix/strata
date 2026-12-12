@@ -20,14 +20,12 @@
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
 
-#ifdef __linux__
 #include "nix/store/build-result.hh"
 #include "nix/util/closure.hh"
 #include "nix/util/topo-sort.hh"
 
 #include <unordered_map>
 #include <variant>
-#endif
 
 #include <exception>
 #include <memory>
@@ -393,7 +391,6 @@ struct OCIStore final : virtual BinaryCacheStore {
             return result == 0;
         throw Error("Strata OCI lookup failed: %s", error ? error.get() : "unknown transport error");
     }
-#ifdef __linux__
     struct MetadataRead {
         std::shared_ptr<Store> owner;
         Callback<std::optional<std::string>> callback;
@@ -496,7 +493,6 @@ struct OCIStore final : virtual BinaryCacheStore {
                 printStorePath(cycle->parent));
         return std::get<StorePaths>(std::move(result));
     }
-#endif
     void narFromPath(const StorePath & path, Sink & destination) override
     {
         auto info = queryPathInfo(path).cast<const NarInfo>();
