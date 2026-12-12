@@ -9,6 +9,7 @@
 #include "nix/store/nar-info-disk-cache.hh"
 #include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
+#include "nix/util/callback.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/source-accessor.hh"
