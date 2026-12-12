@@ -646,7 +646,15 @@ try:
         assert len(closure) >= 3, closure
         # Native copy uses Nix's write order and passes its original signed metadata.
         local_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", output))
-        run("nix", "copy", "--to", cache_uri, output)
+        uncached = cache_uri + "?path-info-cache-size=0"
+        for _ in range(2):
+            missing = subprocess.run(["nix", "path-info", "--store", uncached, output],
+                                     capture_output=True, text=True)
+            assert missing.returncode > 0 and "is not valid" in missing.stderr, missing.stderr
+        run("nix", "copy", "--to", uncached, output)
+        for _ in range(2):
+            assert run("nix", "path-info", "--store", uncached, output) == output
+        receipts.append({"zero_memory_cache": {"cold_publication": True, "path_queries": 4}})
         remote_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert run("nix", "store", "cat", "--store", cache_uri, output) == Path(output).read_text().strip()
         primary_layer = cache_artifact(cache_uri, output, shared, auth, "zstd")

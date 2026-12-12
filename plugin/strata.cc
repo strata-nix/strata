@@ -339,6 +339,13 @@ struct OCIStore final : virtual BinaryCacheStore {
     std::unique_ptr<InterruptCallback> readInterrupt;
     explicit OCIStore(ref<OCIStoreConfig> config) : Store{*config}, BinaryCacheStore{*config}, config(config)
     {
+#ifndef STRATA_DETERMINATE
+        // Upstream 2.36 leaves this null at size zero, but isValidPath
+        // writes through it on disk hits. Match Determinate's zero-capacity
+        // LRU: retain no memory entries and keep the native disk cache.
+        if (!pathInfoCache)
+            pathInfoCache = std::make_shared<decltype(pathInfoCache)::element_type>(size_t{0});
+#endif
         diskCache = NarInfoDiskCache::get(settings.getNarInfoDiskCacheSettings(), {.useWAL = settings.useSQLiteWAL});
     }
 
