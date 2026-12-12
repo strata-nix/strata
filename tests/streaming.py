@@ -116,7 +116,7 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
 
     def measured(label, arguments, output=None):
         rss = root / (label + ".rss-kib")
-        command = [tool_time, "-f", "%M", "-o", str(rss), *arguments]
+        command = [tool_time, "-f", "%e %U %S %M", "-o", str(rss), *arguments]
         if output is None:
             result = subprocess.run(command, capture_output=True)
             stdout = result.stdout.decode()
@@ -126,7 +126,11 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
             stdout = ""
         if result.returncode:
             raise RuntimeError(label + ": " + result.stderr.decode())
-        row = {"operation": label, "command": arguments, "peak_rss_kib": int(rss.read_text()), "rss_scope": "GNU time Linux max RSS including waited children; not concurrent RSS sum"}
+        elapsed, user, system, peak = rss.read_text().split()
+        row = {"operation": label, "command": arguments, "wall_seconds": float(elapsed),
+               "user_cpu_seconds": float(user), "system_cpu_seconds": float(system),
+               "peak_rss_kib": int(peak),
+               "rss_scope": "GNU time Linux max RSS including waited children; not concurrent RSS sum"}
         measurements.append(row)
         return stdout.strip(), row
 
@@ -166,6 +170,14 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
         _, copy = measured("native-copy-" + str(mib), ["nix", "copy", "--to", repository, store_path])
         native_encoded = cache_artifact(repository, store_path, shared, auth, "zstd")
         copy.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, **native_encoded})
+        native_file = root / ("stream-native-file-" + str(mib))
+        _, file_copy = measured("native-file-copy-" + str(mib), ["nix", "copy", "--to", "file://" + str(native_file) + "?compression=zstd", store_path])
+        file_key = Path(store_path).name.split("-", 1)[0]
+        file_info = dict(line.split(": ", 1) for line in (native_file / (file_key + ".narinfo")).read_text().splitlines() if ": " in line)
+        assert file_info["Compression"] == "zstd" and int(file_info["NarSize"]) == raw_size
+        file_copy.update({"fixture_mib": mib, "raw_nar_bytes": raw_size,
+                          "encoded_bytes": int(file_info["FileSize"]), "native_nar_hash": file_info["NarHash"]})
+        assert file_info["NarHash"] == native_encoded["native_nar_hash"]
         file_cache = root / ("stream-file-cache-" + str(mib))
         run("nix", "copy", "--to", "file://" + str(file_cache) + "?compression=xz", store_path)
         key = Path(store_path).name.split("-", 1)[0]
@@ -181,4 +193,4 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
         after = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", imported_repo, store_path))[store_path]
         for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
             assert before[field] == after[field], field
-    receipts.append({"streaming_measurements": measurements, "measurement_limits": "One benign two-size run per exact variant; no throughput, aggregate concurrent RSS, daemon RSS, or performance parity claim. Temporary disk contains raw and encoded NAR spools."})
+    receipts.append({"streaming_measurements": measurements, "measurement_limits": "One observation per size and route; preparation excluded. OCI registry versus file cache includes different destination I/O; import also transcodes xz to zstd. No aggregate or daemon RSS included. Temporary disk contains raw and encoded spools."})
