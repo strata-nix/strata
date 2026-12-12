@@ -1,4 +1,4 @@
-name: Historical spool comparison (manual)
+name: Combined Strata and native HTTP internal profile (manual)
 on:
   workflow_dispatch:
 permissions:
@@ -14,14 +14,12 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        variant: [upstream, determinate]
+        variant: [upstream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check keepalive meter framing and connection receipts
-        run: python3 -B tests/benchmark_meter_test.py
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -38,15 +36,15 @@ jobs:
         run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
       - name: Enable hosted test namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Reproduce historical spool comparison within resource limits
+      - name: Profile signed pulls with matched observer controls
         env:
           TMPDIR: ${{ runner.temp }}
-        run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
+        run: python3 -B tests/internal-profile/controller.py
       - name: Retain bounded benchmark receipts
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: hosted-benchmark-${{ matrix.variant }}
-          path: ${{ runner.temp }}/strata-hosted-results-${{ matrix.variant }}/
+          name: combined-internal-profile-${{ matrix.variant }}
+          path: ${{ runner.temp }}/strata-combined-internal-profile/
           if-no-files-found: warn
           retention-days: 7
