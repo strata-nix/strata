@@ -1,0 +1,90 @@
+name: Private GHCR Mac qualification
+on:
+  push:
+    branches: [smoke/private-ghcr-mac-20261213]
+    paths: [.github/workflows/private-ghcr-mac.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ghcr-mac-qualification
+  cancel-in-progress: false
+jobs:
+  publish-fixture:
+    if: github.repository == 'strata-nix/strata'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CACHE: oci://ghcr.io/strata-nix/strata-mac-qualification-20261213
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build plugin and unique test fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          nix build --no-update-lock-file --out-link "$RUNNER_TEMP/plugin" .#plugin-determinate
+          nix build --no-update-lock-file --out-link "$RUNNER_TEMP/runtime" .#nix-determinate
+          test -s "$RUNNER_TEMP/plugin/lib/strata/libstrata-nix.so"
+          nix build --no-update-lock-file --impure --out-link "$RUNNER_TEMP/fixture" --expr '
+            let
+              flake = builtins.getFlake ("path:" + builtins.getEnv "GITHUB_WORKSPACE");
+              run = builtins.getEnv "GITHUB_RUN_ID";
+              attempt = builtins.getEnv "GITHUB_RUN_ATTEMPT";
+            in flake.packages.aarch64-darwin.portable-fixture.overrideAttrs (_: {
+              name = "strata-ghcr-smoke-${run}-${attempt}";
+              buildCommand = "printf %s STRATA_GHCR_MAC_${run}_${attempt} > \"$out\"";
+            })'
+      - name: Publish and verify signed fixture
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d "$RUNNER_TEMP/ghcr.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          printf 'machine ghcr.io login %s password %s\n' "$GITHUB_ACTOR" "$GH_TOKEN" > "$tmp/netrc"
+          export PATH="$RUNNER_TEMP/runtime/bin:$PATH"
+          plugin="$RUNNER_TEMP/plugin/lib/strata/libstrata-nix.so"
+          fixture="$(readlink "$RUNNER_TEMP/fixture")"
+          nix-store --generate-binary-cache-key "strata-ghcr-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tmp/secret" "$tmp/public"
+          nix copy --option plugin-files "$plugin" --option netrc-file "$tmp/netrc" --to "$CACHE?secret-key=$tmp/secret" "$fixture"
+          nix path-info --option plugin-files "$plugin" --option netrc-file "$tmp/netrc" --store "$CACHE" --json --json-format 1 "$fixture" > "$tmp/info.json"
+          python3 - "$tmp" "$fixture" <<'PY'
+          import json, os, pathlib, sys
+          root, path = pathlib.Path(sys.argv[1]), sys.argv[2]
+          info = json.loads((root / "info.json").read_text())[path]
+          public = (root / "public").read_text().strip()
+          assert info.get("ca") is None and not info["references"]
+          assert any(s.split(":", 1)[0] == public.split(":", 1)[0] for s in info["signatures"])
+          evidence = dict(store_path=path, cache=os.environ["CACHE"], public_key=public,
+                          nar_hash=info["narHash"], fixture=pathlib.Path(path).read_text())
+          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "ghcr-receipt.json").write_text(json.dumps(evidence, indent=2) + "\n")
+          PY
+          tag="$(basename "$fixture" | cut -d- -f1)"
+          repo="${CACHE#oci://ghcr.io/}"
+          code="$(curl -sS -o "$tmp/anon.json" -w '%{http_code}' --get --data-urlencode 'service=ghcr.io' --data-urlencode "scope=repository:$repo:pull" https://ghcr.io/token)"
+          case "$code" in
+            401|403) ;;
+            200)
+              token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$tmp/anon.json")"
+              code="$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' "https://ghcr.io/v2/$repo/manifests/$tag")"
+              case "$code" in 401|403|404) ;; *) echo "Unexpected anonymous manifest status: $code"; exit 1;; esac
+              ;;
+            *) echo "Unexpected anonymous token status: $code"; exit 1;;
+          esac
+          echo "Authenticated signed metadata readable; anonymous access denied ($code)."
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ghcr-signed-fixture-receipt
+          path: ${{ runner.temp }}/ghcr-receipt.json
+          if-no-files-found: error
+          retention-days: 3
