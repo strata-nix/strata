@@ -1,26 +1,23 @@
-//! Optional, per-operation Docker credential lookup for the CLI and evaluator.
-//! Neither Nix settings nor an OCI reference can supply a program to run.
+//! Nix parses the account's helper mapping at plugin startup. Credentials are
+//! private to one CLI operation or native store/source session.
 use anyhow::{Context, Result, bail, ensure};
 use oci_transport::{Reference, RegistryAuth};
-use rustix::{
-    fs::{Mode, OFlags, openat},
-    process::{self, Pid, Signal},
-};
+use rustix::process::{self, Pid, Signal};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     ffi::{CStr, OsStr},
-    fs::File,
     io::{ErrorKind, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const MAX_BYTES: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const REFRESH: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Default)]
 pub struct CredentialHelpers(Option<Arc<Helpers>>);
@@ -31,73 +28,65 @@ impl std::fmt::Debug for CredentialHelpers {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Helpers {
-    #[serde(rename = "credHelpers")]
     programs: BTreeMap<String, PathBuf>,
-    #[serde(skip)]
     home: PathBuf,
-    // A single command (including a closure publish) targets one registry.
-    #[serde(skip)]
-    resolved: OnceLock<(String, RegistryAuth)>,
+    uid: process::Uid,
+    resolved: Mutex<Option<(String, RegistryAuth, Instant)>>,
 }
 
 impl CredentialHelpers {
-    pub fn for_user() -> Result<Self> {
-        let uid = process::geteuid();
-        if uid.is_root() || uid != process::getuid() || process::getgid() != process::getegid() {
+    /// The companion CLI asks the Nix plugin for its frozen, non-secret setting.
+    /// Privileged helpers are enabled only within the native plugin itself.
+    pub fn for_cli(mappings: &str) -> Result<Self> {
+        if process::geteuid().is_root() {
             return Ok(Self::default());
         }
-        let Some(home) = account_home(uid.as_raw())? else {
-            return Ok(Self::default());
-        };
-        Self::load(&home, uid.as_raw())
+        Self::from_nix(mappings)
     }
 
-    fn load(home: &Path, uid: u32) -> Result<Self> {
-        // A missing file must not impose any new layout or permission
-        // requirements on users of the ordinary netrc path.
-        if matches!(std::fs::symlink_metadata(home.join(".config/strata/credential-helpers.json")), Err(e) if e.kind() == ErrorKind::NotFound)
-        {
+    pub(crate) fn from_nix(mappings: &str) -> Result<Self> {
+        let uid = process::geteuid();
+        if mappings.trim().is_empty() {
             return Ok(Self::default());
         }
-        let mut path = File::open(home)?;
-        let owner = path.metadata()?;
         ensure!(
-            owner.uid() == uid && owner.mode() & 0o022 == 0,
-            "credential helper home must be user-owned and not writable by others"
+            uid == process::getuid() && process::getgid() == process::getegid(),
+            "registry credential helpers require matching process identities"
         );
-        for name in [".config", "strata", "credential-helpers.json"] {
-            let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-            if name != "credential-helpers.json" {
-                flags |= OFlags::DIRECTORY;
-            }
-            path = match openat(&path, name, flags, Mode::empty()) {
-                Ok(fd) => File::from(fd),
-                Err(rustix::io::Errno::NOENT) => return Ok(Self::default()),
-                Err(_) => bail!("cannot open Strata credential helper configuration"),
-            };
-            let meta = path.metadata()?;
+        let home = account_home(uid.as_raw())?.context("credential helper account has no home")?;
+        let home = if uid.is_root() {
+            let path = home
+                .canonicalize()
+                .context("cannot resolve service account home")?;
+            trusted_root_path(&path)?;
+            path
+        } else {
+            home
+        };
+        Self::new(mappings, home)
+    }
+
+    fn new(mappings: &str, home: PathBuf) -> Result<Self> {
+        let mut programs = BTreeMap::new();
+        for pair in mappings.split_ascii_whitespace() {
+            let (host, program) = pair
+                .split_once('=')
+                .context("invalid strata-credential-helpers setting")?;
             ensure!(
-                meta.uid() == uid && meta.mode() & 0o022 == 0,
-                "credential helper configuration must be user-owned and not writable by others"
+                !host.is_empty()
+                    && programs
+                        .insert(host.to_owned(), PathBuf::from(program))
+                        .is_none(),
+                "invalid registry credential helper mapping"
             );
         }
-        ensure!(
-            path.metadata()?.is_file(),
-            "credential helper configuration must be a regular file"
-        );
-        let mut data = Vec::new();
-        path.take(MAX_BYTES + 1).read_to_end(&mut data)?;
-        ensure!(
-            data.len() <= MAX_BYTES as usize,
-            "credential helper configuration too large"
-        );
-        let mut config: Helpers = serde_json::from_slice(&data)
-            .map_err(|_| anyhow::anyhow!("invalid Strata credential helper configuration"))?;
-        config.home = home.to_owned();
-        Ok(Self(Some(Arc::new(config))))
+        Ok(Self(Some(Arc::new(Helpers {
+            programs,
+            home,
+            uid: process::geteuid(),
+            resolved: Mutex::default(),
+        }))))
     }
 
     pub(crate) fn resolve(
@@ -116,17 +105,54 @@ impl CredentialHelpers {
             !plaintext && reference.resolve_registry() == authority,
             "credential helper requires the exact HTTPS registry authority"
         );
-        if let Some((host, auth)) = config.resolved.get() {
-            ensure!(
-                host == authority,
-                "credential helper operation changed registries"
-            );
+        ensure!(
+            config.uid == process::geteuid()
+                && config.uid == process::getuid()
+                && process::getegid() == process::getgid(),
+            "credential helper account changed"
+        );
+        let mut cached = config
+            .resolved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("credential lookup unavailable"))?;
+        if let Some((host, auth, when)) = cached.as_ref()
+            && host == authority
+            && when.elapsed() < REFRESH
+        {
             return Ok(Some(auth.clone()));
         }
+        *cached = None;
+        if config.uid.is_root() {
+            trusted_root_path(program)?;
+        }
         let auth = get(program, &config.home, authority, TIMEOUT)?;
-        let _ = config.resolved.set((authority.to_owned(), auth.clone()));
+        *cached = Some((authority.to_owned(), auth.clone(), Instant::now()));
         Ok(Some(auth))
     }
+}
+
+// Validate from the filesystem root down. No unprivileged process can replace
+// a checked component. The sticky Nix store permits builders to create entries,
+// but not to replace an existing root-owned store path.
+fn trusted_root_path(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "service helper path must be absolute");
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        ensure!(
+            matches!(part, Component::RootDir | Component::Normal(_)),
+            "invalid service helper path"
+        );
+        prefix.push(part);
+        let meta = prefix
+            .symlink_metadata()
+            .context("cannot inspect service helper path")?;
+        let sticky_store = prefix == Path::new("/nix/store") && meta.mode() & 0o1002 == 0o1000;
+        ensure!(
+            meta.uid() == 0 && !meta.is_symlink() && (meta.mode() & 0o022 == 0 || sticky_store),
+            "service helper path must be root-owned, symlink-free and not writable by others"
+        );
+    }
+    Ok(())
 }
 
 // Use the account database, never HOME, XDG_CONFIG_HOME, the current project,
@@ -220,7 +246,7 @@ fn get(program: &Path, home: &Path, authority: &str, timeout: Duration) -> Resul
 }
 
 // Do not install an async process-wide SIGCHLD handler inside Nix. This runs
-// only on a synchronous user transfer, never on the cache metadata scheduler.
+// only for an explicitly configured registry, once per session or refresh.
 fn read_reply(child: &mut Child, authority: &str, timeout: Duration) -> Result<Reply> {
     let deadline = Instant::now() + timeout;
     child
@@ -269,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_user_override_refreshes_per_operation_and_leaves_native_store_alone() {
+    fn exact_override_refreshes_per_operation_and_supports_native_store() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -283,18 +309,7 @@ mod tests {
             printf '{"Username":"AWS","Secret":"%s","ServerURL":"%s"}' "$secret" "$host"
         "#,
         );
-        let config = home.join(".config/strata");
-        std::fs::create_dir_all(&config).unwrap();
-        for path in [home.join(".config"), config.clone()] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let file = config.join("credential-helpers.json");
-        std::fs::write(
-            &file,
-            serde_json::json!({"credHelpers": { (HOST): program }}).to_string(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mapping = format!("{HOST}={}", program.display());
         let netrc = home.join("netrc");
         std::fs::write(
             &netrc,
@@ -303,7 +318,7 @@ mod tests {
         .unwrap();
         let fresh = || TransportSettings {
             netrc_file: netrc.to_string_lossy().into_owned(),
-            credential_helpers: CredentialHelpers::load(home, process::geteuid().as_raw()).unwrap(),
+            credential_helpers: CredentialHelpers::new(&mapping, home.into()).unwrap(),
             ..Default::default()
         };
         let settings = fresh();
@@ -313,8 +328,17 @@ mod tests {
         assert!(Registry::new("oci+http://registry.example:5443/cache", &settings).is_err());
         let url = "oci://registry.example:5443/cache";
         assert!(Registry::new(url, &settings).is_err()); // mapped but not logged in
-        let native = Registry::new_read(url, &settings, Some(&Default::default())).unwrap();
-        assert_eq!(native.auth, local);
+        let fallback = TransportSettings {
+            netrc_file: settings.netrc_file.clone(),
+            ..Default::default()
+        };
+        let pool = Default::default();
+        assert_eq!(
+            Registry::new_read(url, &fallback, Some(&pool))
+                .unwrap()
+                .auth,
+            local
+        );
         let ticket = home.join("ticket");
         std::fs::write(&ticket, "first\n").unwrap();
         let initial = Registry::new(url, &settings).unwrap();
@@ -322,10 +346,33 @@ mod tests {
             initial.auth,
             RegistryAuth::Basic("AWS".into(), "first".into())
         );
+        assert_eq!(
+            Registry::new_read(url, &settings, Some(&pool))
+                .unwrap()
+                .auth,
+            initial.auth
+        );
         std::fs::write(&ticket, "second\n").unwrap();
         assert_eq!(Registry::new(url, &settings).unwrap().auth, initial.auth);
         assert_eq!(
             Registry::new(url, &fresh()).unwrap().auth,
+            RegistryAuth::Basic("AWS".into(), "second".into())
+        );
+        settings
+            .credential_helpers
+            .0
+            .as_ref()
+            .unwrap()
+            .resolved
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .2 -= REFRESH;
+        assert_eq!(
+            Registry::new_read(url, &settings, Some(&pool))
+                .unwrap()
+                .auth,
             RegistryAuth::Basic("AWS".into(), "second".into())
         );
         assert!(!format!("{settings:?}").contains("first"));

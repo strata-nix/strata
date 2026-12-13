@@ -51,7 +51,7 @@ Supported netrc syntax is explicit `machine` entries with `login` and `password`
 
 Keep the file private (mode `0600`). The `machine` field is the registry hostname, without its port. Username/password or personal access token (PAT) credentials support standard Basic authentication and the registry's challenge-based Bearer token exchange. Strata does not discover Docker credentials or search `PATH` for helpers.
 
-The evaluating CLI passes its native `fileTransferSettings.netrcFile` value into every transport call. The companion CLI resolves the same setting through `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration and a file readable by the daemon; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Give the daemon its own read-only registry identity. Never put a personal token in a shared or world-readable netrc file.
+The native plugin reads Nix's `fileTransferSettings.netrcFile`. The companion CLI resolves the same setting through `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Give the daemon its own read-only registry identity. Never put a personal token in a shared or world-readable netrc file.
 
 The companion CLI can manage a dedicated **user-owned** credential file. First create a private directory and configure its absolute file path as `netrc-file` in your user Nix configuration:
 
@@ -72,29 +72,22 @@ Login and logout require an explicit path matching your selected native setting.
 
 Native `nix oci login`, `logout`, and `status` commands cannot be registered through normal plugin loading on these exact releases. Use the companion commands above for your own dedicated file, and normal administrator tooling for daemon credentials.
 
-### Optional user credential helpers
+### Registry credential helpers
 
-For short-lived credentials, map each exact HTTPS registry host (including any explicit port) to a trusted executable in `~/.config/strata/credential-helpers.json`:
+For rotating credentials, set `strata-credential-helpers` in **nix.conf**. Each entry matches one exact HTTPS registry host, including any explicit port. Use a space between entries and an absolute path for each helper:
 
-```json
-{
-  "credHelpers": {
-    "123456789012.dkr.ecr.us-east-1.amazonaws.com": "/usr/local/bin/docker-credential-ecr-login",
-    "ghcr.io": "/usr/local/bin/docker-credential-secretspec"
-  }
-}
+```ini
+strata-credential-helpers = 123456789012.dkr.ecr.us-east-1.amazonaws.com=/usr/local/bin/docker-credential-ecr-login ghcr.io=/usr/local/bin/docker-credential-secretspec
 ```
 
-Use absolute paths to user- or root-owned helpers that others cannot modify. The config file and its directories must belong to the user, not be symlinks, and not be writable by others. Neither a flake nor a registry can specify an executable.
+- **User:** put the mapping in `~/.config/nix/nix.conf` for native OCI flake fetches, direct store operations and the non-root `strata` CLI. The CLI reads the loaded plugin's setting through `nix config show strata-credential-helpers`.
+- **Multi-user daemon:** configure the mapping separately in `/etc/nix/nix.conf` or an administrator-controlled include such as Determinate's `/etc/nix/nix.custom.conf`. Restart the daemon. Use a read-only machine identity with access limited to the shared cache. The daemon never borrows a client's helper, login or environment. The privileged helper and its parent directories must be root-owned, without symlinks or untrusted write access. Use the real executable path in the Nix store, not a profile symlink.
 
-Strata runs the helper in the account's home directory with only `HOME` set. Configure the provider there, not through the invoking shell:
+The plugin reads only the invoking account's active file at startup, using Nix's `include` and `!include` syntax. Protect included files like the main configuration. A flake's `nixConfig`, a store URL, `--option`, `NIX_CONFIG` and alternate config paths cannot select an executable. Root uses only the system file, never a user's configuration. The standalone CLI run as root stays on netrc.
 
-- [Amazon ECR](https://github.com/awslabs/amazon-ecr-credential-helper#aws-credentials): use the default AWS profile. Strata does not pass `AWS_PROFILE`, web identity variables, or `PATH` for external credential commands.
-- [SecretSpec](https://secretspec.dev/integrations/docker/): use `secretspec docker configure` and `secretspec docker login` with the default Docker config directory. Specify any provider override on both commands. Providers that require an inherited session environment are not supported.
+Helpers run with only the account's `HOME` set. Use the default [ECR](https://github.com/awslabs/amazon-ecr-credential-helper#aws-credentials) account profile, or [SecretSpec's Docker integration](https://secretspec.dev/integrations/docker/) with its default Docker config directory. Specify any SecretSpec provider override on both `docker configure` and `docker login`. Providers that depend on the caller's `PATH`, `AWS_PROFILE`, web-identity variables or desktop session are not supported.
 
-Non-root `strata source`, `strata flake`, `strata cache` transfers and native OCI flake fetches use [Docker's `get` protocol](https://docs.docker.com/reference/cli/docker/login/#credential-helper-protocol). A mapping takes precedence over netrc. Strata requests a username and password or PAT once per command or source fetch, not per blob. It fails without fallback on errors, a 15-second timeout, replies over 64 KiB, or Docker identity tokens. Only HTTPS is supported. Strata will not send helper credentials to a token service on a different origin (scheme, host, or port).
-
-Native store operations (including `nix copy` and daemon substitutions) always use Nix's `netrc-file`. They never execute a user's helper or receive its credentials. `strata registry login`, `logout`, and `status` manage only netrc.
+A mapping replaces netrc for that registry. Strata uses [Docker's `get` protocol](https://docs.docker.com/reference/cli/docker/login/#credential-helper-protocol), requesting a username and password or PAT once per operation or store session and refreshing on the first access after five minutes. A failed lookup, 15-second timeout, reply over 64 KiB, or Docker identity token fails the transfer without fallback. Strata will not send helper credentials to a different token-service origin. Unmapped registries and `strata registry login`, `logout` and `status` keep using netrc.
 
 ## Publish and consume sources
 

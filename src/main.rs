@@ -121,6 +121,8 @@ fn nix_setting_output(output: &[u8]) -> Result<String> {
     );
     Ok(path.into())
 }
+const HELPER_SETTING: &str = "strata-credential-helpers";
+
 fn nix_setting(name: &str) -> Result<String> {
     let output = Command::new("nix")
         .args([
@@ -130,9 +132,17 @@ fn nix_setting(name: &str) -> Result<String> {
             "show",
             name,
         ])
-        .stderr(Stdio::inherit())
         .output()
         .with_context(|| format!("read Nix {name} setting"))?;
+    // The companion CLI also supports plain Nix without a loaded plugin.
+    if name == HELPER_SETTING
+        && !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .contains("could not find setting 'strata-credential-helpers'")
+    {
+        return Ok(String::new());
+    }
+    std::io::stderr().write_all(&output.stderr)?;
     ensure!(
         output.status.success(),
         "unable to resolve Nix {name} setting"
@@ -142,7 +152,7 @@ fn nix_setting(name: &str) -> Result<String> {
 fn transport_settings() -> Result<TransportSettings> {
     Ok(TransportSettings {
         netrc_file: nix_setting("netrc-file")?,
-        credential_helpers: strata::CredentialHelpers::for_user()?,
+        credential_helpers: strata::CredentialHelpers::for_cli(&nix_setting(HELPER_SETTING)?)?,
         ca_file: nix_setting("ssl-cert-file")?,
         connect_timeout: nix_setting("connect-timeout")?
             .parse()

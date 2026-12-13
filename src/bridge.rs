@@ -63,6 +63,7 @@ pub(crate) mod ffi {
             download_kib: u32,
             suffix: &[u8],
         ) -> Box<CacheReadSession>;
+        fn configure_helpers(self: &mut CacheReadSession, mappings: &[u8]) -> Result<()>;
         fn interrupt(session: &CacheReadSession);
         fn disabled(session: &CacheReadSession, cause: &mut String) -> bool;
         fn fetch_source(
@@ -129,11 +130,18 @@ pub(crate) mod ffi {
 // It is never shared, and neither synchronous adapter leaves its caller.
 unsafe impl Send for ffi::Completion {}
 
+impl CacheReadSession {
+    fn configure_helpers(&mut self, mappings: &[u8]) -> Result<()> {
+        self.helpers = crate::CredentialHelpers::from_nix(text(mappings)?)?;
+        Ok(())
+    }
+}
+
 impl Settings<'_> {
-    pub(super) fn owned(&self) -> Result<TransportSettings> {
+    pub(super) fn owned(&self, session: &CacheReadSession) -> Result<TransportSettings> {
         Ok(TransportSettings {
             netrc_file: text(self.netrc_file)?.to_owned(),
-            credential_helpers: Default::default(),
+            credential_helpers: session.helpers.clone(),
             ca_file: text(self.ca_file)?.to_owned(),
             connect_timeout: self.connect_timeout,
             stalled_download_timeout: self.stalled_download_timeout,
@@ -210,10 +218,7 @@ pub(super) fn source_result(
     let mut fd = -1;
     let mut digest = String::new();
     let status = call(|| {
-        // Only the evaluator fetches flake sources. Never enable user helpers
-        // on the store/substitution path, even in a non-root daemon.
-        let mut settings = settings.owned()?;
-        settings.credential_helpers = crate::CredentialHelpers::for_user()?;
+        let settings = settings.owned(session)?;
         let (file, id) = session.run_sync(
             probe,
             session
@@ -240,7 +245,7 @@ fn cache_has(
             Some(probe),
             session.recovery.run(cache_has_read(
                 text(repository)?,
-                &settings.owned()?,
+                &settings.owned(session)?,
                 text(key)?,
                 Some(&session.pool),
             )),
@@ -266,7 +271,7 @@ fn cache_get(
             Some(probe),
             session.recovery.run(cache_get_read(
                 text(repository)?,
-                &settings.owned()?,
+                &settings.owned(session)?,
                 text(key)?,
                 Some(&session.pool),
             )),
@@ -295,7 +300,7 @@ fn cache_put(
             Some(probe),
             session.recovery.options.scope(crate::cache_put(
                 text(repository)?,
-                &settings.owned()?,
+                &settings.owned(session)?,
                 key,
                 bytes,
                 size_hint,
@@ -359,7 +364,11 @@ pub(super) fn nar_open(
         let mut interrupt = session.interrupt.subscribe();
         let d = stream_descriptor(text(key)?, file_size)?;
         let r = session.recovery.options.sync_scope(|| {
-            Registry::new_read(text(repository)?, &settings.owned()?, Some(&session.pool))
+            Registry::new_read(
+                text(repository)?,
+                &settings.owned(session)?,
+                Some(&session.pool),
+            )
         })?;
         // Leave four native reader chunks of room for download/restore overlap.
         let (reader, writer) = tokio::io::duplex(256 * 1024);

@@ -75,6 +75,7 @@ struct ReadState {
 #[derive(PartialEq, Eq)]
 struct ReadPolicy {
     transport: PoolPolicy,
+    helper: bool,
     netrc_file: String,
     ca_file: String,
     bundle: Vec<u8>,
@@ -89,6 +90,15 @@ impl ReadPool {
         settings: &TransportSettings,
         reference: &Reference,
     ) -> Result<(Transport, RegistryAuth)> {
+        let resolved = settings.credential_helpers.resolve(reference, plaintext)?;
+        let helper = resolved.is_some();
+        let new_transport = |config| {
+            if helper {
+                Transport::for_credential_origin(config, reference.registry())
+            } else {
+                Transport::new(config)
+            }
+        };
         let mut state = self
             .state
             .lock()
@@ -96,11 +106,14 @@ impl ReadPool {
         // Dropping the entry on resolution errors prevents a later call
         // from silently reviving the old policy. No request holds this lock.
         let previous = state.entry.take();
-        let auth = crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?;
+        let auth = match resolved {
+            Some(auth) => auth,
+            None => crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?,
+        };
         let mut config = base_config(plaintext, settings);
         if settings.ca_file.is_empty() {
             state.bundle = Vec::new();
-            return Ok((Transport::new(config)?, auth));
+            return Ok((new_transport(config)?, auth));
         }
 
         let mut bundle = std::mem::take(&mut state.bundle);
@@ -113,10 +126,11 @@ impl ReadPool {
         let scope = format!("{}/{}", reference.registry(), reference.repository());
         let Some(transport) = PoolPolicy::with_separate_roots(&config, &scope) else {
             config.tls_certs_only = bundle_certificates(&bundle)?;
-            return Ok((Transport::new(config)?, auth));
+            return Ok((new_transport(config)?, auth));
         };
         let key = ReadPolicy {
             transport,
+            helper,
             netrc_file: settings.netrc_file.clone(),
             ca_file: settings.ca_file.clone(),
             bundle,
@@ -132,7 +146,7 @@ impl ReadPool {
             return Ok((reader, auth));
         }
         config.tls_certs_only = bundle_certificates(&key.bundle)?;
-        let client = Transport::new(config)?;
+        let client = new_transport(config)?;
         let reader = client
             .try_clone_for_read(reference, &auth)
             .context("bind fresh OCI reader")?;

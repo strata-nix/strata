@@ -59,6 +59,14 @@ def admit_signed(repository, consumer, output):
 
 registry = None
 try:
+    # Plugin settings are replayed after registration. Only the active account
+    # file may select a helper, not runtime options or NIX_CONFIG.
+    setting = "strata-credential-helpers"
+    override = "example.test=/opt/docker-credential-fixture"
+    original = env["NIX_CONFIG"]
+    env["NIX_CONFIG"] += f"{setting} = {override}\n"
+    assert run("nix", "--option", setting, override, "config", "show", setting) == ""
+    env["NIX_CONFIG"] = original
     actual_system = run("nix", "eval", "--impure", "--raw", "--expr", "builtins.currentSystem")
     assert actual_system == args.system
     expected_machine = "aarch64" if args.system == "aarch64-linux" else "arm64" if args.system == "aarch64-darwin" else "x86_64"

@@ -28,6 +28,11 @@ throw or retain a buffer. Release returned strings with `strata_free`.
 `strata_source_get_fd` transfers a descriptor only on success.
 `strata_cache_has` retains its existing status convention.
 
+The plugin snapshots registry helper mappings from the account's nix.conf at
+startup. `configure_helpers` copies those mappings into a new session before it
+is shared. Helper responses stay in Rust. Store options, flake configuration
+and the standalone C transport settings cannot provide a helper executable.
+
 ## Lifetimes
 
 [CXX cannot pass a C++ function pointer into Rust through rust::Fn](https://cxx.rs/binding/fn.html).

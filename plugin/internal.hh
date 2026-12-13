@@ -39,6 +39,10 @@
 #error Build Strata against an exact Nix package and define STRATA_NIX_VERSION
 #endif
 
+namespace strata_plugin {
+[[gnu::visibility("hidden")]] void configureHelpers(strata::CacheReadSession & session);
+} // namespace strata_plugin
+
 namespace {
 using namespace nix;
 using namespace nix::fetchers;
@@ -80,8 +84,10 @@ inline strata::NarRecoverySettings globalRecovery()
 
 inline rust::Box<strata::CacheReadSession> nativeSession(strata::NarRecoverySettings policy, bool suppress)
 {
-    return strata::native_session(policy, suppress,
+    auto session = strata::native_session(policy, suppress,
         fileTransferSettings.downloadSpeed.get(), bridgeBytes(fileTransferSettings.userAgentSuffix.get()));
+    strata_plugin::configureHelpers(*session);
+    return session;
 }
 
 inline bool supportedScheme(std::string_view scheme)

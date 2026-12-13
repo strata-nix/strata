@@ -20,7 +20,7 @@ generic metadata/error fixes. This is a wrapper, not a replacement registry
 client. The standard reqwest transport enforces the application TLS policy.
 
 Strata's native cache read session retains one OCI client and its I/O runtime.
-It resolves netrc and CA settings on each read. Reuse requires the same user,
+It resolves credentials and CA settings on each read. Reuse requires the same user,
 registry origin, repository, credentials, configuration paths and resolved
 transport policy. Only explicit CA policy on Linux without ambient or configured
 proxies qualifies. Other configurations use fresh clients. Writes and standalone

@@ -215,7 +215,7 @@ pub(super) fn submit(
             validate_key(key)?;
             let request = Request {
                 repository: bridge::text(repository)?.to_owned(),
-                settings: settings.owned()?,
+                settings: settings.owned(session)?,
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
