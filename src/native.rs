@@ -48,6 +48,7 @@ unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<Tr
     let value = unsafe { value.as_ref() }.context("null transport settings")?;
     Ok(TransportSettings {
         netrc_file: unsafe { input(value.netrc_file)? }.into(),
+        credential_helpers: Default::default(),
         ca_file: unsafe { input(value.ca_file)? }.into(),
         connect_timeout: value.connect_timeout,
         stalled_download_timeout: value.stalled_download_timeout,

@@ -1828,6 +1828,7 @@ dependencies = [
  "cxx",
  "cxx-build",
  "fastrand",
+ "libc",
  "oci-client",
  "oci-spec",
  "oci-transport",

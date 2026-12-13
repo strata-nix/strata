@@ -37,9 +37,9 @@ netrc-file = /absolute/private/registry.netrc
 
 Restart the daemon using the normal service manager after changing its configuration. Keep plugin and Nix upgrades together. On NixOS use `nix.settings`; for a vendor-managed daemon use its supported custom Nix configuration.
 
-## Publish and consume sources
+## Registry authentication
 
-Authentication follows Nix's `netrc-file` setting. Use a dedicated private netrc file with standard host, login, and password entries:
+By default, authentication follows Nix's `netrc-file` setting. Use a dedicated private netrc file with standard host, login, and password entries:
 
 ```netrc
 machine registry.example
@@ -49,9 +49,9 @@ password your-password-or-PAT
 
 Supported netrc syntax is explicit `machine` entries with `login` and `password`, optional `account`, whitespace/comments, and double-quoted or backslash-escaped values. Strata selects the exact hostname and does not apply `default` entries to arbitrary registries. A missing file or no matching host selects anonymous access; a malformed or unreadable configured file returns an error.
 
-Keep the file private (mode `0600`). The `machine` field is the registry hostname, without its port. Username/password or personal access token (PAT) credentials support standard Basic authentication and the registry's challenge-based Bearer token exchange. The Rust transport reads only the netrc path supplied by the current Nix process; it does not discover Docker credentials, vendor files, or credential helpers.
+Keep the file private (mode `0600`). The `machine` field is the registry hostname, without its port. Username/password or personal access token (PAT) credentials support standard Basic authentication and the registry's challenge-based Bearer token exchange. Strata does not discover Docker credentials or search `PATH` for helpers.
 
-The evaluating CLI passes its native `fileTransferSettings.netrcFile` value into every transport call. The companion CLI resolves the same setting through `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration and a file readable by the daemon; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Configure the evaluator, publisher, and daemon separately as needed.
+The evaluating CLI passes its native `fileTransferSettings.netrcFile` value into every transport call. The companion CLI resolves the same setting through `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration and a file readable by the daemon; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Give the daemon its own read-only registry identity. Never put a personal token in a shared or world-readable netrc file.
 
 The companion CLI can manage a dedicated **user-owned** credential file. First create a private directory and configure its absolute file path as `netrc-file` in your user Nix configuration:
 
@@ -71,6 +71,32 @@ Login prompts for the password or PAT without terminal echo. For automation, use
 Login and logout require an explicit path matching your selected native setting. They preserve unrelated machine entries and comments, write mode `0600`, and require a private, user-owned parent directory. They refuse root execution, symlinked paths, and files owned by another user. They are not tools for editing daemon, vendor, or system credential files. `registry status` reports local credential presence only; login does not claim that registry access has been verified. Passwords and tokens are not printed. Help and usage errors do not resolve Nix configuration or read credentials.
 
 Native `nix oci login`, `logout`, and `status` commands cannot be registered through normal plugin loading on these exact releases. Use the companion commands above for your own dedicated file, and normal administrator tooling for daemon credentials.
+
+### Optional user credential helpers
+
+For short-lived credentials, map each exact HTTPS registry host (including any explicit port) to a trusted executable in `~/.config/strata/credential-helpers.json`:
+
+```json
+{
+  "credHelpers": {
+    "123456789012.dkr.ecr.us-east-1.amazonaws.com": "/usr/local/bin/docker-credential-ecr-login",
+    "ghcr.io": "/usr/local/bin/docker-credential-secretspec"
+  }
+}
+```
+
+Use absolute paths to user- or root-owned helpers that others cannot modify. The config file and its directories must belong to the user, not be symlinks, and not be writable by others. Neither a flake nor a registry can specify an executable.
+
+Strata runs the helper in the account's home directory with only `HOME` set. Configure the provider there, not through the invoking shell:
+
+- [Amazon ECR](https://github.com/awslabs/amazon-ecr-credential-helper#aws-credentials): use the default AWS profile. Strata does not pass `AWS_PROFILE`, web identity variables, or `PATH` for external credential commands.
+- [SecretSpec](https://secretspec.dev/integrations/docker/): use `secretspec docker configure` and `secretspec docker login` with the default Docker config directory. Specify any provider override on both commands. Providers that require an inherited session environment are not supported.
+
+Non-root `strata source`, `strata flake`, `strata cache` transfers and native OCI flake fetches use [Docker's `get` protocol](https://docs.docker.com/reference/cli/docker/login/#credential-helper-protocol). A mapping takes precedence over netrc. Strata requests a username and password or PAT once per command or source fetch, not per blob. It fails without fallback on errors, a 15-second timeout, replies over 64 KiB, or Docker identity tokens. Only HTTPS is supported. Strata will not send helper credentials to a token service on a different origin (scheme, host, or port).
+
+Native store operations (including `nix copy` and daemon substitutions) always use Nix's `netrc-file`. They never execute a user's helper or receive its credentials. `strata registry login`, `logout`, and `status` manage only netrc.
+
+## Publish and consume sources
 
 ```sh
 # Publish dependencies first, and lock the root without changing its graph.

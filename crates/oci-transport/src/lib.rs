@@ -39,6 +39,12 @@ impl Transport {
         Ok(Self { client })
     }
 
+    /// Constrain credential-bearing requests (including token exchanges) to one HTTPS origin.
+    pub fn for_credential_origin(config: ClientConfig, authority: &str) -> Result<Self> {
+        let client = http_transport::for_credential_origin(config, authority)?;
+        Ok(Self { client })
+    }
+
     /// Reuse only a matching standard HTTP transport in an owned read session.
     /// The OCI client itself is fresh for each call. The pool owner must keep
     /// the same I/O runtime alive until all pooled reads have completed.

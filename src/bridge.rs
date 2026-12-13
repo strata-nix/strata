@@ -133,6 +133,7 @@ impl Settings<'_> {
     pub(super) fn owned(&self) -> Result<TransportSettings> {
         Ok(TransportSettings {
             netrc_file: text(self.netrc_file)?.to_owned(),
+            credential_helpers: Default::default(),
             ca_file: text(self.ca_file)?.to_owned(),
             connect_timeout: self.connect_timeout,
             stalled_download_timeout: self.stalled_download_timeout,
@@ -209,11 +210,15 @@ pub(super) fn source_result(
     let mut fd = -1;
     let mut digest = String::new();
     let status = call(|| {
+        // Only the evaluator fetches flake sources. Never enable user helpers
+        // on the store/substitution path, even in a non-root daemon.
+        let mut settings = settings.owned()?;
+        settings.credential_helpers = crate::CredentialHelpers::for_user()?;
         let (file, id) = session.run_sync(
             probe,
             session
                 .recovery
-                .run(crate::source_get(text(reference)?, &settings.owned()?)),
+                .run(crate::source_get(text(reference)?, &settings)),
         )?;
         digest = id;
         fd = file.into_raw_fd();

@@ -142,6 +142,7 @@ fn nix_setting(name: &str) -> Result<String> {
 fn transport_settings() -> Result<TransportSettings> {
     Ok(TransportSettings {
         netrc_file: nix_setting("netrc-file")?,
+        credential_helpers: strata::CredentialHelpers::for_user()?,
         ca_file: nix_setting("ssl-cert-file")?,
         connect_timeout: nix_setting("connect-timeout")?
             .parse()

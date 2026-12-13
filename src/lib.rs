@@ -3,6 +3,8 @@ mod artifact;
 mod bridge;
 mod cache_files;
 mod cache_objects;
+mod credential_helpers;
+pub use credential_helpers::CredentialHelpers;
 mod interrupt;
 mod metadata;
 mod recovery;
@@ -59,6 +61,8 @@ fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
 #[derive(Clone, Debug)]
 pub struct TransportSettings {
     pub netrc_file: String,
+    /// Disabled unless explicitly loaded for one user-side operation.
+    pub credential_helpers: CredentialHelpers,
     pub ca_file: String,
     /// Seconds; zero disables the connect deadline, as in Nix.
     pub connect_timeout: u64,
@@ -69,6 +73,7 @@ impl Default for TransportSettings {
     fn default() -> Self {
         Self {
             netrc_file: String::new(),
+            credential_helpers: CredentialHelpers::default(),
             ca_file: String::new(),
             connect_timeout: 15,
             stalled_download_timeout: 300,
@@ -180,6 +185,8 @@ impl Registry {
         let (authority, reference) = parse_explicit_reference(rest, pool.is_some())?;
         let (transport, auth) = if let Some(pool) = pool {
             pool.reader(plaintext, settings, &reference)?
+        } else if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
+            (transport::for_helper(authority, settings)?, auth)
         } else {
             let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
             (transport::new(plaintext, settings)?, auth)

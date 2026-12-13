@@ -149,13 +149,26 @@ fn build_http(config: &ClientConfig) -> Result<reqwest::Client> {
     Ok(builder.build()?)
 }
 
-fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
+fn with_http(
+    config: ClientConfig,
+    http: reqwest::Client,
+    credential_origin: Option<reqwest::Url>,
+) -> Client {
     // Pass the fully prepared OCI requests through the standard HTTP stack.
     let agent = config.user_agent;
     let timeout = config.read_timeout.filter(|_| paced());
     let service = tower::service_fn(move |mut request: Request| {
         let http = http.clone();
+        let permitted = credential_origin.as_ref().is_none_or(|origin| {
+            !request.headers().contains_key(http::header::AUTHORIZATION)
+                || same_origin(origin, request.uri())
+        });
         async move {
+            if !permitted {
+                return Err(
+                    "credential helper requires a same-origin registry token service".into(),
+                );
+            }
             let options = OPTIONS.try_with(Clone::clone).unwrap_or_default();
             if !options.agent_suffix.is_empty() {
                 let mut value = agent.as_bytes().to_vec();
@@ -185,9 +198,23 @@ fn with_http(config: ClientConfig, http: reqwest::Client) -> Client {
     Client::new_with_transport(config, service)
 }
 
+fn same_origin(origin: &reqwest::Url, uri: &http::Uri) -> bool {
+    reqwest::Url::parse(&uri.to_string()).is_ok_and(|url| url.origin() == origin.origin())
+}
+
+pub(crate) fn for_credential_origin(config: ClientConfig, authority: &str) -> Result<Client> {
+    ensure!(
+        matches!(config.protocol, ClientProtocol::Https),
+        "registry credentials require HTTPS"
+    );
+    let origin = reqwest::Url::parse(&format!("https://{authority}"))?;
+    let http = build_http(&config)?;
+    Ok(with_http(config, http, Some(origin)))
+}
+
 pub(crate) fn new(config: ClientConfig) -> Result<Client> {
     let http = build_http(&config)?;
-    Ok(with_http(config, http))
+    Ok(with_http(config, http, None))
 }
 
 // A read session shares only the standard HTTP client. The upstream OCI
@@ -299,13 +326,26 @@ pub(crate) fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> 
             }
         }
     };
-    Ok(with_http(config, http))
+    Ok(with_http(config, http, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn credential_origin_includes_scheme_and_port() {
+        let origin = reqwest::Url::parse("https://registry.example:5443").unwrap();
+        for (url, expected) in [
+            ("https://registry.example:5443/token", true),
+            ("https://registry.example/token", false),
+            ("https://auth.example:5443/token", false),
+            ("http://registry.example:5443/token", false),
+        ] {
+            assert_eq!(same_origin(&origin, &url.parse().unwrap()), expected);
+        }
+    }
 
     #[test]
     fn pool_policy_matches_exact_resolved_transport_settings() {

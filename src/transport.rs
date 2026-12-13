@@ -54,6 +54,10 @@ pub(crate) fn new(plaintext: bool, settings: &TransportSettings) -> Result<Trans
     Transport::new(client_config(plaintext, settings)?)
 }
 
+pub(crate) fn for_helper(authority: &str, settings: &TransportSettings) -> Result<Transport> {
+    Transport::for_credential_origin(client_config(false, settings)?, authority)
+}
+
 // Only the native cache read session owns this entry. Writers and standalone
 // reads always use new(). Credentials live in the OCI client itself.
 #[derive(Default)]
