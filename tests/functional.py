@@ -736,6 +736,23 @@ try:
         repeated_info = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--recursive", "--store", cache_uri, output))
         assert remote_info == repeated_info
         receipts.append({"native_copy": {"preserved_fields": preserved, "closure": closure, "repeat_blob_count": len(after), "repeat_reused_blobs": True}})
+        # Sign a native upload in a separate process. The SDK may retain
+        # the original Nix32 URL in its disk cache.
+        sign_repo = registry_host + "/metadata-sign"
+        run("nix", "copy", "--to", sign_repo, output)
+        sign_ref = sign_repo + ":" + Path(output).name.split("-", 1)[0]
+        before_sign, original_info = metadata_config(sign_ref)
+        sign_key = root / "metadata-sign-key"
+        run("nix-store", "--generate-binary-cache-key", "metadata-sign", str(sign_key), str(root / "metadata-sign-public"))
+        offset = (root / "registry.log").stat().st_size
+        run("nix", "store", "sign", "--store", sign_repo, "--key-file", str(sign_key), output)
+        events = (root / "registry.log").read_bytes()[offset:].decode().splitlines()
+        body = "/blobs/" + before_sign["layers"][0]["digest"]
+        assert any(body in line and "http.request.method=HEAD" in line for line in events)
+        assert not any(body in line and "http.request.method=GET" in line for line in events)
+        after_sign, signed_info = metadata_config(sign_ref)
+        assert before_sign["layers"] == after_sign["layers"]
+        assert b"Sig: metadata-sign:" in signed_info and set(original_info.splitlines()) <= set(signed_info.splitlines())
         # Ordinary directory names may contain URL-reserved characters. Export
         # through the companion CLI, then admit the entire signed closure into
         # a fresh native store from the resulting OCI repository.

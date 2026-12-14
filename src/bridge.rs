@@ -111,6 +111,7 @@ pub(crate) mod ffi {
             key: &[u8],
             source: Pin<&mut Input>,
             size_hint: usize,
+            signing: bool,
         ) -> Status;
         fn submit_narinfo(
             session: &CacheReadSession,
@@ -364,6 +365,7 @@ unsafe fn cache_put_nar(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cache_put(
     session: &CacheReadSession,
     probe: &Interrupt,
@@ -372,6 +374,7 @@ fn cache_put(
     key: &[u8],
     mut source: Pin<&mut Input>,
     size_hint: usize,
+    signing: bool,
 ) -> Status {
     call(|| {
         let key = text(key)?;
@@ -382,6 +385,20 @@ fn cache_put(
                 |data, count| source.as_mut().read(data, count),
                 size_hint,
             )?;
+            if signing {
+                return session.run_sync(
+                    Some(probe),
+                    session
+                        .recovery
+                        .options
+                        .scope(crate::cache::update_signatures(
+                            repository,
+                            &settings.owned(session)?,
+                            key,
+                            bytes,
+                        )),
+                );
+            }
             return session.run_sync(
                 Some(probe),
                 session

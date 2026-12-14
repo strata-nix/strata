@@ -1,5 +1,6 @@
 #include "internal.hh"
 #include <sys/stat.h>
+#include "nix/util/finally.hh"
 
 namespace {
 // C++ exceptions must never cross the Rust callback boundary.
@@ -161,6 +162,22 @@ struct OCIStore final : virtual BinaryCacheStore {
             diskCache->upsertRealisation(config->getReference().render(/*withParams=*/false), info);
     }
 
+    // Both pinned SDKs synchronously call writeNarInfo from addSignatures.
+    // Leave signing, serialization and cache update ordering in Nix.
+    struct SignatureUpdate {
+        const OCIStore * store;
+        std::string key;
+    };
+    static inline thread_local const SignatureUpdate * signing = nullptr;
+
+    void addSignatures(const StorePath & path, const std::set<Signature> & sigs) override
+    {
+        SignatureUpdate update{this, std::string(path.hashPart()) + ".narinfo"};
+        auto previous = std::exchange(signing, &update);
+        Finally restore([previous] { signing = previous; });
+        BinaryCacheStore::addSignatures(path, sigs);
+    }
+
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
         if (config->compression != CompressionAlgo::zstd)
@@ -183,7 +200,8 @@ struct OCIStore final : virtual BinaryCacheStore {
             ? strata::cache_put_nar(*readSession, probe, bridgeBytes(config->repositoryURL),
                 transport.value, bridgeBytes(path), file->fd, sizeHint)
             : strata::cache_put(*readSession, probe, bridgeBytes(config->repositoryURL),
-                transport.value, bridgeBytes(path), upload, sizeHint);
+                transport.value, bridgeBytes(path), upload, sizeHint,
+                signing && signing->store == this && signing->key == path);
         if (upload.error)
             std::rethrow_exception(upload.error);
         checkInterrupt();

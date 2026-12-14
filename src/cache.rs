@@ -362,6 +362,77 @@ pub(super) async fn put_nar(
     Ok(())
 }
 
+fn signature_only(previous: &str, candidate: &str) -> Result<bool> {
+    // Include every field, even extensions. A stale SDK cache must never
+    // authorize a different descriptor, decoded identity, or reference set.
+    if fields(previous)? != fields(candidate)? {
+        return Ok(false);
+    }
+    let signatures = candidate
+        .lines()
+        .filter(|line| line.starts_with("Sig: "))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(!signatures.is_empty()
+        && previous
+            .lines()
+            .filter(|line| line.starts_with("Sig: "))
+            .all(|line| signatures.contains(line)))
+}
+
+pub(super) async fn update_signatures(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let hash = store_hash(
+        key.strip_suffix(".narinfo")
+            .context("expected narinfo key")?,
+    )?;
+    let text = String::from_utf8(bytes)?;
+    let f = fields(&text)?;
+    ensure!(
+        f.get("Compression") == Some(&"zstd"),
+        "package OCI writes require zstd"
+    );
+    let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
+    // Re-read and verify the current typed artifact, including the config
+    // bytes and its exact binding to this layer. No arbitrary put uses this.
+    let (r, manifest, data) = match narinfo_manifest(repository, settings, hash, None).await {
+        Err(error) if is_missing(&error) => {
+            return put_narinfo_text(repository, settings, hash, text).await;
+        }
+        result => result?,
+    };
+    let previous = checked_narinfo(&r, &manifest, data, hash).await?;
+    let layer = manifest
+        .layers
+        .into_iter()
+        .next()
+        .context("missing NAR layer")?;
+    // Nix may cache the producer's Nix32 URL. Compare the digest and any
+    // encoded size before normalizing it to the verified OCI spelling.
+    let rewritten = rewritten_metadata(&text, &layer);
+    if named.digest != layer.digest
+        || (named.size == -1 && named.media_type != layer.media_type)
+        || (named.size >= 0 && named.size != layer.size)
+        || !signature_only(&previous, &rewritten)?
+    {
+        return put_narinfo_text(repository, settings, hash, text).await;
+    }
+    ensure_metadata_length(rewritten.len() as u64)?;
+    r.transport
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
+    ensure!(
+        r.transport.blob_exists(&r.reference, &layer.digest).await?,
+        "native NAR blob must be uploaded before narinfo"
+    );
+    r.publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), layer)
+        .await?;
+    Ok(())
+}
+
 async fn put_narinfo_text(
     repository: &str,
     settings: &TransportSettings,
@@ -570,6 +641,15 @@ pub(super) async fn narinfo_text(
     pool: Option<&ReadPool>,
 ) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository, settings, hash, pool).await?;
+    checked_narinfo(&r, &m, data, hash).await
+}
+
+async fn checked_narinfo(
+    r: &Registry,
+    m: &OciImageManifest,
+    data: Option<String>,
+    hash: &str,
+) -> Result<String> {
     let bytes = r
         .config_bytes(&m.config, data)
         .await
@@ -843,6 +923,20 @@ fn normalize_import(input: File, expected: NarProof) -> Result<(File, NarProof)>
 #[cfg(test)]
 mod tempfile_followup_tests {
     use super::*;
+
+    #[test]
+    fn signature_only_requires_exact_fields_and_retains_existing_signatures() {
+        let original = "StorePath: /nix/store/example\nURL: nar/a\nNarHash: raw\nNarSize: 12\nFileHash: encoded\nFileSize: 8\nCompression: zstd\nReferences: ref\nExtension: value\nSig: original\n";
+        let signed = format!("{original}Sig: new\n");
+        assert!(signature_only(original, &signed).unwrap());
+        for field in original.lines() {
+            assert!(
+                !signature_only(original, &signed.replace(field, &format!("{field}changed")))
+                    .unwrap()
+            );
+        }
+        assert!(signature_only(original, &format!("{signed}NarHash: duplicate\n")).is_err());
+    }
 
     #[test]
     fn proof_only_reader_keeps_both_identities_without_a_file() {
