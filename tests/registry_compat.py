@@ -92,6 +92,7 @@ def private_tls(root, openssl):
     cert, key, request = root / "server.pem", root / "server.key", root / "server.csr"
     extensions = root / "server.ext"
     extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                          "authorityKeyIdentifier=keyid:always\n"
                           "keyUsage=critical,digitalSignature,keyEncipherment\n"
                           "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
     def issue(*args):
