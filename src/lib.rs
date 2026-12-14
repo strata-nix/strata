@@ -15,9 +15,9 @@ pub use artifact::{
 };
 use oci_transport::Transport;
 pub use oci_transport::{FileIdentity, file_identity};
+use streaming::NarProof;
 #[cfg(test)]
 use streaming::encode;
-use streaming::{NarProof, package_zstd};
 pub use transport::NarRecoverySettings;
 use transport::ReadPool;
 

@@ -113,24 +113,6 @@ pub(crate) fn encode_with_identity(
     file.seek(SeekFrom::Start(0))?;
     Ok((file, identity))
 }
-pub(crate) fn package_zstd(mut file: File, proof: NarProof) -> Result<(File, NarProof)> {
-    if proof.compression == Compression::Zstd {
-        return Ok((file, proof));
-    }
-    let writer = IdentityWriter::new(tempfile::tempfile()?);
-    let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
-    std::io::copy(
-        &mut decoded_reader(&mut file, proof.compression)?,
-        &mut encoder,
-    )?;
-    let (mut encoded, identity) = encoder.finish()?.finish();
-    let normalized = NarProof::inspect_with_encoded(&mut encoded, Compression::Zstd, identity)?;
-    ensure!(
-        normalized.raw == proof.raw,
-        "transcoded package NAR identity mismatch"
-    );
-    Ok((encoded, normalized))
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NarProof {
     pub(crate) encoded: FileIdentity,

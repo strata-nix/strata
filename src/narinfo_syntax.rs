@@ -2,7 +2,7 @@
 //! Signature trust and experimental feature availability remain native decisions.
 use anyhow::{Context, Result, bail, ensure};
 
-pub(crate) fn validate(text: &str) -> Result<()> {
+pub(crate) fn validate(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
     ensure!(
         text.ends_with('\n'),
         "native narinfo requires a final newline"
@@ -43,7 +43,7 @@ pub(crate) fn validate(text: &str) -> Result<()> {
     if let Some(ca) = fields.get("CA") {
         content_address(ca)?;
     }
-    Ok(())
+    Ok(fields)
 }
 
 // Determinate accepts unknown provenance types and interprets known ones

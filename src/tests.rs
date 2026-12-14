@@ -756,7 +756,9 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 original.raw
             );
             validate_cache_fields(&text, &original).unwrap();
-            let (mut output, proof) = package_zstd(input, original.clone()).unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            let (checked, proof) = snapshot_import(&mut input, compression, &mut output).unwrap();
+            assert_eq!(checked, original);
             assert_eq!(proof.raw, original.raw);
             assert_eq!(proof.compression, Compression::Zstd);
             assert_eq!(
@@ -766,7 +768,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
             if compression == Compression::Zstd {
                 assert_eq!(proof.encoded, original.encoded);
             }
-            let normalized = package_metadata(&text, &proof).unwrap();
+            let normalized = package_metadata(&text, compression, &proof).unwrap();
             check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
             validate_cache_fields(&normalized, &proof).unwrap();
             let fields = fields(&normalized).unwrap();
