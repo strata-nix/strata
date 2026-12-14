@@ -182,31 +182,88 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
 /// A package destination supplies the repository only. Check the original
 /// spelling because OCI parsers also synthesize a default "latest" tag.
 pub fn validate_cache_destination(value: &str) -> Result<()> {
-    validate_registry_reference(value)?;
-    let (_, rest) = value.split_once("://").unwrap();
-    let (_, path) = rest.split_once('/').unwrap();
-    ensure!(
-        !path.contains([':', '@']),
-        "cache publication requires a repository without a tag or digest"
-    );
-    Ok(())
+    RegistryTarget::cache(value).map(|_| ())
 }
 
-pub(crate) fn validate_registry_reference(value: &str) -> Result<()> {
-    let (protocol, rest) = value
-        .split_once("://")
-        .context("registry reference requires a protocol")?;
-    protocol_is_plaintext(protocol)?;
-    parse_explicit_reference(rest, false)?;
-    Ok(())
+// Parse before consuming a native source, resolve current credentials only
+// when opening the registry. Keep the original spelling for proof scope.
+struct RegistryTarget<'a> {
+    value: &'a str,
+    plaintext: bool,
+    reference: Reference,
 }
+
+impl<'a> RegistryTarget<'a> {
+    fn parse(value: &'a str, native_read: bool) -> Result<Self> {
+        let (protocol, rest) = value
+            .split_once("://")
+            .context("registry reference requires a protocol")?;
+        let plaintext = protocol_is_plaintext(protocol)?;
+        let (_, reference) = parse_explicit_reference(rest, native_read)?;
+        Ok(Self {
+            value,
+            plaintext,
+            reference,
+        })
+    }
+
+    fn cache(value: &'a str) -> Result<Self> {
+        Self::parse(value, false)?.repository()
+    }
+
+    fn repository(self) -> Result<Self> {
+        let (_, rest) = self.value.split_once("://").unwrap();
+        let (_, path) = rest.split_once('/').unwrap();
+        ensure!(
+            !path.contains([':', '@']),
+            "cache publication requires a repository without a tag or digest"
+        );
+        Ok(self)
+    }
+
+    fn tagged(self, tag: String) -> Result<Self> {
+        let mut target = self.repository()?;
+        target.reference = Reference::with_tag(
+            target.reference.registry().into(),
+            target.reference.repository().into(),
+            tag,
+        );
+        Ok(target)
+    }
+
+    async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
+        let Self {
+            plaintext,
+            reference,
+            ..
+        } = self;
+        let Some(pool) = pool else {
+            let settings = settings.clone();
+            return interrupt::blocking(move || Registry::connect(plaintext, reference, &settings))
+                .await;
+        };
+        let (transport, auth) = pool.resolve(plaintext, settings, &reference).await?;
+        Ok(Registry {
+            transport,
+            reference,
+            auth,
+            protocol: if plaintext { "oci+http" } else { "oci" }.into(),
+        })
+    }
+}
+
 impl Registry {
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
-        let (protocol, rest) = value.split_once("://").context(
-            "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
-        )?;
-        let plaintext = protocol_is_plaintext(protocol)?;
-        let (authority, reference) = parse_explicit_reference(rest, false)?;
+        let target = RegistryTarget::parse(value, false)?;
+        Self::connect(target.plaintext, target.reference, settings)
+    }
+
+    fn connect(
+        plaintext: bool,
+        reference: Reference,
+        settings: &TransportSettings,
+    ) -> Result<Self> {
+        let authority = reference.registry();
         let (transport, auth) =
             if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
                 (transport::for_helper(authority, settings)?, auth)
@@ -227,23 +284,9 @@ impl Registry {
         settings: &TransportSettings,
         pool: Option<&ReadPool>,
     ) -> Result<Self> {
-        let Some(pool) = pool else {
-            let value = value.to_owned();
-            let settings = settings.clone();
-            return interrupt::blocking(move || Self::new(&value, &settings)).await;
-        };
-        let (protocol, rest) = value
-            .split_once("://")
-            .context("registry reference requires a protocol")?;
-        let plaintext = protocol_is_plaintext(protocol)?;
-        let (_, reference) = parse_explicit_reference(rest, true)?;
-        let (transport, auth) = pool.resolve(plaintext, settings, &reference).await?;
-        Ok(Self {
-            transport,
-            reference,
-            auth,
-            protocol: if plaintext { "oci+http" } else { "oci" }.into(),
-        })
+        RegistryTarget::parse(value, pool.is_some())?
+            .open(settings, pool)
+            .await
     }
 
     async fn manifest_with_config(

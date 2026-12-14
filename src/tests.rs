@@ -999,11 +999,13 @@ fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_fa
 
 #[test]
 fn plain_receipt_checks_both_native_identities_before_availability() {
-    for (hash_matches, size, status) in [
-        (false, 7, None),
-        (true, 8, None),
-        (true, 7, Some(404)),
-        (true, 7, Some(200)),
+    for (hash_matches, size, ending, status) in [
+        (false, 7, "\n", None),
+        (true, 8, "\n", None),
+        (true, 7, "", None),
+        (true, 7, "\r\n", None),
+        (true, 7, "\n", Some(404)),
+        (true, 7, "\n", Some(200)),
     ] {
         let hash = "00000000000000000000000000000000";
         let path = format!("/nix/store/{hash}-fixture");
@@ -1014,7 +1016,7 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
             digest(b"another")
         };
         let text = format!(
-            "StorePath: {path}\nNarSize: {size}\nNarHash: {native}\nURL: {}\nCompression: none\n",
+            "StorePath: {path}\nNarSize: {size}\nNarHash: {native}\nURL: {}\nCompression: none{ending}",
             nar_key(&layer)
         );
         let local =
@@ -1032,6 +1034,9 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
         match status {
             Some(200) => assert_eq!(result.unwrap().len(), 1),
             Some(_) => assert!(result.unwrap_err().to_string().contains("unavailable")),
+            None if ending != "\n" => {
+                assert!(result.unwrap_err().to_string().contains("native narinfo"))
+            }
             None => assert!(result.unwrap_err().to_string().contains("plain NAR")),
         }
         server.join().unwrap();

@@ -95,12 +95,17 @@ inline bool supportedScheme(std::string_view scheme)
     return scheme == "oci" || scheme == "oci+http";
 }
 
-inline ParsedURL validateURL(const std::string & reference)
+inline void validateURL(const ParsedURL & url)
 {
-    auto url = parseURL(reference);
     if (!supportedScheme(url.scheme) || !url.authority || url.authority->host.empty()
         || url.authority->user || url.authority->password || !url.fragment.empty())
         throw Error("Strata requires oci://registry/repository or explicit oci+http://registry/repository");
+}
+
+inline ParsedURL validateURL(const std::string & reference)
+{
+    auto url = parseURL(reference);
+    validateURL(url);
     return url;
 }
 

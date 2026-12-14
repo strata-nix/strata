@@ -88,13 +88,17 @@ fn config(key: &str, kind: Kind) -> Config {
     }
 }
 
-fn reference(repository: &str, key: &str) -> String {
+fn tag(key: &str) -> String {
     let hash = artifact::digest(key.as_bytes());
-    format!("{repository}:cache-file-{}", &hash[7..])
+    format!("cache-file-{}", &hash[7..])
+}
+
+fn reference(repository: &str, key: &str) -> String {
+    format!("{repository}:{}", tag(key))
 }
 
 pub(crate) async fn put(
-    repository: &str,
+    repository: crate::RegistryTarget<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -110,7 +114,7 @@ pub(crate) async fn put(
         crate::ensure_metadata_length(identity.size)?;
     }
     let descriptor = identity.descriptor(kind.media_type())?;
-    let r = Registry::open(&reference(repository, key), settings, pool).await?;
+    let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     r.upload_blob(file, &descriptor).await?;
     r.publish_metadata(
         ARTIFACT,
@@ -123,7 +127,7 @@ pub(crate) async fn put(
 }
 
 pub(crate) async fn put_bytes(
-    repository: &str,
+    repository: crate::RegistryTarget<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -133,7 +137,7 @@ pub(crate) async fn put_bytes(
     ensure!(kind.is_metadata(), "build logs require streaming upload");
     crate::ensure_metadata_length(bytes.len() as u64)?;
     let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
-    let r = Registry::open(&reference(repository, key), settings, pool).await?;
+    let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     if !r.available(&descriptor).await? {
         r.transport
             .push_blob(&r.reference, bytes, &descriptor.digest)
@@ -160,9 +164,13 @@ async fn checked_object(
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;
-    let payload = &manifest.layers[0];
+    let payload = manifest
+        .layers
+        .into_iter()
+        .next()
+        .expect("validated single layer");
     if kind.is_metadata() {
-        crate::ensure_metadata_size(payload)?;
+        crate::ensure_metadata_size(&payload)?;
     }
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
@@ -175,7 +183,7 @@ async fn checked_object(
         actual == config(key, kind),
         "native cache-file key or kind mismatch"
     );
-    Ok((r, payload.clone()))
+    Ok((r, payload))
 }
 
 pub(crate) async fn get_bytes(

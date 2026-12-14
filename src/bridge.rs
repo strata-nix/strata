@@ -1,4 +1,5 @@
 //! Synchronous CXX entry points. The existing session drives asynchronous work.
+use crate::cache::Publication;
 use crate::{
     CacheReadSession, NarStream, Registry, TransportSettings, cache_get_read, cache_has_read,
     is_missing, metadata, native, recovery, stream_descriptor,
@@ -57,6 +58,8 @@ pub(crate) mod ffi {
     extern "Rust" {
         type CacheReadSession;
         type NarSlot;
+        type Publication;
+        fn begin_publication(session: &CacheReadSession) -> Box<Publication>;
         fn native_session(
             policy: NarRecoverySettings,
             suppress: bool,
@@ -101,7 +104,6 @@ pub(crate) mod ffi {
             settings: &Settings<'_>,
             key: &[u8],
             fd: i32,
-            size: u64,
         ) -> Status;
         #[allow(clippy::too_many_arguments)]
         fn cache_put(
@@ -201,6 +203,10 @@ fn native_session(
         recovery: Arc::new(recovery),
         ..Default::default()
     })
+}
+
+fn begin_publication(session: &CacheReadSession) -> Box<Publication> {
+    Box::new(session.uploads.begin())
 }
 
 pub(super) fn interrupt(session: &CacheReadSession) {
@@ -344,15 +350,10 @@ unsafe fn cache_put_nar(
     settings: &Settings<'_>,
     key: &[u8],
     fd: i32,
-    size: u64,
 ) -> Status {
     call(|| {
         use std::os::fd::BorrowedFd;
         let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
-        ensure!(
-            file.metadata()?.len() == size,
-            "native NAR spool size mismatch"
-        );
         let key = crate::cache::WriteKey::parse(text(key)?)?;
         ensure!(
             matches!(key, crate::cache::WriteKey::Nar(_)),
@@ -361,7 +362,7 @@ unsafe fn cache_put_nar(
         session.run_sync(
             Some(probe),
             session.recovery.scope(crate::cache::cache_put_file(
-                text(repository)?,
+                crate::RegistryTarget::parse(text(repository)?, true)?,
                 &settings.owned(session)?,
                 key,
                 file,
@@ -385,8 +386,7 @@ fn cache_put(
 ) -> Status {
     call(|| {
         let key = text(key)?;
-        let repository = text(repository)?;
-        crate::validate_registry_reference(repository)?;
+        let repository = crate::RegistryTarget::parse(text(repository)?, false)?;
         let key = crate::cache::WriteKey::parse(key)?;
         if key.metadata() {
             let bytes = native::read_metadata_upload(

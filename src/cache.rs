@@ -277,76 +277,66 @@ struct ProofState {
         rustix::process::Uid,
     )>,
     entries: std::collections::VecDeque<(String, Compression, ProofSlot)>,
-    pending: PendingUploads,
+    publications: usize,
+    // Only zstd is writable. Store the encoded hash once as the key.
+    pending: BTreeMap<[u8; 32], (u64, FileIdentity)>,
 }
 
-// Native NAR callbacks only publish zstd. They can finish long before
-// writeNarInfo runs. Keep pending identities separate from reusable reads.
-// Overflow files contain just the two counts and the decoded hash. Their
-// directory belongs to this credential scope, never to a global cache.
-#[derive(Default)]
-struct PendingUploads {
-    memory: BTreeMap<[u8; 32], NarProof>,
-    spill: Option<tempfile::TempDir>,
-}
-
-impl PendingUploads {
-    fn insert(&mut self, proof: NarProof) -> Result<()> {
-        debug_assert_eq!(proof.compression, Compression::Zstd);
-        let hash = proof.encoded.hash;
-        if self.memory.len() < MAX_UPLOAD_PROOFS || self.memory.contains_key(&hash) {
-            self.memory.insert(hash, proof);
-        } else {
-            if self.spill.is_none() {
-                self.spill = Some(tempfile::tempdir()?);
-            }
-            let path = self.spill.as_ref().unwrap().path().join(nix_base32(&hash));
-            let mut bytes = [0; 48];
-            bytes[..32].copy_from_slice(&proof.raw.hash);
-            bytes[32..40].copy_from_slice(&proof.raw.size.to_le_bytes());
-            bytes[40..].copy_from_slice(&proof.encoded.size.to_le_bytes());
-            std::fs::write(path, bytes).context("stage pending NAR identity")?;
-        }
-        Ok(())
-    }
-
-    fn take(&mut self, hash: [u8; 32]) -> Result<Option<NarProof>> {
-        if let Some(proof) = self.memory.remove(&hash) {
-            return Ok(Some(proof));
-        }
-        let Some(dir) = &self.spill else {
-            return Ok(None);
-        };
-        let path = dir.path().join(nix_base32(&hash));
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let mut bytes = [0; 48];
-        file.read_exact(&mut bytes)?;
-        std::fs::remove_file(path)?;
-        Ok(Some(NarProof {
-            raw: FileIdentity {
-                hash: bytes[..32].try_into().unwrap(),
-                size: u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
-            },
-            encoded: FileIdentity {
-                hash,
-                size: u64::from_le_bytes(bytes[40..].try_into().unwrap()),
-            },
-            compression: Compression::Zstd,
-        }))
-    }
-}
+// A fixed number of 80-byte identities (5 MiB plus map overhead), shared
+// across overlapping SDK calls. Beyond this, fall back to checked reads.
+const MAX_PENDING_PROOFS: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct UploadProofs {
     pub(super) pool: ReadPool,
-    state: Mutex<ProofState>,
+    state: Arc<Mutex<ProofState>>,
+}
+
+// SDK graph workers can run on different threads, and a skipped metadata
+// node has no callback. The last native operation releases all its proofs,
+// including on interruption or exception. No filesystem state is involved.
+pub(crate) struct Publication(Arc<Mutex<ProofState>>);
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.publications -= 1;
+        if state.publications == 0 {
+            let pending = std::mem::take(&mut state.pending);
+            drop(state);
+            drop(pending);
+        }
+    }
+}
+
+impl ProofState {
+    fn retain_proof(&mut self, proof: &NarProof) {
+        if self.publications != 0
+            && proof.compression == Compression::Zstd
+            && self.pending.len() < MAX_PENDING_PROOFS
+        {
+            self.pending
+                .entry(proof.encoded.hash)
+                .or_insert_with(|| (proof.encoded.size, proof.raw.clone()));
+        }
+    }
 }
 
 impl UploadProofs {
+    pub(super) fn begin(&self) -> Publication {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publications += 1;
+        Publication(self.state.clone())
+    }
+
+    fn remember(&self, repository: &str, auth: &RegistryAuth, proof: &NarProof) -> Result<()> {
+        let mut state = self.scoped(repository, auth)?;
+        state.retain_proof(proof);
+        Ok(())
+    }
+
     fn scoped(
         &self,
         repository: &str,
@@ -365,7 +355,7 @@ impl UploadProofs {
             })
         {
             state.entries.clear();
-            state.pending = PendingUploads::default();
+            state.pending.clear();
             state.scope = Some((repository.into(), auth.clone(), uid, euid));
         }
         Ok(state)
@@ -379,19 +369,34 @@ impl UploadProofs {
         codec: Compression,
     ) -> Result<ProofSlot> {
         let mut state = self.scoped(repository, auth)?;
-        let pending = if codec == Compression::Zstd
-            && (state.pending.spill.is_some() || !state.pending.memory.is_empty())
+        let existing = state
+            .entries
+            .iter()
+            .position(|(d, c, _)| d == digest && *c == codec)
+            .map(|i| state.entries.remove(i).unwrap());
+        if let Some(entry) = &existing
+            && let Some(proof) = entry.2.get()
         {
-            state.pending.take(sha256(digest)?)?
+            // A reusable proof may predate this operation.
+            state.retain_proof(proof);
+        }
+        let pending = if codec == Compression::Zstd
+            && !state.pending.is_empty()
+            && existing
+                .as_ref()
+                .is_none_or(|entry| entry.2.get().is_none())
+        {
+            let hash = sha256(digest)?;
+            state.pending.get(&hash).map(|(size, raw)| NarProof {
+                encoded: FileIdentity { hash, size: *size },
+                raw: raw.clone(),
+                compression: codec,
+            })
         } else {
             None
         };
         let entries = &mut state.entries;
-        if let Some(i) = entries
-            .iter()
-            .position(|(d, c, _)| d == digest && *c == codec)
-        {
-            let entry = entries.remove(i).unwrap();
+        if let Some(entry) = existing {
             if let Some(proof) = pending {
                 let _ = entry.2.set(proof);
             }
@@ -464,7 +469,7 @@ pub async fn cache_put(
         );
     }
     cache_put_file(
-        repository,
+        RegistryTarget::parse(repository, false)?,
         settings,
         WriteKey::parse(key)?,
         file,
@@ -475,7 +480,7 @@ pub async fn cache_put(
 }
 
 pub(super) async fn cache_put_bytes(
-    repository: &str,
+    repository: RegistryTarget<'_>,
     settings: &TransportSettings,
     key: WriteKey<'_>,
     bytes: Vec<u8>,
@@ -508,7 +513,7 @@ pub(super) async fn cache_put_bytes(
 }
 
 pub(super) async fn cache_put_file(
-    repository: &str,
+    repository: RegistryTarget<'_>,
     settings: &TransportSettings,
     key: WriteKey<'_>,
     mut file: File,
@@ -535,7 +540,8 @@ pub(super) async fn cache_put_file(
         }
         WriteKey::Nar(expected) => expected,
     };
-    let r = Registry::open(repository, settings, uploads.map(|u| &u.pool)).await?;
+    let scope = repository.value;
+    let r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
     let proof = match encoded {
         Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
         None => NarProof::inspect(&mut file, Compression::Zstd)?,
@@ -550,7 +556,7 @@ pub(super) async fn cache_put_file(
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
-        uploads.scoped(repository, &r.auth)?.pending.insert(proof)?;
+        uploads.remember(scope, &r.auth, &proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
@@ -627,7 +633,7 @@ fn signature_update<'a>(
 }
 
 pub(super) async fn update_signatures(
-    repository: &str,
+    repository: RegistryTarget<'_>,
     settings: &TransportSettings,
     hash: &str,
     bytes: Vec<u8>,
@@ -642,7 +648,7 @@ pub(super) async fn update_signatures(
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, mut manifest, data) = narinfo_manifest(repository, settings, hash, pool)
+    let (r, mut manifest, data) = narinfo_manifest(repository.tagged(hash.into())?, settings, pool)
         .await
         .context("cannot read current signing target")?;
     let previous = String::from_utf8(r.config_bytes(&manifest.config, data).await?)?;
@@ -681,7 +687,7 @@ pub(super) async fn update_signatures(
 }
 
 async fn put_narinfo_text(
-    repository: &str,
+    repository: RegistryTarget<'_>,
     settings: &TransportSettings,
     hash: &str,
     text: String,
@@ -694,7 +700,8 @@ async fn put_narinfo_text(
         compression == Compression::Zstd,
         "package OCI writes require zstd; use native nix copy to transcode the input cache"
     );
-    let mut r = Registry::open(repository, settings, uploads.map(|u| &u.pool)).await?;
+    let scope = repository.value;
+    let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
     let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
     if n.size == -1 {
         ensure!(
@@ -712,7 +719,7 @@ async fn put_narinfo_text(
         );
         n.size = size;
     }
-    let proof = publication_proof(&r, repository, &n, compression, uploads).await?;
+    let proof = publication_proof(&r, scope, &n, compression, uploads).await?;
     validate_cache_fields_map(&f, compression, &proof)?;
     let descriptor = proof.descriptor()?;
     ensure!(
@@ -755,6 +762,9 @@ async fn publication_proof(
             r.available(&proof.descriptor()?).await?,
             "native NAR blob must be uploaded before narinfo"
         );
+    } else if let Some(uploads) = uploads {
+        // A warm blob may have no upload callback for any of its paths.
+        uploads.remember(repository, &r.auth, proof)?;
     }
     Ok(proof.clone())
 }
@@ -900,7 +910,12 @@ pub(super) async fn narinfo_text(
     hash: &str,
     pool: Option<&ReadPool>,
 ) -> Result<String> {
-    let (r, m, data) = narinfo_manifest(repository, settings, hash, pool).await?;
+    let (r, m, data) = narinfo_manifest(
+        RegistryTarget::parse(&format!("{repository}:{hash}"), pool.is_some())?,
+        settings,
+        pool,
+    )
+    .await?;
     checked_narinfo(&r, &m, data, hash, pool.is_some()).await
 }
 
@@ -958,13 +973,12 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
     )
 }
 
-pub(super) async fn narinfo_manifest(
-    repository: &str,
+async fn narinfo_manifest(
+    target: RegistryTarget<'_>,
     settings: &TransportSettings,
-    hash: &str,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, OciImageManifest, Option<String>)> {
-    let r = Registry::open(&format!("{repository}:{hash}"), settings, pool).await?;
+    let r = target.open(settings, pool).await?;
     let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
     Ok((r, m, data))
 }
@@ -1145,7 +1159,7 @@ impl Registry {
         );
         let (manifest, digest, data) = self.manifest_at(&reference, CACHE, &[NARINFO]).await?;
         let text = String::from_utf8(self.config_bytes(&manifest.config, data).await?)?;
-        let f = fields(&text)?;
+        let f = narinfo_syntax::validate(&text)?;
         expected.check(&path, &f)?;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
         let layer = &manifest.layers[0];
@@ -1343,7 +1357,11 @@ fn stage_entries(
                         compression == Compression::Zstd,
                         "native export must be zstd"
                     );
-                    let proof = verify_zstd(&mut input, std::io::sink())?;
+                    // Only the completed SDK export in our own directory
+                    // has already parsed this NAR. Keep both byte identities.
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(stat.nlink() == 1, "native export has shared backing");
+                    let proof = NarProof::inspect_compressed(&mut input, compression)?;
                     Snapshot {
                         path: None,
                         descriptor: proof.descriptor()?,
@@ -1405,6 +1423,13 @@ impl ImportEntry {
     }
 }
 
+fn private_directory() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
 fn file_cache_url(path: &Path) -> Result<url::Url> {
     let mut url = url::Url::from_file_path(std::path::absolute(path)?)
         .map_err(|_| anyhow::anyhow!("invalid native file-cache path"))?;
@@ -1418,8 +1443,9 @@ pub async fn publish_native_export(
     settings: &TransportSettings,
     paths: &[String],
 ) -> Result<Vec<String>> {
-    validate_cache_destination(repository)?;
-    let directory = tempfile::tempdir()?;
+    let repository = RegistryTarget::cache(repository)?;
+    let directory = private_directory()?;
+    let files = cache_files::CacheFiles::new(directory.path())?;
     let url = file_cache_url(directory.path())?;
     let status = std::process::Command::new("nix")
         .args([
@@ -1433,7 +1459,7 @@ pub async fn publish_native_export(
         .args(paths)
         .status()?;
     ensure!(status.success(), "native closure copy failed");
-    publish_directory(repository, settings, directory.path(), true).await
+    publish_directory(repository, settings, files, true).await
 }
 
 pub async fn publish_cache(
@@ -1441,20 +1467,25 @@ pub async fn publish_cache(
     settings: &TransportSettings,
     directory: &Path,
 ) -> Result<Vec<String>> {
-    validate_cache_destination(repository)?;
-    publish_directory(repository, settings, directory, false).await
+    let repository = RegistryTarget::cache(repository)?;
+    publish_directory(
+        repository,
+        settings,
+        cache_files::CacheFiles::new(directory)?,
+        false,
+    )
+    .await
 }
 
 async fn publish_directory(
-    repository: &str,
+    repository: RegistryTarget<'_>,
     settings: &TransportSettings,
-    directory: &Path,
+    files: cache_files::CacheFiles,
     private_export: bool,
 ) -> Result<Vec<String>> {
-    let files = cache_files::CacheFiles::new(directory)?;
     // Close completed snapshots during preflight. Large closures must not
     // require an open file descriptor per path.
-    let staging = tempfile::tempdir()?;
+    let staging = private_directory()?;
     let mut metadata = tempfile::tempfile_in(staging.path())?;
     let mut budget = StagingBudget::new(&metadata)?;
     let mut entries = stage_entries(
@@ -1504,7 +1535,7 @@ async fn publish_directory(
     drop(dependents);
     drop(remaining);
     let mut published = vec![];
-    let mut r = Registry::open(repository, settings, None).await?;
+    let mut r = repository.open(settings, None).await?;
     for basename in order {
         let hash = &basename[..32]; // validated during preflight
         let entry = entries.remove(&basename).unwrap();
@@ -1574,6 +1605,7 @@ pub(super) fn snapshot_import(
     compression: Compression,
     output: &mut File,
 ) -> Result<(NarProof, NarProof)> {
+    input.rewind()?;
     let mut budget = StagingBudget::new(output)?;
     snapshot_import_bounded(
         input,
@@ -1585,13 +1617,18 @@ pub(super) fn snapshot_import(
     )
 }
 
+// validate consumes through decoded EOF, including its own read-ahead.
+// Hash exactly that stream without a second decoder EOF probe.
+fn validated_identity(input: &mut dyn Read) -> Result<FileIdentity> {
+    let mut writer = oci_transport::IdentityWriter::new(std::io::sink());
+    nar::validate(&mut nar::Tee(input, &mut writer))?;
+    Ok(writer.finish().1)
+}
+
 fn verify_zstd(input: &mut File, output: impl Write) -> Result<NarProof> {
     let mut writer = oci_transport::IdentityWriter::new(output);
     let mut encoded = nar::Tee(input, &mut writer);
-    let raw = oci_transport::inspect_identity(
-        &mut streaming::decoder(&mut encoded, Compression::Zstd)?,
-        nar::validate,
-    )?;
+    let raw = validated_identity(&mut streaming::decoder(&mut encoded, Compression::Zstd)?)?;
     std::io::copy(&mut encoded, &mut std::io::sink())?;
     Ok(NarProof {
         encoded: writer.finish().1,
@@ -1605,16 +1642,14 @@ fn snapshot_import_bounded(
     compression: Compression,
     output: StagingWriter<'_>,
 ) -> Result<(NarProof, NarProof)> {
-    input.rewind()?;
     if compression == Compression::Zstd {
         let proof = verify_zstd(input, output)?;
         return Ok((proof.clone(), proof));
     }
     let writer = oci_transport::IdentityWriter::new(output);
     let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
-    let mut transcode = |reader: &mut dyn Read| {
-        oci_transport::inspect_identity(&mut nar::Tee(reader, &mut encoder), nar::validate)
-    };
+    let mut transcode =
+        |reader: &mut dyn Read| validated_identity(&mut nar::Tee(reader, &mut encoder));
     let (encoded, raw) = if compression == Compression::None {
         let raw = transcode(input)?;
         (raw.clone(), raw)
@@ -1658,29 +1693,121 @@ mod tempfile_followup_tests {
                 compression: Compression::Zstd,
             }
         };
-        for n in 0..MAX_UPLOAD_PROOFS * 2 {
-            uploads
-                .scoped("one", &auth)
-                .unwrap()
-                .pending
-                .insert(proof(n))
-                .unwrap();
-        }
-        let path = {
-            let state = uploads.scoped("one", &auth).unwrap();
-            assert_eq!(state.pending.memory.len(), MAX_UPLOAD_PROOFS);
-            state.pending.spill.as_ref().unwrap().path().to_owned()
-        };
-        for n in 0..MAX_UPLOAD_PROOFS * 2 {
+        let first = uploads.begin();
+        let second = uploads.begin();
+        std::thread::scope(|threads| {
+            for lane in 0..4 {
+                let uploads = &uploads;
+                let auth = &auth;
+                threads.spawn(move || {
+                    for n in (lane..MAX_UPLOAD_PROOFS * 2).step_by(4) {
+                        uploads.remember("one", auth, &proof(n)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            uploads.state.lock().unwrap().pending.len(),
+            MAX_UPLOAD_PROOFS * 2
+        );
+        drop(first);
+        // The first shared payload is needed again after reusable eviction.
+        for n in (0..MAX_UPLOAD_PROOFS * 2).chain([0]) {
             let expected = proof(n);
             let slot = uploads
                 .slot("one", &auth, &expected.encoded.digest(), Compression::Zstd)
                 .unwrap();
             assert_eq!(slot.get(), Some(&expected));
         }
-        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
-        drop(uploads);
-        assert!(!path.exists());
+        drop(second);
+        assert!(uploads.state.lock().unwrap().pending.is_empty());
+        let abandoned = uploads.begin();
+        uploads.remember("one", &auth, &proof(999)).unwrap();
+        drop(abandoned);
+        assert!(
+            uploads
+                .slot(
+                    "one",
+                    &auth,
+                    &proof(999).encoded.digest(),
+                    Compression::Zstd
+                )
+                .unwrap()
+                .get()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn capped_proofs_fall_back_to_one_checked_read_then_availability() {
+        let uploads = UploadProofs::default();
+        let operation = uploads.begin();
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let descriptor =
+            artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, encoded.clone()),
+            ("HEAD", 200, encoded),
+        ]);
+        let mut id = oci_transport::reader_identity(&mut b"nar".as_slice()).unwrap();
+        for n in 0..=MAX_PENDING_PROOFS {
+            id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            uploads
+                .remember(
+                    &repo,
+                    &RegistryAuth::Anonymous,
+                    &NarProof {
+                        raw: id.clone(),
+                        encoded: id.clone(),
+                        compression: Compression::Zstd,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            uploads.state.lock().unwrap().pending.len(),
+            MAX_PENDING_PROOFS
+        );
+        runtime().unwrap().block_on(async {
+            let r = Registry::open(&repo, &Default::default(), Some(&uploads.pool))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let proof =
+                    publication_proof(&r, &repo, &descriptor, Compression::Zstd, Some(&uploads))
+                        .await
+                        .unwrap();
+                assert_eq!(proof.raw.digest(), digest(&raw));
+            }
+        });
+        server.join().unwrap();
+        drop(operation);
+        assert!(uploads.state.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn interruption_drops_the_native_operation_and_its_pending_proofs() {
+        let session = CacheReadSession::default();
+        let result: Result<()> = session.run_sync(None, async {
+            let _operation = session.uploads.begin();
+            let raw = oci_transport::reader_identity(&mut b"fixture".as_slice())?;
+            session.uploads.remember(
+                "repo",
+                &RegistryAuth::Anonymous,
+                &NarProof {
+                    encoded: raw.clone(),
+                    raw,
+                    compression: Compression::Zstd,
+                },
+            )?;
+            crate::bridge::interrupt(&session);
+            std::future::pending().await
+        });
+        assert!(result.unwrap_err().to_string().contains("interrupted"));
+        let state = session.uploads.state.lock().unwrap();
+        assert_eq!(state.publications, 0);
+        assert!(state.pending.is_empty());
     }
 
     #[test]
@@ -1752,7 +1879,7 @@ mod tempfile_followup_tests {
         let descriptor =
             artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
         let (repo, server) = crate::tests::registry_responses(vec![
-            ("GET", 503, vec![]),
+            ("GET", 503, vec![b'x'; 9000]),
             ("GET", 200, encoded.clone()),
             ("HEAD", 503, vec![]),
             ("HEAD", 200, encoded),
@@ -1844,7 +1971,7 @@ mod tempfile_followup_tests {
         let error = runtime()
             .unwrap()
             .block_on(update_signatures(
-                &repository,
+                RegistryTarget::parse(&repository, false).unwrap(),
                 &Default::default(),
                 hash,
                 text.into_bytes(),
@@ -2024,15 +2151,22 @@ mod staging_tests {
 
     #[test]
     fn private_zstd_export_stages_metadata_only() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_directory().unwrap();
+        assert_eq!(
+            dir.path().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
         let raw = nar::regular_file();
         let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
         std::fs::write(dir.path().join("nar.zst"), &encoded).unwrap();
         let hash = "a".repeat(32);
         let text = format!(
-            "StorePath: /nix/store/{hash}-item\nURL: nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
+            "StorePath: /nix/store/{hash}-item\nURL: nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {}\nFileHash: {}\nFileSize: {}\n",
             digest(&raw),
-            raw.len()
+            raw.len(),
+            digest(&encoded),
+            encoded.len()
         );
         std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
         let files = cache_files::CacheFiles::new(dir.path()).unwrap();
@@ -2044,6 +2178,7 @@ mod staging_tests {
             .unwrap()
             .1;
         assert!(entry.snapshot.path.is_none());
+        assert_eq!(entry.snapshot.original.raw.digest(), digest(&raw));
         assert_eq!(entry.snapshot.descriptor.digest, digest(&encoded));
         assert_eq!(budget.used, metadata.metadata().unwrap().len());
     }

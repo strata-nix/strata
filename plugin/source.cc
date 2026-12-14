@@ -30,10 +30,9 @@ struct OCIInputScheme final : InputScheme {
             return {};
         auto base = url;
         base.query.clear();
-        auto serialized = base.to_string();
-        validateURL(serialized);
+        validateURL(base);
         Input input;
-        input.attrs = {{"type", "oci"}, {"url", serialized}};
+        input.attrs = {{"type", "oci"}, {"url", base.to_string()}};
         for (const auto & [key, value] : url.query) {
             if (key == "narHash" || key == "rev")
                 input.attrs[key] = value;
@@ -108,7 +107,7 @@ struct OCIInputScheme final : InputScheme {
         };
         // lookupStorePath and addToStoreFromDump both root their results.
         const auto expected = original.getNarHash();
-        auto finish = [&](const StorePath & path) {
+        auto finish = [&](const StorePath & path, bool cached) {
             auto accessor = store.requireStoreObjectAccessor(path);
             auto hash = store.queryPathInfo(path)->narHash;
             auto narHash = hash.to_string(HashFormat::SRI, true);
@@ -117,10 +116,12 @@ struct OCIInputScheme final : InputScheme {
                 Input::checkLocks(original, input);
             input.cachedFingerprint.reset();
             accessor->fingerprint = input.getFingerprint(store);
-            settings.getCache()->upsert(
-                makeSourcePathToHashCacheKey(
-                    *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
-                {{"hash", narHash}});
+            auto key = makeSourcePathToHashCacheKey(
+                *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root);
+            auto cache = settings.getCache();
+            auto mapping = cached ? cache->lookup(key) : std::nullopt;
+            if (!mapping || maybeGetStrAttr(*mapping, "hash") != narHash)
+                cache->upsert(key, {{"hash", narHash}});
             // A final input must preserve every shared lock attribute.
             // Keep the digest fingerprint computed above for the accessor.
             if (original.isFinal())
@@ -129,7 +130,7 @@ struct OCIInputScheme final : InputScheme {
         };
         if (pinned(reference))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath);
+                return finish(cached->storePath, true);
 
         // Take ownership of the transport's fully verified, private NAR spool.
         // Native Nix owns decoding, content addressing and the store object lifetime.
@@ -168,7 +169,7 @@ struct OCIInputScheme final : InputScheme {
         // a miss the same verified manifest drives the body transfer.
         if (reference != getStrAttr(original.attrs, "url"))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath);
+                return finish(cached->storePath, true);
         int32_t rawFd = -1;
         auto status = strata::fetch_source(**session, probe, std::move(result.source), rawFd);
         AutoCloseFD fd(rawFd);
@@ -200,7 +201,7 @@ struct OCIInputScheme final : InputScheme {
             throw SysError("rewinding OCI source spool");
         FdSource source(fd.get());
         auto storePath = store.addToStoreFromDump(source, "source");
-        auto output = finish(storePath);
+        auto output = finish(storePath, false);
         auto attrs = output.second.attrs;
         attrs["url"] = reference;
         settings.getCache()->upsert(cacheKey(reference), store, std::move(attrs), storePath);

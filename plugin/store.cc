@@ -162,6 +162,43 @@ struct OCIStore final : virtual BinaryCacheStore {
             diskCache->upsertRealisation(config->getReference().render(/*withParams=*/false), info);
     }
 
+    // Graph workers do not inherit thread locals. Keep the proof scope
+    // alive until the SDK joins them, including when it unwinds.
+    void addMultipleToStore(PathsSource && paths, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override
+    {
+        auto operation = strata::begin_publication(*readSession);
+        BinaryCacheStore::addMultipleToStore(std::move(paths), act, repair, checkSigs);
+    }
+
+    using BinaryCacheStore::addToStore;
+    void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override
+    {
+        auto operation = strata::begin_publication(*readSession);
+        BinaryCacheStore::addToStore(info, source, repair, checkSigs);
+    }
+
+    StorePath addToStore(std::string_view name, const SourcePath & path, ContentAddressMethod method,
+        HashAlgorithm algo, const StorePathSet & refs, PathFilter & filter, RepairFlag repair) override
+    {
+        auto operation = strata::begin_publication(*readSession);
+        return BinaryCacheStore::addToStore(name, path, method, algo, refs, filter, repair);
+    }
+
+    StorePath addToStoreFromDump(Source & dump, std::string_view name, FileSerialisationMethod format,
+        ContentAddressMethod method, HashAlgorithm algo, const StorePathSet & refs, RepairFlag repair
+#ifdef STRATA_DETERMINATE
+        , std::shared_ptr<const Provenance> provenance
+#endif
+    ) override
+    {
+        auto operation = strata::begin_publication(*readSession);
+        return BinaryCacheStore::addToStoreFromDump(dump, name, format, method, algo, refs, repair
+#ifdef STRATA_DETERMINATE
+            , std::move(provenance)
+#endif
+        );
+    }
+
     // Both pinned SDKs synchronously call writeNarInfo from addSignatures.
     // Leave signing, serialization and cache update ordering in Nix.
     struct SignatureUpdate {
@@ -197,9 +234,11 @@ struct OCIStore final : virtual BinaryCacheStore {
         bool spool = path.starts_with("nar/") && file && typeid(source) == typeid(FdSource)
             && file->isSeekable && file->read == 0 && fstat(file->fd, &st) == 0
             && S_ISREG(st.st_mode) && st.st_nlink == 0 && lseek(file->fd, 0, SEEK_CUR) == 0;
+        if (spool && (st.st_size < 0 || static_cast<uint64_t>(st.st_size) != sizeHint))
+            throw Error("native NAR spool size mismatch");
         auto result = spool
             ? strata::cache_put_nar(*readSession, probe, bridgeBytes(config->repositoryURL),
-                transport.value, bridgeBytes(path), file->fd, sizeHint)
+                transport.value, bridgeBytes(path), file->fd)
             : strata::cache_put(*readSession, probe, bridgeBytes(config->repositoryURL),
                 transport.value, bridgeBytes(path), upload, sizeHint,
                 signing && signing->store == this && signing->key == path);
@@ -378,14 +417,19 @@ struct OCIStore final : virtual BinaryCacheStore {
         auto & sink = destination;
 #endif
 
-        // Both copyNAR and restorePath parse exactly one NAR. Hold the last
-        // nonempty read *of that NAR*, even if more decoded data follows.
+        // Both copyNAR and restorePath parse exactly one NAR. Hold at most
+        // the final eight bytes of the parser's last nonempty read.
         // Neither EOF on the destination nor a fresh NarSize lookup is a fence.
         std::string pending;
         LambdaSink defer([&](std::string_view data) {
             if (!data.empty()) {
                 if (!pending.empty())
                     sink(pending);
+                constexpr size_t tail = 8;
+                if (data.size() > tail) {
+                    sink(data.substr(0, data.size() - tail));
+                    data.remove_prefix(data.size() - tail);
+                }
                 pending.assign(data);
             }
         });

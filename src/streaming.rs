@@ -123,6 +123,11 @@ impl NarProof {
             return Self::inspect_with_encoded(file, compression, encoded);
         }
         file.rewind()?;
+        Self::inspect_compressed(file, compression)
+    }
+
+    // The caller supplies a newly opened or rewound compressed file.
+    pub(crate) fn inspect_compressed(file: &mut File, compression: Compression) -> Result<Self> {
         let mut raw = None;
         let encoded = oci_transport::inspect_identity(&mut Reader(&mut *file), |input| {
             raw = Some(reader_identity(&mut decoder(input, compression)?)?);
