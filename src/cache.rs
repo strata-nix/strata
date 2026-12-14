@@ -849,7 +849,6 @@ async fn inspect_remote_proof(
         Ok(raw)
     })
     .await?;
-    check_encoded_size(descriptor, size)?;
     Ok(NarProof {
         encoded: FileIdentity { hash, size },
         raw,
