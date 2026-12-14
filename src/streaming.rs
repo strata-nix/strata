@@ -18,7 +18,10 @@ pub(crate) fn decoded_reader(
     file.seek(SeekFrom::Start(0))?;
     decoder(file, compression)
 }
-fn decoder(input: &mut dyn Read, compression: Compression) -> Result<Box<dyn Read + '_>> {
+pub(crate) fn decoder(
+    input: &mut dyn Read,
+    compression: Compression,
+) -> Result<Box<dyn Read + '_>> {
     Ok(match compression {
         Compression::None => Box::new(input),
         Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),

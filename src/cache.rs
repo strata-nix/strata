@@ -404,66 +404,45 @@ async fn inspect_remote_proof(
     descriptor: &OciDescriptor,
     compression: Compression,
 ) -> Result<NarProof> {
-    recovery::read(|| async {
-        let (reader, writer) = tokio::io::duplex(256 * 1024);
-        let reader = source::SourceReader::new(reader);
-        let checked =
-            tokio::task::spawn_blocking(move || inspect_proof_reader(reader, compression));
+    let (reader, writer) = tokio::io::duplex(256 * 1024);
+    let mut reader = source::SourceReader::new(reader);
+    let checked = tokio::task::spawn_blocking(move || {
+        let raw =
+            oci_transport::reader_identity(&mut streaming::decoder(&mut reader, compression)?)?;
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        Ok::<_, anyhow::Error>(raw)
+    });
+    r.transport
+        .store_auth_if_needed(&r.reference, &r.auth)
+        .await;
+    let policy = recovery::policy();
+    let staged =
         r.transport
-            .store_auth_if_needed(&r.reference, &r.auth)
-            .await;
-        let staged = r.transport.stage_blob(
-            &r.reference,
-            descriptor,
-            writer,
-            oci_client::client::BlobRecovery {
-                max_attempts: 1,
-                replay_without_ranges: false,
-                retry_timeouts: false,
-            },
-            |_| std::future::ready(()),
-        );
-        let (staged, checked) = tokio::join!(staged, checked);
-        staged?;
-        checked.context("proof decoder worker failed")?
-    })
-    .await
-}
-
-fn inspect_proof_reader(reader: impl Read, compression: Compression) -> Result<NarProof> {
-    struct Checked<R> {
-        reader: R,
-        identity: oci_transport::IdentityWriter<std::io::Sink>,
-    }
-    impl<R: Read> Read for Checked<R> {
-        fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.reader.read(data)?;
-            self.identity.write_all(&data[..n])?;
-            Ok(n)
-        }
-    }
-    let mut checked = Checked {
-        reader,
-        identity: oci_transport::IdentityWriter::new(std::io::sink()),
-    };
-    let raw = match compression {
-        Compression::None => oci_transport::reader_identity(&mut checked)?,
-        Compression::Zstd => {
-            let mut decoder = zstd::stream::read::Decoder::new(&mut checked)?;
-            oci_transport::reader_identity(&mut decoder)?
-        }
-        Compression::Xz => {
-            let mut decoder = xz2::read::XzDecoder::new_multi_decoder(&mut checked);
-            oci_transport::reader_identity(&mut decoder)?
-        }
-    };
-    std::io::copy(&mut checked, &mut std::io::sink())?;
+            .stage_blob(&r.reference, descriptor, writer, policy.policy(), |retry| {
+                tokio::time::sleep(policy.delay(retry))
+            });
+    let (staged, checked) = tokio::join!(staged, checked);
     Ok(NarProof {
-        encoded: checked.identity.finish().1,
-        raw,
+        encoded: verified_identity(descriptor, staged?)?,
+        raw: checked.context("proof decoder worker failed")??,
         compression,
     })
 }
+
+// Only use after the client has authenticated the entire encoded stream.
+pub(super) fn verified_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
+    artifact::validate_descriptor(descriptor, true)?;
+    ensure!(
+        descriptor.size == -1 || descriptor.size as u64 == size,
+        "encoded size mismatch"
+    );
+    let mut hash = [0; 32];
+    for (i, slot) in hash.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
+    }
+    Ok(FileIdentity { hash, size })
+}
+
 pub async fn cache_has(repository: &str, settings: &TransportSettings, key: &str) -> Result<bool> {
     cache_has_read(repository, settings, key, None).await
 }
@@ -642,17 +621,10 @@ pub(super) fn validate_cache_descriptor(
         );
     }
     if let Some(value) = f.get("FileHash") {
-        let mut hashbytes = [0; 32];
-        for (i, slot) in hashbytes.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
-        }
         ensure!(
             hash_matches(
                 value,
-                &FileIdentity {
-                    hash: hashbytes,
-                    size: descriptor.size as u64
-                }
+                &verified_identity(descriptor, descriptor.size as u64)?
             ),
             "cache FileHash descriptor mismatch"
         );
@@ -867,13 +839,28 @@ mod tempfile_followup_tests {
                     output
                 }
             };
-            let proof = inspect_proof_reader(encoded.as_slice(), compression).unwrap();
-            assert_eq!(proof.encoded.digest(), artifact::digest(&encoded));
-            assert_eq!(proof.encoded.size, encoded.len() as u64);
-            assert_eq!(proof.raw.digest(), artifact::digest(raw));
-            assert_eq!(proof.raw.size, raw.len() as u64);
+            let mut input = encoded.as_slice();
+            let decoded = oci_transport::reader_identity(
+                &mut streaming::decoder(&mut input, compression).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded.digest(), artifact::digest(raw));
+            assert_eq!(decoded.size, raw.len() as u64);
+            let mut descriptor =
+                artifact::config_descriptor(compression.media_type(), &encoded).unwrap();
+            let size = encoded.len() as u64;
+            assert!(verified_identity(&descriptor, size + 1).is_err());
+            descriptor.size = -1;
+            let identity = verified_identity(&descriptor, size).unwrap();
+            assert_eq!(identity.digest(), artifact::digest(&encoded));
+            assert_eq!(identity.size, size);
         }
-        assert!(inspect_proof_reader(&b"bad xz"[..], Compression::Xz).is_err());
+        assert!(
+            oci_transport::reader_identity(
+                &mut streaming::decoder(&mut &b"bad xz"[..], Compression::Xz).unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]

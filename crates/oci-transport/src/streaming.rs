@@ -3,12 +3,14 @@
 pub(crate) struct ExpectedSizeWriter<W> {
     inner: W,
     remaining: Option<u64>,
+    pub(crate) written: u64,
 }
 impl<W> ExpectedSizeWriter<W> {
     pub(crate) fn new(inner: W, size: Option<u64>) -> Self {
         Self {
             inner,
             remaining: size,
+            written: 0,
         }
     }
     /// Check only after the client has verified the digest at transfer EOF.
@@ -36,6 +38,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ExpectedSizeWri
         }
         match std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes) {
             std::task::Poll::Ready(Ok(count)) => {
+                self.written += count as u64;
                 if let Some(remaining) = &mut self.remaining {
                     *remaining -= count as u64;
                 }

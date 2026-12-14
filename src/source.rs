@@ -32,9 +32,9 @@ impl PreparedSource {
         let (mut file, encoded, identity) = match compression {
             Compression::None => {
                 let mut writer = writer;
-                let identity = oci_transport::copy_identity(raw, &mut writer)?;
+                std::io::copy(raw, &mut writer)?;
                 let (file, encoded) = writer.finish();
-                (file, encoded, identity)
+                (file, encoded.clone(), encoded)
             }
             Compression::Zstd => {
                 let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
@@ -115,12 +115,26 @@ pub async fn source_get_with_identity(
     let config: serde_json::Value =
         serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
     let compression = Compression::from_media_type(&m.layers[0].media_type)?;
+    let policy = recovery::policy();
+    let layer = &m.layers[0];
+    let raw_layer = async {
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let size = r
+            .transport
+            .pull_verified(&r.reference, layer, &mut file, policy.policy(), |retry| {
+                tokio::time::sleep(policy.delay(retry))
+            })
+            .await?;
+        let mut file = file.into_std().await;
+        file.rewind()?;
+        Ok::<_, anyhow::Error>((file, verified_identity(layer, size)?))
+    };
     if m.config.media_type == SOURCE_CONFIG {
         ensure!(
             compression == Compression::None && config == serde_json::json!({"version":1}),
             "unsupported legacy source config"
         );
-        return Ok((r.blob(&m.layers[0]).await?, id, None));
+        return Ok((raw_layer.await?.0, id, None));
     }
     ensure!(
         config.get("version").and_then(|v| v.as_u64()) == Some(2),
@@ -136,34 +150,21 @@ pub async fn source_get_with_identity(
         "missing source narHash"
     );
     let (raw, identity) = if compression == Compression::None {
-        let mut encoded = r.blob(&m.layers[0]).await?;
-        let identity = interrupt::identity(&mut encoded)?;
-        (encoded, identity)
+        raw_layer.await?
     } else {
-        recovery::read(|| async {
-            let (reader, writer) = tokio::io::duplex(256 * 1024);
-            let mut reader = SourceReader::new(reader);
-            let decoded = tokio::task::spawn_blocking(move || {
-                crate::streaming::decode_source_reader(&mut reader, compression, expected_size)
-            });
-            let staged = r.transport.stage_blob(
-                &r.reference,
-                &m.layers[0],
-                writer,
-                oci_client::client::BlobRecovery {
-                    max_attempts: 1,
-                    replay_without_ranges: false,
-                    retry_timeouts: false,
-                },
-                |_| std::future::ready(()),
-            );
-            let (staged, decoded) = tokio::join!(staged, decoded);
-            staged?;
-            // Returning the private raw backing requires both decoder EOF and
-            // the producer's size, digest and transfer completion checks.
-            decoded.context("source decoder worker failed")?
-        })
-        .await?
+        let (reader, writer) = tokio::io::duplex(256 * 1024);
+        let mut reader = SourceReader::new(reader);
+        let decoded = tokio::task::spawn_blocking(move || {
+            crate::streaming::decode_source_reader(&mut reader, compression, expected_size)
+        });
+        let staged =
+            r.transport
+                .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
+                    tokio::time::sleep(policy.delay(retry))
+                });
+        let (staged, decoded) = tokio::join!(staged, decoded);
+        staged?;
+        decoded.context("source decoder worker failed")??
     };
     ensure!(
         config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
@@ -251,5 +252,86 @@ mod tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn source_layer_resumes_in_one_decoder_with_one_budget() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        thread,
+    };
+    for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
+        let raw = b"verified source fixture";
+        let mut source = PreparedSource::from_reader(&mut raw.as_slice(), compression).unwrap();
+        let mut bytes = Vec::new();
+        source.file.read_to_end(&mut bytes).unwrap();
+        let config = serde_json::to_vec(
+            &serde_json::json!({"version":2, "narHash":source.nar_hash(),"narSize":raw.len()}),
+        )
+        .unwrap();
+        let layer = source.proof.descriptor().unwrap();
+        let (manifest, _) = artifact::encode_manifest(
+            SOURCE,
+            artifact::config_descriptor(SOURCE_CONFIG_V2, &config).unwrap(),
+            layer.clone(),
+            &config,
+        )
+        .unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("oci+http://{}/src:tag", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            let n = bytes.len();
+            let cut = n / 2;
+            for step in 0..4 {
+                let (mut socket, _) = server.accept().unwrap();
+                let headers = BufReader::new(&socket)
+                    .lines()
+                    .map(|line| line.unwrap())
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                if step < 2 {
+                    assert_eq!(headers[0], "GET /v2/src/manifests/tag HTTP/1.1");
+                } else {
+                    assert_eq!(
+                        headers[0],
+                        format!("GET /v2/src/blobs/{} HTTP/1.1", layer.digest)
+                    );
+                }
+                match step {
+                    0 => write!(socket,"HTTP/1.1 503 Busy\r\nRetry-After: invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                    1 => {
+                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",manifest.len()).unwrap();
+                        socket.write_all(&manifest).unwrap();
+                    }
+                    2 => {
+                        write!(socket,"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n").unwrap();
+                        socket.write_all(&bytes[..cut]).unwrap();
+                    }
+                    _ => {
+                        assert!(headers.iter().any(|h| h.eq_ignore_ascii_case(&format!("range: bytes={cut}-"))));
+                        write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {cut}-{}/{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",n-1,n-cut).unwrap();
+                        socket.write_all(&bytes[cut..]).unwrap();
+                    }
+                }
+            }
+        });
+        let recovery = recovery::Recovery::new(
+            transport::NarRecoverySettings {
+                attempts: 2,
+                ..Default::default()
+            },
+            false,
+        );
+        let (mut file, _) = runtime()
+            .unwrap()
+            .block_on(recovery.run(source_get(&url, &Default::default())))
+            .unwrap();
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!(got, raw);
+        worker.join().unwrap();
     }
 }

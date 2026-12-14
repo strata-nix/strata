@@ -423,7 +423,7 @@ pub(super) fn nar_open(
                     r.transport.stage_blob(
                         &r.reference, &d, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
-                    ).await
+                    ).await.map(|_| ())
                 }) => result,
             }
         })?;

@@ -147,6 +147,37 @@ impl Transport {
         Ok(file)
     }
 
+    /// Return the byte count only after verifying the descriptor and any response digest.
+    pub async fn pull_verified<W: tokio::io::AsyncWrite + Unpin, Wait, Waiting>(
+        &self,
+        reference: &Reference,
+        d: &OciDescriptor,
+        writer: W,
+        recovery: oci_client::client::BlobRecovery,
+        wait_before_retry: Wait,
+    ) -> Result<u64>
+    where
+        Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
+        Waiting: std::future::Future<Output = ()>,
+    {
+        // Only a native Nix32 key without FileSize can carry the -1 sentinel.
+        crate::validate_descriptor(d, true)?;
+        let size = u64::try_from(d.size).ok();
+        let mut output = streaming::ExpectedSizeWriter::new(writer, size);
+        self.client
+            .pull_blob_with_recovery(
+                reference,
+                &d.digest,
+                size,
+                &mut output,
+                recovery,
+                wait_before_retry,
+            )
+            .await?;
+        ensure!(output.matches_declared_size(), "blob identity mismatch");
+        Ok(output.written)
+    }
+
     /// The native reader must keep the NAR incomplete until this returns Ok.
     /// Dropping the consumer also cancels a stalled pull, including a wait for EOF.
     pub async fn stage_blob<Wait, Waiting>(
@@ -156,7 +187,7 @@ impl Transport {
         pipe: tokio::io::DuplexStream,
         recovery: oci_client::client::BlobRecovery,
         wait_before_retry: Wait,
-    ) -> Result<()>
+    ) -> Result<u64>
     where
         Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
         Waiting: std::future::Future<Output = ()>,
@@ -165,24 +196,7 @@ impl Transport {
         use tokio::io::AsyncReadExt;
 
         let (mut cancel, writer) = tokio::io::split(pipe);
-        let pull = async {
-            // Only a native Nix32 key without FileSize can carry the -1 sentinel.
-            crate::validate_descriptor(d, true)?;
-            let size = u64::try_from(d.size).ok();
-            let mut output = streaming::ExpectedSizeWriter::new(writer, size);
-            self.client
-                .pull_blob_with_recovery(
-                    reference,
-                    &d.digest,
-                    size,
-                    &mut output,
-                    recovery,
-                    wait_before_retry,
-                )
-                .await?;
-            ensure!(output.matches_declared_size(), "blob identity mismatch");
-            Ok(())
-        };
+        let pull = self.pull_verified(reference, d, writer, recovery, wait_before_retry);
         // Only the producer writes. EOF in the reverse direction means the sink quit.
         let mut byte = [0];
         match select(std::pin::pin!(pull), std::pin::pin!(cancel.read(&mut byte))).await {

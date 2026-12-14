@@ -14,6 +14,10 @@ tokio::task_local! {
     static POLICY: NarRecoverySettings;
 }
 
+pub(crate) fn policy() -> NarRecoverySettings {
+    POLICY.try_with(|p| *p).unwrap_or_default()
+}
+
 // Absence, retryability and disabling a substituter are separate decisions.
 // A final denial is a transfer failure even though replay cannot fix it.
 fn suppresses(error: &anyhow::Error) -> bool {
