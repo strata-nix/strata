@@ -52,7 +52,7 @@ mod native;
 mod source;
 pub use cache::*;
 pub use native::*;
-pub use source::{PreparedSource, source_get, source_get_with_identity};
+pub use source::{PreparedSource, source_get, source_get_checked, source_get_with_identity};
 
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()

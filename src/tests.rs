@@ -661,6 +661,16 @@ fn registry_source_codec_roundtrips_and_legacy_raw() {
     let path = std::env::var("STRATA_TEST_NAR").unwrap();
     let expected = file_identity(&mut File::open(&path).unwrap()).unwrap();
     let rt = runtime().unwrap();
+    let check_hash = |reference: &str| {
+        let (mut received, _) = rt
+            .block_on(source_get_checked(reference, &netrc, Some(&expected.sri())))
+            .unwrap();
+        assert_eq!(file_identity(&mut received).unwrap(), expected);
+        let error = rt
+            .block_on(source_get_checked(reference, &netrc, Some("different")))
+            .unwrap_err();
+        assert!(error.to_string().contains("source narHash does not match"));
+    };
     for (name, compression) in [
         ("none", Compression::None),
         ("zstd", Compression::Zstd),
@@ -670,6 +680,7 @@ fn registry_source_codec_roundtrips_and_legacy_raw() {
         let source = PreparedSource::new(File::open(&path).unwrap(), compression).unwrap();
         assert_eq!(source.nar_hash(), expected.sri());
         let reference = rt.block_on(registry.publish_source(source)).unwrap();
+        check_hash(&reference);
         let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
         assert_eq!(file_identity(&mut received).unwrap(), expected);
     }
@@ -691,6 +702,7 @@ fn registry_source_codec_roundtrips_and_legacy_raw() {
             descriptor,
         ))
         .unwrap();
+    check_hash(&reference);
     let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
     assert_eq!(file_identity(&mut received).unwrap(), expected);
 }

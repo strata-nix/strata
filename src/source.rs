@@ -56,6 +56,7 @@ pub(super) async fn consume_blob<T: Send + 'static>(
 pub struct PreparedSource {
     file: File,
     proof: NarProof,
+    nar_hash: String,
 }
 impl PreparedSource {
     /// Prepare a native dump in one pass, retaining only its upload backing.
@@ -83,6 +84,7 @@ impl PreparedSource {
         };
         Ok(Self {
             file,
+            nar_hash: identity.sri(),
             proof: NarProof {
                 encoded,
                 raw: identity,
@@ -99,6 +101,7 @@ impl PreparedSource {
         let identity = file_identity(&mut raw)?;
         Ok(Self {
             file: raw,
+            nar_hash: identity.sri(),
             proof: NarProof {
                 encoded: identity.clone(),
                 raw: identity,
@@ -106,8 +109,8 @@ impl PreparedSource {
             },
         })
     }
-    pub fn nar_hash(&self) -> String {
-        self.proof.raw.sri()
+    pub fn nar_hash(&self) -> &str {
+        &self.nar_hash
     }
 }
 
@@ -120,7 +123,7 @@ impl Registry {
         let descriptor = source.proof.descriptor()?;
         self.upload_blob(source.file, &descriptor).await?;
         let config = serde_json::to_vec(
-            &serde_json::json!({"version":2,"narHash":source.proof.raw.sri(),"narSize":source.proof.raw.size}),
+            &serde_json::json!({"version":2,"narHash":source.nar_hash,"narSize":source.proof.raw.size}),
         )?;
         self.publish_metadata(SOURCE, SOURCE_CONFIG_V2, config, descriptor)
             .await
@@ -132,11 +135,24 @@ pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result
     Ok((file, id))
 }
 
+/// Bind an optional URI narHash to the verified, decoded NAR.
+pub async fn source_get_checked(
+    reference: &str,
+    settings: &TransportSettings,
+    uri_hash: Option<&str>,
+) -> Result<(File, String)> {
+    let (file, id, _) = resolve(reference, settings)
+        .await?
+        .fetch(true, uri_hash)
+        .await?;
+    Ok((file, id))
+}
+
 pub async fn source_get_with_identity(
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<(File, String, FileIdentity)> {
-    resolve(reference, settings).await?.fetch(true).await
+    resolve(reference, settings).await?.fetch(true, None).await
 }
 
 pub(super) struct ResolvedSource {
@@ -163,7 +179,11 @@ pub(super) async fn resolve(
 }
 
 impl ResolvedSource {
-    pub(super) async fn fetch(self, standalone: bool) -> Result<(File, String, FileIdentity)> {
+    pub(super) async fn fetch(
+        self,
+        standalone: bool,
+        uri_hash: Option<&str>,
+    ) -> Result<(File, String, FileIdentity)> {
         let Self {
             registry: r,
             manifest: m,
@@ -177,7 +197,8 @@ impl ResolvedSource {
         let layer = &m.layers[0];
         // Standalone exports validate framing while producing their spool.
         // The plugin performs this parse with its own pinned libutil instead.
-        let raw_layer = async {
+        // Construct the raw transfer future only on paths that use it.
+        let raw_layer = || async {
             if standalone {
                 let (file, size) = consume_blob(&r, layer, |reader| {
                     let mut file = tempfile::tempfile()?;
@@ -199,13 +220,24 @@ impl ResolvedSource {
             file.rewind()?;
             Ok::<_, anyhow::Error>((file, size))
         };
+        let finish = |file, identity: FileIdentity, verified_hash: Option<&str>| {
+            if let Some(expected) = uri_hash {
+                // Only legacy v1 lacks a verified canonical hash in its config.
+                let matches = match verified_hash {
+                    Some(hash) => expected == hash,
+                    None => expected == identity.sri(),
+                };
+                ensure!(matches, "source narHash does not match fetched native NAR");
+            }
+            Ok((file, id, identity))
+        };
         if m.config.media_type == SOURCE_CONFIG {
             ensure!(
                 compression == Compression::None && config == serde_json::json!({"version":1}),
                 "unsupported legacy source config"
             );
-            let (file, size) = raw_layer.await?;
-            return Ok((file, id, descriptor_identity(layer, size)?));
+            let (file, size) = raw_layer().await?;
+            return finish(file, descriptor_identity(layer, size)?, None);
         }
         ensure!(
             config.get("version").and_then(|v| v.as_u64()) == Some(2),
@@ -226,9 +258,9 @@ impl ResolvedSource {
                 expected_hash == declared.sri(),
                 "decoded source NAR identity mismatch"
             );
-            let (file, size) = raw_layer.await?;
+            let (file, size) = raw_layer().await?;
             ensure!(size == declared.size, "encoded size mismatch");
-            return Ok((file, id, declared));
+            return finish(file, declared, Some(expected_hash));
         }
         let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
             crate::streaming::decode_source_reader(reader, compression, expected_size, standalone)
@@ -238,7 +270,7 @@ impl ResolvedSource {
             expected_hash == identity.sri() && expected_size == identity.size,
             "decoded source NAR identity mismatch"
         );
-        Ok((raw, id, identity))
+        finish(raw, identity, Some(expected_hash))
     }
 }
 

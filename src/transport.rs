@@ -108,9 +108,11 @@ impl ReadPool {
         let args = (settings.clone(), reference.clone());
         let load =
             move || crate::interrupt::blocking(move || pool.reader(plaintext, &args.0, &args.1));
+        if !plaintext && settings.ca_file.is_empty() {
+            return load().await;
+        }
         let scope = format!("{}/{}", reference.registry(), reference.repository());
         let Some(key) = PoolPolicy::with_separate_roots(&base_config(plaintext, settings), &scope)
-            .filter(|_| plaintext || !settings.ca_file.is_empty())
         else {
             return load().await;
         };
@@ -367,6 +369,29 @@ mod policy_tests {
             settings.delay(retry),
             Duration::from_millis(u32::MAX.into())
         );
+    }
+
+    #[test]
+    fn ambient_https_resolves_current_credentials_without_pooling() {
+        let netrc = tempfile::NamedTempFile::new().unwrap();
+        let settings = TransportSettings {
+            netrc_file: netrc.path().to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let reference = "registry.example/cache:fixture".parse().unwrap();
+        let pool = ReadPool::default();
+        crate::runtime().unwrap().block_on(async {
+            for password in ["first", "second"] {
+                std::fs::write(
+                    netrc.path(),
+                    format!("machine registry.example login fixture password {password}"),
+                )
+                .unwrap();
+                let (_, auth) = pool.resolve(false, &settings, &reference).await.unwrap();
+                assert_eq!(auth, RegistryAuth::Basic("fixture".into(), password.into()));
+                assert!(pool.state.lock().unwrap().entry.is_none());
+            }
+        });
     }
 
     #[test]

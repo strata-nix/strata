@@ -601,16 +601,11 @@ fn fetched_source(
     settings: &TransportSettings,
 ) -> Result<(std::fs::File, String)> {
     let (transport, expected) = source_reference(reference)?;
-    let (file, digest, verified) =
-        runtime()?.block_on(policy.read(strata::source_get_with_identity(transport, settings)))?;
-    if let Some(expected) = expected {
-        let actual = verified.sri();
-        ensure!(
-            expected == actual,
-            "source narHash does not match fetched native NAR"
-        );
-    }
-    Ok((file, digest))
+    runtime()?.block_on(policy.read(strata::source_get_checked(
+        transport,
+        settings,
+        expected.as_deref(),
+    )))
 }
 fn login_username(value: Option<String>) -> Result<String> {
     if let Some(value) = value {
@@ -745,11 +740,11 @@ fn main() -> Result<()> {
             let source = dump_store_path(snapshot_path(&archive)?, compression)?;
             let hash = source.nar_hash();
             ensure!(
-                prefetched.get("hash").and_then(|value| value.as_str()) == Some(hash.as_str()),
+                prefetched.get("hash").and_then(|value| value.as_str()) == Some(hash),
                 "native flake prefetch NAR hash does not match root snapshot"
             );
-            let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, &hash)?;
-            let query = source_query(&hash, dir, verified_metadata)?;
+            let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, hash)?;
+            let query = source_query(hash, dir, verified_metadata)?;
             let published = runtime()?.block_on(registry.publish_source(source))?;
             println!("{published}?{query}");
         }
