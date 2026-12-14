@@ -223,6 +223,13 @@ struct OCIStore final : virtual BinaryCacheStore {
 #endif
     }
 
+    bool isValidPathUncached(const StorePath & path) override
+    {
+        // A typed OCI probe already fetches the narinfo. Use the SDK's
+        // hash-only lookup so it populates the normal memory and disk caches.
+        return queryPathFromHashPart(std::string(path.hashPart())).has_value();
+    }
+
     bool fileExists(const std::string & path) override
     {
         if (path == "nix-cache-info")
