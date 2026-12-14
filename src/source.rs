@@ -141,7 +141,7 @@ pub async fn source_get_checked(
     uri_hash: Option<&str>,
 ) -> Result<(File, String)> {
     let (source, id) = resolve(reference, settings).await?;
-    let (file, _) = source.fetch(true, uri_hash).await?;
+    let (file, _) = source.fetch(SourceRead::Standalone(uri_hash)).await?;
     Ok((file, id))
 }
 
@@ -150,8 +150,14 @@ pub async fn source_get_with_identity(
     settings: &TransportSettings,
 ) -> Result<(File, String, FileIdentity)> {
     let (source, id) = resolve(reference, settings).await?;
-    let (file, identity) = source.fetch(true, None).await?;
-    Ok((file, id, identity))
+    let (file, identity) = source.fetch(SourceRead::WithIdentity).await?;
+    Ok((file, id, identity.context("missing source identity")?))
+}
+
+pub(super) enum SourceRead<'a> {
+    Native,
+    Standalone(Option<&'a str>),
+    WithIdentity,
 }
 
 pub(super) struct ResolvedSource {
@@ -177,11 +183,12 @@ pub(super) async fn resolve(
 }
 
 impl ResolvedSource {
-    pub(super) async fn fetch(
-        self,
-        standalone: bool,
-        uri_hash: Option<&str>,
-    ) -> Result<(File, FileIdentity)> {
+    pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
+        let (standalone, uri_hash, return_identity) = match mode {
+            SourceRead::Native => (false, None, false),
+            SourceRead::Standalone(hash) => (true, hash, false),
+            SourceRead::WithIdentity => (true, None, true),
+        };
         let Self {
             registry: r,
             manifest: m,
@@ -189,25 +196,28 @@ impl ResolvedSource {
         } = self;
         let layer = &m.layers[0];
         let compression = Compression::from_media_type(&layer.media_type)?;
+        let legacy = m.config.media_type == SOURCE_CONFIG;
+        ensure!(
+            !legacy || compression == Compression::None,
+            "unsupported legacy source config"
+        );
         const URI_MISMATCH: &str = "source narHash does not match fetched native NAR";
-        // Only a raw layer's verified descriptor already names the decoded NAR.
-        let raw = if compression == Compression::None {
+        // Only raw layers can bind a URI before config retrieval.
+        if let (Compression::None, Some(hash)) = (compression, uri_hash) {
             let declared = descriptor_identity(layer, None)?;
-            if let Some(hash) = uri_hash {
-                ensure!(hash == declared.sri(), URI_MISMATCH);
-            }
-            Some(declared)
-        } else {
-            None
-        };
+            ensure!(hash == declared.sri(), URI_MISMATCH);
+        }
         let config: serde_json::Value =
             serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
-        let declared = if m.config.media_type == SOURCE_CONFIG {
+        let identity = if legacy {
             ensure!(
                 config == serde_json::json!({"version":1}),
                 "unsupported legacy source config"
             );
-            raw.context("unsupported legacy source config")?
+            // pull_verified checks the digest even when nobody needs its decoded form.
+            return_identity
+                .then(|| descriptor_identity(layer, None))
+                .transpose()?
         } else {
             ensure!(
                 config.get("version").and_then(|v| v.as_u64()) == Some(2),
@@ -217,7 +227,6 @@ impl ResolvedSource {
                 .get("narSize")
                 .and_then(|v| v.as_u64())
                 .context("missing source narSize")?;
-            ensure!(expected_size < u64::MAX, "source narSize is too large");
             let expected_hash = config
                 .get("narHash")
                 .and_then(|v| v.as_str())
@@ -225,31 +234,30 @@ impl ResolvedSource {
             if let Some(hash) = uri_hash {
                 ensure!(hash == expected_hash, URI_MISMATCH);
             }
-            let Some(declared) = raw else {
+            if compression != Compression::None {
+                let size = streaming::SourceSize::new(expected_size)?;
                 let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
-                    crate::streaming::decode_source_reader(
-                        reader,
-                        compression,
-                        expected_size,
-                        standalone,
-                    )
+                    crate::streaming::decode_source_reader(reader, compression, size, standalone)
                 })
                 .await?;
                 ensure!(
                     expected_hash == identity.sri(),
                     "decoded source NAR identity mismatch"
                 );
-                return Ok((raw, identity));
-            };
-            ensure!(expected_size == declared.size, "encoded size mismatch");
+                return Ok((raw, Some(identity)));
+            }
+            ensure!(expected_size == layer.size as u64, "encoded size mismatch");
             // A supplied URI hash was bound to both the descriptor and config above.
             if uri_hash.is_none() {
+                let declared = descriptor_identity(layer, None)?;
                 ensure!(
                     expected_hash == declared.sri(),
                     "decoded source NAR identity mismatch"
                 );
+                Some(declared)
+            } else {
+                None
             }
-            declared
         };
 
         // Standalone exports validate framing while producing their spool.
@@ -277,14 +285,92 @@ impl ResolvedSource {
         };
         // Source descriptors always have a known size. Both paths await the
         // pinned pull_verified, which enforces that size through EOF.
-        debug_assert_eq!(size, declared.size);
-        Ok((file, declared))
+        debug_assert_eq!(size, layer.size as u64);
+        Ok((file, identity))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_compressed_source_stops_at_the_manifest() {
+        let rt = runtime().unwrap();
+        for compression in [Compression::Xz, Compression::Zstd] {
+            let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
+            // A config parse error or a request for the external config would
+            // obscure the unsupported pairing already known from the manifest.
+            let (inline, _) =
+                artifact::encode_manifest(SOURCE, SOURCE_CONFIG, layer, b"not JSON").unwrap();
+            let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
+            for manifest in [serde_json::to_vec(&external).unwrap(), inline] {
+                let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
+                let error = rt
+                    .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "unsupported legacy source config");
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_source_rejects_lookahead_overflow_before_transfer() {
+        let rt = runtime().unwrap();
+        for compression in [Compression::Xz, Compression::Zstd] {
+            let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
+            let config = serde_json::json!({"version":2,"narSize":u64::MAX,"narHash":"unused"});
+            let (manifest, _) = artifact::encode_manifest(
+                SOURCE,
+                SOURCE_CONFIG_V2,
+                layer,
+                &serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
+            let error = rt
+                .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "source narSize is too large");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_raw_source_returns_descriptor_identity_on_request() {
+        let raw = nar::regular_file();
+        let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+        let (manifest, _) = artifact::encode_manifest(
+            SOURCE,
+            SOURCE_CONFIG,
+            expected.descriptor(NAR).unwrap(),
+            br#"{"version":1}"#,
+        )
+        .unwrap();
+        let rt = runtime().unwrap();
+        let id = digest(&manifest);
+        let replies = vec![("GET", 200, manifest), ("GET", 200, raw)];
+        for mode in [SourceRead::Native, SourceRead::Standalone(None)] {
+            let (repo, server) = crate::tests::registry_responses(replies.clone());
+            let (source, _) = rt
+                .block_on(resolve(&format!("{repo}:fixture"), &Default::default()))
+                .unwrap();
+            let (_, identity) = rt.block_on(source.fetch(mode)).unwrap();
+            assert!(identity.is_none());
+            server.join().unwrap();
+        }
+        let (repo, server) = crate::tests::registry_responses(replies);
+        let (_, resolved, identity) = rt
+            .block_on(source_get_with_identity(
+                &format!("{repo}:fixture"),
+                &Default::default(),
+            ))
+            .unwrap();
+        assert_eq!(resolved, id);
+        assert_eq!(identity, expected);
+        server.join().unwrap();
+    }
 
     #[test]
     fn source_uri_hash_gates_layer_transfer_for_every_format() {
@@ -481,7 +567,7 @@ mod tests {
                         crate::streaming::decode_source_reader(
                             &mut reader,
                             compression,
-                            512 * 1024,
+                            streaming::SourceSize::new(512 * 1024)?,
                             false,
                         )
                     });

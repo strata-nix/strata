@@ -270,8 +270,12 @@ fn fetch_source(
 ) -> Status {
     call(|| {
         let source = source.0.context("missing resolved source")?;
-        let (file, _) =
-            session.run_sync(Some(probe), session.recovery.run(source.fetch(false, None)))?;
+        let (file, _) = session.run_sync(
+            Some(probe),
+            session
+                .recovery
+                .run(source.fetch(crate::source::SourceRead::Native)),
+        )?;
         *fd = file.into_raw_fd();
         Ok(())
     })

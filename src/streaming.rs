@@ -28,7 +28,22 @@ pub(crate) fn decoder(
         Compression::Xz => Box::new(xz2::read::XzDecoder::new_multi_decoder(input)),
     })
 }
-/// Materialize a compressed, verified source blob while hashing the decoded bytes.
+
+/// A decoded length with one byte of lookahead, checked before transfer.
+pub(crate) struct SourceSize {
+    exact: u64,
+    limit: u64,
+}
+
+impl SourceSize {
+    pub(crate) fn new(exact: u64) -> Result<Self> {
+        let limit = exact
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("source narSize is too large"))?;
+        Ok(Self { exact, limit })
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn decode_source(
     encoded: &mut File,
@@ -36,23 +51,19 @@ pub(crate) fn decode_source(
     expected_size: u64,
 ) -> Result<(File, FileIdentity)> {
     encoded.rewind()?;
-    decode_source_reader(encoded, compression, expected_size, false)
+    decode_source_reader(encoded, compression, SourceSize::new(expected_size)?, false)
 }
 
+/// Materialize a compressed, verified source blob while hashing the decoded bytes.
 pub(crate) fn decode_source_reader(
     encoded: &mut dyn Read,
     compression: Compression,
-    expected_size: u64,
+    size: SourceSize,
     standalone: bool,
 ) -> Result<(File, FileIdentity)> {
     let mut raw = tempfile::tempfile()?;
     let mut decoder = decoder(encoded, compression)?;
-    // Allow a single extra byte to detect a long decoded NAR.
-    // Reaching a real decoder EOF still matters.
-    let limit = expected_size
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("source narSize is too large"))?;
-    let mut input = Reader(decoder.by_ref().take(limit));
+    let mut input = Reader(decoder.by_ref().take(size.limit));
     let identity = if standalone {
         let mut writer = IdentityWriter::new(&mut raw);
         crate::nar::validate(&mut crate::nar::Tee(input, &mut writer))?;
@@ -61,7 +72,7 @@ pub(crate) fn decode_source_reader(
         copy_identity(&mut input, &mut raw)?
     };
     ensure!(
-        identity.size == expected_size,
+        identity.size == size.exact,
         "decoded source NAR size mismatch"
     );
     // Both consumers reached EOF with a byte of allowance remaining,
@@ -168,15 +179,23 @@ mod tests {
     #[test]
     fn standalone_export_requires_one_complete_nar() {
         let nar = crate::nar::regular_file();
-        for bytes in [nar.clone(), nar[..nar.len() - 1].to_vec(), nar.repeat(2)] {
-            let encoded = zstd::stream::encode_all(bytes.as_slice(), 3).unwrap();
-            let result = decode_source_reader(
-                &mut encoded.as_slice(),
-                Compression::Zstd,
-                bytes.len() as u64,
-                true,
-            );
-            assert_eq!(result.is_ok(), bytes == nar);
+        for compression in [Compression::Zstd, Compression::Xz] {
+            for bytes in [nar.clone(), nar[..nar.len() - 1].to_vec(), nar.repeat(2)] {
+                let mut raw = tempfile::tempfile().unwrap();
+                raw.write_all(&bytes).unwrap();
+                let mut encoded = encode(raw, compression).unwrap();
+                let len = bytes.len() as u64;
+                for size in [len - 1, len, len + 1] {
+                    encoded.rewind().unwrap();
+                    let result = decode_source_reader(
+                        &mut encoded,
+                        compression,
+                        SourceSize::new(size).unwrap(),
+                        true,
+                    );
+                    assert_eq!(result.is_ok(), bytes == nar && size == len);
+                }
+            }
         }
     }
 
