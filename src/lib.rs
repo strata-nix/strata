@@ -326,10 +326,12 @@ fn is_missing(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<OciDistributionError>() {
         Some(
             OciDistributionError::ImageManifestNotFoundError(_)
-            | OciDistributionError::ServerError { code: 404, .. },
+            | OciDistributionError::ServerError {
+                code: 404 | 410, ..
+            },
         ) => true,
         Some(OciDistributionError::RegistryError {
-            code: 404,
+            code: 404 | 410,
             envelope,
             ..
         }) => {

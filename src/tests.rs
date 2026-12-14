@@ -390,38 +390,40 @@ fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
 #[test]
 fn registry_missing_envelopes_are_cache_misses() {
     use oci_client::errors::OciDistributionError;
-    for code in [
-        "MANIFEST_UNKNOWN",
-        "NAME_UNKNOWN",
-        "BLOB_UNKNOWN",
-        "NOT_FOUND",
-    ] {
-        let envelope =
-            serde_json::from_value(serde_json::json!({"errors":[{"code":code}]})).unwrap();
-        let error = OciDistributionError::RegistryError {
-            code: 404,
-            envelope,
-            url: "https://registry.example/v2/test".into(),
-        };
-        assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), 1);
-    }
-    for codes in [
-        vec!["UNAUTHORIZED"],
-        vec!["DENIED"],
-        vec!["MANIFEST_UNKNOWN", "DENIED"],
-        vec![],
-    ] {
-        let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();
-        let error = OciDistributionError::RegistryError {
-            code: 404,
-            envelope,
-            url: "https://registry.example/v2/test".into(),
-        };
-        assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+    for status in [404, 410] {
+        for code in [
+            "MANIFEST_UNKNOWN",
+            "NAME_UNKNOWN",
+            "BLOB_UNKNOWN",
+            "NOT_FOUND",
+        ] {
+            let envelope =
+                serde_json::from_value(serde_json::json!({"errors":[{"code":code}]})).unwrap();
+            let error = OciDistributionError::RegistryError {
+                code: status,
+                envelope,
+                url: "https://registry.example/v2/test".into(),
+            };
+            assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), 1);
+        }
+        for codes in [
+            vec!["UNAUTHORIZED"],
+            vec!["DENIED"],
+            vec!["MANIFEST_UNKNOWN", "DENIED"],
+            vec![],
+        ] {
+            let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();
+            let error = OciDistributionError::RegistryError {
+                code: status,
+                envelope,
+                url: "https://registry.example/v2/test".into(),
+            };
+            assert_eq!(ffi(std::ptr::null_mut(), || Err(error.into())), -1);
+        }
     }
 }
 #[test]
-fn non_404_missing_envelopes_remain_errors() {
+fn non_missing_status_envelopes_remain_errors() {
     use oci_client::errors::OciDistributionError;
     for status in [400, 401, 403, 409, 429, 500, 503] {
         let envelope = serde_json::from_value(serde_json::json!({

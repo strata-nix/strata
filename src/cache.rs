@@ -480,7 +480,10 @@ pub(super) async fn cache_has_read(
         r.transport
             .store_auth_if_needed(&r.reference, &r.auth)
             .await;
-        return recovery::read(|| r.transport.blob_exists(&r.reference, &d.digest)).await;
+        return match recovery::read(|| r.transport.blob_exists(&r.reference, &d.digest)).await {
+            Err(error) if is_missing(&error) => Ok(false),
+            result => result,
+        };
     }
     if let Some(kind) = cache_objects::kind(key) {
         return match cache_objects::exists_verified(repository, settings, key, kind, pool).await {

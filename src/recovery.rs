@@ -14,27 +14,38 @@ tokio::task_local! {
     static POLICY: NarRecoverySettings;
 }
 
-enum Failure {
-    Retry(Option<u16>),
-    Terminal,
+// Absence, retryability and disabling a substituter are separate decisions.
+// A final denial is a transfer failure even though replay cannot fix it.
+fn suppresses(error: &anyhow::Error) -> bool {
+    !crate::is_missing(error)
+        && matches!(
+            error.downcast_ref::<Distribution>(),
+            Some(
+                Distribution::ServerError { .. }
+                    | Distribution::RegistryError { .. }
+                    | Distribution::UnauthorizedError { .. }
+                    | Distribution::AuthenticationFailure(_)
+                    | Distribution::RegistryTokenDecodeError(_)
+                    | Distribution::RequestError(_)
+                    | Distribution::TransportError(_)
+            )
+        )
 }
 
-fn classify(error: &anyhow::Error, determinate: bool) -> Option<Failure> {
+struct Retry(Option<u16>);
+
+fn retry(error: &anyhow::Error, determinate: bool) -> Option<Retry> {
     let error = error.downcast_ref::<Distribution>()?;
     let mut cause: &(dyn Error + 'static) = match error {
         Distribution::ServerError { code, .. } | Distribution::RegistryError { code, .. } => {
             return match *code {
-                501 | 505 | 511 => Some(Failure::Terminal),
-                408 | 429 | 500..=599 => Some(Failure::Retry(Some(*code))),
+                501 | 505 | 511 => None,
+                408 | 429 | 500..=599 => Some(Retry(Some(*code))),
                 _ => None,
             };
         }
         Distribution::RequestError(e) if e.is_timeout() => {
-            return Some(if determinate {
-                Failure::Retry(None)
-            } else {
-                Failure::Terminal
-            });
+            return determinate.then_some(Retry(None));
         }
         Distribution::RequestError(e) if !e.is_builder() && !e.is_redirect() => e,
         Distribution::TransportError(e) if e.is::<io::Error>() => e.as_ref(),
@@ -44,13 +55,13 @@ fn classify(error: &anyhow::Error, determinate: bool) -> Option<Failure> {
     loop {
         if let Some(io) = cause.downcast_ref::<io::Error>() {
             match io.kind() {
-                io::ErrorKind::TimedOut if !determinate => return Some(Failure::Terminal),
+                io::ErrorKind::TimedOut if !determinate => return None,
                 io::ErrorKind::ConnectionReset
                 | io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::ConnectionAborted
                 | io::ErrorKind::UnexpectedEof
                 | io::ErrorKind::TimedOut
-                | io::ErrorKind::BrokenPipe => return Some(Failure::Retry(None)),
+                | io::ErrorKind::BrokenPipe => return Some(Retry(None)),
                 _ => {}
             }
         }
@@ -68,20 +79,15 @@ pub(crate) async fn read<T, F: Future<Output = Result<T>>>(
     loop {
         let (result, hint) = oci_transport::read_attempt(get()).await;
         let Err(error) = &result else { return result };
-        let Some(Failure::Retry(status)) = classify(error, policy.determinate != 0) else {
+        let Some(Retry(status)) = retry(error, policy.determinate != 0) else {
             return result;
         };
         if attempt >= policy.attempts {
             return result;
         }
-        // Never retry earlier than requested when we cannot interpret a date.
-        let floor = match hint {
-            None => None,
-            Some(value) => match value.trim().parse() {
-                Ok(seconds) => Some(Duration::from_secs(seconds)),
-                Err(_) => return result,
-            },
-        };
+        let floor = hint
+            .as_deref()
+            .and_then(oci_client::client::parse_retry_after);
         tokio::time::sleep(policy.backoff(attempt, status, floor)).await;
         attempt += 1;
     }
@@ -108,7 +114,7 @@ impl Recovery {
         let result = self.options.scope(POLICY.scope(self.policy, work)).await;
         if self.suppress
             && let Err(error) = &result
-            && classify(error, self.policy.determinate != 0).is_some()
+            && suppresses(error)
         {
             let mut state = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
             if state
@@ -156,8 +162,8 @@ mod tests {
                 attempts: 3,
                 ..Default::default()
             };
-            let recovery = Recovery::new(policy, true);
-            for code in [401, 403, 404, 410, 429, 503] {
+            for code in [400, 401, 403, 404, 410, 429, 501, 503] {
+                let recovery = Recovery::new(policy, true);
                 let mut calls = 0;
                 let result = recovery
                     .run(read(|| {
@@ -172,8 +178,27 @@ mod tests {
                 let transient = matches!(code, 429 | 503);
                 assert_eq!(calls, if transient { 3 } else { 1 });
                 assert_eq!(result.is_ok(), transient);
-                assert!(recovery.cause().is_none());
+                assert_eq!(
+                    recovery.cause().is_some(),
+                    matches!(code, 400 | 401 | 403 | 501)
+                );
             }
+            assert!(suppresses(
+                &Distribution::UnauthorizedError {
+                    url: "fixture".into()
+                }
+                .into()
+            ));
+            assert!(suppresses(
+                &Distribution::AuthenticationFailure("fixture".into()).into()
+            ));
+            for code in [404, 410] {
+                assert!(!suppresses(&status(code)));
+                assert!(suppresses(
+                    &status(code).context(crate::ExistingCacheArtifact)
+                ));
+            }
+            let recovery = Recovery::new(policy, true);
             assert!(
                 recovery
                     .run::<()>(async { anyhow::bail!("invalid descriptor") })
