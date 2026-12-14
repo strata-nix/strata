@@ -232,8 +232,9 @@ pub(super) fn read_upload(
     size_hint: usize,
     metadata: bool,
 ) -> Result<(File, FileIdentity)> {
-    let (mut file, identity) =
-        read_upload_to(&mut source, size_hint, metadata, tempfile::tempfile()?)?;
+    let mut writer = oci_transport::IdentityWriter::new(tempfile::tempfile()?);
+    read_upload_to(&mut source, size_hint, metadata, &mut writer)?;
+    let (mut file, identity) = writer.finish();
     file.seek(SeekFrom::Start(0))?;
     Ok((file, identity))
 }
@@ -241,16 +242,18 @@ pub(super) fn read_upload(
 pub(super) fn read_metadata_upload(
     mut source: impl FnMut(&mut [u8], &mut usize) -> i32,
     size_hint: usize,
-) -> Result<(Vec<u8>, FileIdentity)> {
-    read_upload_to(&mut source, size_hint, true, Vec::new())
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_upload_to(&mut source, size_hint, true, &mut bytes)?;
+    Ok(bytes)
 }
 
-fn read_upload_to<W: Write>(
+fn read_upload_to(
     source: &mut impl FnMut(&mut [u8], &mut usize) -> i32,
     size_hint: usize,
     metadata: bool,
-    destination: W,
-) -> Result<(W, FileIdentity)> {
+    writer: &mut impl Write,
+) -> Result<()> {
     let limit = match (metadata, size_hint) {
         (true, 0) => Some(MAX_METADATA_BYTES),
         (true, size) => {
@@ -263,7 +266,6 @@ fn read_upload_to<W: Write>(
         (false, 0) => None,
         (false, size) => Some(size as u64),
     };
-    let mut writer = oci_transport::IdentityWriter::new(destination);
     let mut total = 0u64;
     let mut buffer = [0u8; 65536];
     loop {
@@ -292,7 +294,7 @@ fn read_upload_to<W: Write>(
             "native publication size mismatch"
         );
     }
-    Ok(writer.finish())
+    Ok(())
 }
 /// # Safety
 /// Inputs and callback pointers must remain valid for the synchronous call.
@@ -313,23 +315,19 @@ pub unsafe extern "C" fn strata_cache_put(
         validate_registry_reference(repository)?;
         let source = source.context("null source")?;
         if metadata {
-            let (bytes, identity) = read_metadata_upload(
+            let bytes = read_metadata_upload(
                 |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
                 size_hint,
             )?;
             let session = CacheReadSession::default();
             return session.run_sync(
                 None,
-                session
-                    .recovery
-                    .options
-                    .scope(cache::cache_put_bytes_with_identity(
-                        repository,
-                        &unsafe { transport_settings(settings)? },
-                        key,
-                        bytes,
-                        identity,
-                    )),
+                session.recovery.options.scope(cache::cache_put_bytes(
+                    repository,
+                    &unsafe { transport_settings(settings)? },
+                    key,
+                    bytes,
+                )),
             );
         }
         let (bytes, encoded) = read_upload(
@@ -430,7 +428,7 @@ mod upload_regression {
     fn bounded_metadata_upload_keeps_bytes_and_checks_limits() {
         let payload = b"small realisation payload";
         let mut offset = 0;
-        let (bytes, identity) = read_metadata_upload(
+        let bytes = read_metadata_upload(
             |buffer, count| {
                 let n = buffer.len().min(2).min(payload.len() - offset);
                 buffer[..n].copy_from_slice(&payload[offset..offset + n]);
@@ -442,8 +440,7 @@ mod upload_regression {
         )
         .unwrap();
         assert_eq!(bytes, payload);
-        assert_eq!(identity.digest(), artifact::digest(payload));
-        assert_eq!(identity.size, payload.len() as u64);
+        assert_eq!(bytes.len(), payload.len());
 
         let mut calls = 0;
         assert!(

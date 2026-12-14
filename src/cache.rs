@@ -266,21 +266,16 @@ pub async fn cache_put(
     cache_put_with_identity(repository, settings, key, file, size_hint, None).await
 }
 
-pub(crate) async fn cache_put_bytes_with_identity(
+pub(crate) async fn cache_put_bytes(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
     bytes: Vec<u8>,
-    identity: FileIdentity,
 ) -> Result<()> {
     ensure_metadata_length(bytes.len() as u64)?;
-    ensure!(
-        identity.size == bytes.len() as u64,
-        "native cache write size mismatch"
-    );
     if let Some(kind) = cache_objects::kind(key) {
         ensure!(kind.is_metadata(), "build logs require streaming upload");
-        return cache_objects::put_bytes(repository, settings, key, kind, bytes, identity).await;
+        return cache_objects::put_bytes(repository, settings, key, kind, bytes).await;
     }
     let hash = key
         .strip_suffix(".narinfo")
@@ -576,11 +571,19 @@ pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str
     cache_get_read(repository, settings, key, None).await
 }
 
-pub(super) fn bounded_cache_key(key: &str) -> bool {
+pub fn bounded_cache_key(key: &str) -> bool {
     match cache_objects::kind(key) {
         Some(kind) => kind.is_metadata(),
         None => key.ends_with(".narinfo"),
     }
+}
+
+pub async fn cache_get_bytes(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+) -> Result<Vec<u8>> {
+    cache_get_bytes_read(repository, settings, key, None).await
 }
 
 pub(super) async fn cache_get_bytes_read(

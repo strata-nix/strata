@@ -383,7 +383,7 @@ fn cache_put(
         let repository = text(repository)?;
         crate::validate_registry_reference(repository)?;
         if native::is_metadata(key)? {
-            let (bytes, identity) = native::read_metadata_upload(
+            let bytes = native::read_metadata_upload(
                 |data, count| source.as_mut().read(data, count),
                 size_hint,
             )?;
@@ -406,12 +406,11 @@ fn cache_put(
                 session
                     .recovery
                     .options
-                    .scope(crate::cache::cache_put_bytes_with_identity(
+                    .scope(crate::cache::cache_put_bytes(
                         repository,
                         &settings.owned(session)?,
                         key,
                         bytes,
-                        identity,
                     )),
             );
         }

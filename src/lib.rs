@@ -307,7 +307,7 @@ impl Registry {
         n: OciDescriptor,
     ) -> Result<String> {
         ensure_metadata_length(config.len() as u64)?;
-        let (bytes, id, c) = artifact::encode_manifest(kind, config_type, n, &config)?;
+        let (bytes, c) = artifact::encode_manifest(kind, config_type, n, &config)?;
         if !self
             .transport
             .blob_exists(&self.reference, &c.digest)
@@ -318,7 +318,8 @@ impl Registry {
                 .await?;
         }
         interrupt::check()?;
-        self.transport
+        let id = self
+            .transport
             .push_manifest_raw(&self.reference, bytes)
             .await?;
         Ok(format!(

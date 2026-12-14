@@ -122,7 +122,7 @@ pub(crate) fn encode_manifest(
     config_type: &str,
     n: OciDescriptor,
     config: &[u8],
-) -> Result<(Vec<u8>, String, OciDescriptor)> {
+) -> Result<(Vec<u8>, OciDescriptor)> {
     let m = OciImageManifest {
         schema_version: 2,
         media_type: Some(MANIFEST.into()),
@@ -144,8 +144,7 @@ pub(crate) fn encode_manifest(
         // exactly when embedding is not selected.
         serde_json::to_vec(&m)?
     };
-    let id = digest(&bytes);
-    Ok((bytes, id, m.config))
+    Ok((bytes, m.config))
 }
 
 // Caller has already applied the Strata metadata budget to the descriptor.
@@ -206,9 +205,8 @@ mod tests {
         assert_eq!(config.size, config_bytes.len() as i64);
         assert_eq!(config.digest, digest(config_bytes));
         let layer = config_descriptor(layer_type, payload).unwrap();
-        let (bytes, id, _) =
-            encode_manifest(kind, config_type, layer.clone(), config_bytes).unwrap();
-        assert_eq!(id, digest(&bytes));
+        let (bytes, _) = encode_manifest(kind, config_type, layer.clone(), config_bytes).unwrap();
+        let id = digest(&bytes);
         let (manifest, actual, data) =
             decode_manifest(&bytes, &id, Some(&id), kind, &[config_type], &[layer_type]).unwrap();
         assert_eq!(actual, id);
@@ -274,7 +272,8 @@ mod tests {
             let config = vec![b'x'; size];
             let c = config_descriptor(NARINFO, &config).unwrap();
             let n = config_descriptor(NAR, b"native NAR").unwrap();
-            let (bytes, id, _) = encode_manifest(CACHE, NARINFO, n.clone(), &config).unwrap();
+            let (bytes, _) = encode_manifest(CACHE, NARINFO, n.clone(), &config).unwrap();
+            let id = digest(&bytes);
             let (manifest, actual, data) =
                 decode_manifest(&bytes, &id, Some(&id), CACHE, &[NARINFO], &[NAR]).unwrap();
             assert_eq!(actual, id);
@@ -308,11 +307,11 @@ mod tests {
     #[test]
     fn verified_manifest_still_requires_the_pin_and_unique_descriptor_fields() {
         let layer = config_descriptor(NAR, b"nar").unwrap();
-        let (bytes, id, _) = encode_manifest(CACHE, NARINFO, layer, b"config").unwrap();
+        let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"config").unwrap();
         assert!(
             decode_verified_manifest(
                 &bytes,
-                id,
+                digest(&bytes),
                 Some(&digest(b"other")),
                 CACHE,
                 &[NARINFO],

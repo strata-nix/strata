@@ -255,11 +255,12 @@ impl Transport {
         Ok(())
     }
 
-    pub async fn push_manifest_raw(&self, reference: &Reference, bytes: Vec<u8>) -> Result<()> {
-        self.client
+    pub async fn push_manifest_raw(&self, reference: &Reference, bytes: Vec<u8>) -> Result<String> {
+        let response = self
+            .client
             .push_manifest_raw(reference, bytes, MANIFEST.parse()?)
             .await?;
-        Ok(())
+        Ok(response.digest)
     }
 }
 

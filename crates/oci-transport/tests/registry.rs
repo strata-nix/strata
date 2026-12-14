@@ -71,10 +71,11 @@ fn registry_roundtrip(pooled: bool) {
         })
         .unwrap();
         let id = digest(&manifest);
-        client
+        let published = client
             .push_manifest_raw(&reference, manifest.clone())
             .await
             .unwrap();
+        assert_eq!(published, id);
         let pool = ReadPool::default();
         for _ in 0..if pooled { 2 } else { 1 } {
             let pooled_reader;

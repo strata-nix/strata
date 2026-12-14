@@ -258,7 +258,7 @@ mod tests {
             layer.digest
         );
         let text = format!("{text}Comment: {}\n", "x".repeat(1200));
-        let (inline, _, config) =
+        let (inline, config) =
             artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_slice(&inline).unwrap();
         manifest["config"].as_object_mut().unwrap().remove("data");

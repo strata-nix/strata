@@ -334,7 +334,7 @@ fn source_layer_resumes_in_one_decoder_with_one_budget() {
         )
         .unwrap();
         let layer = source.proof.descriptor().unwrap();
-        let (manifest, _, _) =
+        let (manifest, _) =
             artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer.clone(), &config).unwrap();
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("oci+http://{}/src:tag", server.local_addr().unwrap());

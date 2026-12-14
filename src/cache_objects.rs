@@ -131,15 +131,10 @@ pub(crate) async fn put_bytes(
     key: &str,
     kind: Kind,
     bytes: Vec<u8>,
-    identity: crate::FileIdentity,
 ) -> Result<()> {
     ensure!(kind.is_metadata(), "build logs require streaming upload");
     crate::ensure_metadata_length(bytes.len() as u64)?;
-    ensure!(
-        identity.size == bytes.len() as u64,
-        "cache payload size mismatch"
-    );
-    let descriptor = identity.descriptor(kind.media_type())?;
+    let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
     let r = Registry::open(&reference(repository, key), settings, None).await?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
