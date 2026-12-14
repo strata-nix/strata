@@ -208,6 +208,10 @@ struct OCIStore final : virtual BinaryCacheStore {
         checkInterrupt();
         if (result.code != 0)
             throw Error("Strata OCI upload failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
+        // writeNarInfo updates the real path after upsertFile returns.
+        // A previous hash-only query may have cached a different key.
+        if (path.ends_with(".narinfo") && path.find('/') == std::string::npos)
+            invalidatePathInfoCacheFor(StorePath(path.substr(0, path.size() - 8) + "-" + MissingName));
     }
     void checkEnabled() const
     {
@@ -225,9 +229,23 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     bool isValidPathUncached(const StorePath & path) override
     {
-        // A typed OCI probe already fetches the narinfo. Use the SDK's
-        // hash-only lookup so it populates the normal memory and disk caches.
-        return queryPathFromHashPart(std::string(path.hashPart())).has_value();
+        // Store::isValidPath already checked both caches and owns the
+        // negative disk update. Retain the parsed positive result for copy.
+        std::promise<std::shared_ptr<const ValidPathInfo>> result;
+        queryPathInfoUncached(path, {[&](std::future<std::shared_ptr<const ValidPathInfo>> value) {
+            try {
+                result.set_value(value.get());
+            } catch (...) {
+                result.set_exception(std::current_exception());
+            }
+        }});
+        auto info = result.get_future().get();
+        if (!info)
+            return false;
+        if (diskCache)
+            diskCache->upsertNarInfo(config->getReference().render(false), std::string(path.hashPart()), info);
+        pathInfoCache->lock()->upsert(info->path, PathInfoCacheValue{.value = info});
+        return true;
     }
 
     bool fileExists(const std::string & path) override
