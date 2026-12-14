@@ -245,13 +245,13 @@ pub(super) fn source_result(
     let mut digest = String::new();
     let status = call(|| {
         let settings = settings.owned(session)?;
-        let resolved = session.run_sync(
+        let (resolved, id) = session.run_sync(
             probe,
             session
                 .recovery
                 .run(crate::source::resolve(text(reference)?, &settings)),
         )?;
-        digest = resolved.digest.clone();
+        digest = id;
         source.0 = Some(resolved);
         Ok(())
     });
@@ -270,7 +270,7 @@ fn fetch_source(
 ) -> Status {
     call(|| {
         let source = source.0.context("missing resolved source")?;
-        let (file, _, _) =
+        let (file, _) =
             session.run_sync(Some(probe), session.recovery.run(source.fetch(false, None)))?;
         *fd = file.into_raw_fd();
         Ok(())

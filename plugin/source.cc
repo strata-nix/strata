@@ -101,13 +101,14 @@ struct OCIInputScheme final : InputScheme {
     getAccessor(const fetchers::Settings & settings, Store & store, const Input & original) const override
     {
         Input input = original;
-        auto reference = getStrAttr(input.attrs, "url");
+        auto originalReference = getStrAttr(original.attrs, "url");
+        bool restoreURL = false;
         auto cacheKey = [](const std::string & ref) {
             return Cache::Key{"strata-oci-source-v2", {{"url", ref}}};
         };
         // lookupStorePath and addToStoreFromDump both root their results.
         const auto expected = original.getNarHash();
-        auto finish = [&](const StorePath & path, bool cached) {
+        auto finish = [&](const StorePath & path, const std::string & reference, bool cached) {
             auto accessor = store.requireStoreObjectAccessor(path);
             auto hash = store.queryPathInfo(path)->narHash;
             auto narHash = hash.to_string(HashFormat::SRI, true);
@@ -126,15 +127,17 @@ struct OCIInputScheme final : InputScheme {
                     mappedHash = std::get_if<std::string>(&i->second);
             if (!mappedHash || *mappedHash != narHash)
                 cache->upsert(key, {{"hash", narHash}});
+            if (!cached)
+                cache->upsert(cacheKey(reference), store, input.attrs, path);
             // A final input must preserve every shared lock attribute.
             // Keep the digest fingerprint computed above for the accessor.
-            if (original.isFinal())
-                input.attrs["url"] = getStrAttr(original.attrs, "url");
-            return std::make_pair(accessor, input);
+            if (restoreURL)
+                input.attrs["url"] = std::move(originalReference);
+            return std::make_pair(std::move(accessor), std::move(input));
         };
-        if (pinned(reference))
-            if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath, true);
+        if (pinned(originalReference))
+            if (auto cached = settings.getCache()->lookupStorePath(cacheKey(originalReference), store))
+                return finish(cached->storePath, originalReference, true);
 
         // Take ownership of the transport's fully verified, private NAR spool.
         // Native Nix owns decoding, content addressing and the store object lifetime.
@@ -147,7 +150,7 @@ struct OCIInputScheme final : InputScheme {
         auto session = std::make_shared<rust::Box<strata::CacheReadSession>>(nativeSession(globalRecovery(), false));
         auto cancel = createInterruptCallback([session] { strata::interrupt(**session); });
         checkInterrupt();
-        auto url = validateURL(reference);
+        auto url = validateURL(originalReference);
         auto result = strata::resolve_source(**session, probe,
             bridgeBytes(transportURL(url)), transport.value);
         checkInterrupt();
@@ -163,17 +166,20 @@ struct OCIInputScheme final : InputScheme {
             path.erase(at);
         else if (colon != std::string::npos && colon > slash)
             path.erase(colon);
-        path += "@" + std::string(result.digest);
+        path += '@';
+        path.append(result.digest.data(), result.digest.size());
         url.path = pathToUrlPath(std::filesystem::path(path));
-        reference = url.to_string();
+        const auto reference = url.to_string();
         if (!pinned(reference))
             throw Error("OCI transport returned an invalid manifest SHA-256");
-        input.attrs["url"] = reference;
         // Resolve tags afresh, then reuse the immutable native object. On
         // a miss the same verified manifest drives the body transfer.
-        if (reference != getStrAttr(original.attrs, "url"))
+        if (reference != originalReference) {
+            restoreURL = original.isFinal();
+            input.attrs["url"] = reference;
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath, true);
+                return finish(cached->storePath, reference, true);
+        }
         int32_t rawFd = -1;
         auto status = strata::fetch_source(**session, probe, std::move(result.source), rawFd);
         AutoCloseFD fd(rawFd);
@@ -205,11 +211,7 @@ struct OCIInputScheme final : InputScheme {
             throw SysError("rewinding OCI source spool");
         FdSource source(fd.get());
         auto storePath = store.addToStoreFromDump(source, "source");
-        auto output = finish(storePath, false);
-        auto attrs = output.second.attrs;
-        attrs["url"] = reference;
-        settings.getCache()->upsert(cacheKey(reference), store, std::move(attrs), storePath);
-        return output;
+        return finish(storePath, reference, false);
     }
 };
 

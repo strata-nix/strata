@@ -865,8 +865,17 @@ fn check_encoded_size(descriptor: &OciDescriptor, size: u64) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn descriptor_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
-    check_encoded_size(descriptor, size)?;
+pub(super) fn descriptor_identity(
+    descriptor: &OciDescriptor,
+    size: Option<u64>,
+) -> Result<FileIdentity> {
+    let size = match size {
+        Some(size) => {
+            check_encoded_size(descriptor, size)?;
+            size
+        }
+        None => descriptor.size.try_into()?,
+    };
     Ok(FileIdentity {
         hash: sha256(&descriptor.digest)?,
         size,
@@ -2159,9 +2168,11 @@ mod tempfile_followup_tests {
             let mut descriptor =
                 artifact::config_descriptor(compression.media_type(), &encoded).unwrap();
             let size = encoded.len() as u64;
-            assert!(descriptor_identity(&descriptor, size + 1).is_err());
+            assert_eq!(descriptor_identity(&descriptor, None).unwrap().size, size);
+            assert!(descriptor_identity(&descriptor, Some(size + 1)).is_err());
             descriptor.size = -1;
-            let identity = descriptor_identity(&descriptor, size).unwrap();
+            assert!(descriptor_identity(&descriptor, None).is_err());
+            let identity = descriptor_identity(&descriptor, Some(size)).unwrap();
             assert_eq!(identity.digest(), artifact::digest(&encoded));
             assert_eq!(identity.size, size);
         }
