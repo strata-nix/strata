@@ -62,8 +62,8 @@ pub(crate) fn for_helper(authority: &str, settings: &TransportSettings) -> Resul
     Transport::for_credential_origin(client_config(false, settings)?, authority)
 }
 
-// Only the native cache read session owns this entry. Writers and standalone
-// reads always use new(). Credentials live in the OCI client itself.
+// Native readers and writers use separate store-local pools. Every operation
+// resolves current credentials and explicit CA bytes before reusing a client.
 #[derive(Clone, Default)]
 pub(crate) struct ReadPool {
     state: Arc<Mutex<ReadState>>,

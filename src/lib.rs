@@ -179,6 +179,19 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
     Ok((authority, reference))
 }
 
+/// A package destination supplies the repository only. Check the original
+/// spelling because OCI parsers also synthesize a default "latest" tag.
+pub fn validate_cache_destination(value: &str) -> Result<()> {
+    validate_registry_reference(value)?;
+    let (_, rest) = value.split_once("://").unwrap();
+    let (_, path) = rest.split_once('/').unwrap();
+    ensure!(
+        !path.contains([':', '@']),
+        "cache publication requires a repository without a tag or digest"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_registry_reference(value: &str) -> Result<()> {
     let (protocol, rest) = value
         .split_once("://")
@@ -306,6 +319,15 @@ impl Registry {
     ) -> Result<String> {
         ensure_metadata_length(config.len() as u64)?;
         let (bytes, c) = artifact::encode_manifest(kind, config_type, n, &config)?;
+        self.publish_manifest(config, bytes, c).await
+    }
+    async fn publish_manifest(
+        &self,
+        config: Vec<u8>,
+        bytes: Vec<u8>,
+        c: OciDescriptor,
+    ) -> Result<String> {
+        ensure_metadata_length(bytes.len() as u64)?;
         if !self
             .transport
             .blob_exists(&self.reference, &c.digest)

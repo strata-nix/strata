@@ -94,9 +94,19 @@ async fn callback_text(
 }
 
 type Job = (Request, Completion);
+const MAX_QUEUED: usize = 256;
+const MAX_ACTIVE: usize = 64;
+
+fn active_limit(connections: usize) -> usize {
+    if connections == 0 {
+        MAX_ACTIVE
+    } else {
+        connections.min(MAX_ACTIVE)
+    }
+}
 
 pub(super) struct Runner {
-    sender: Option<mpsc::UnboundedSender<Job>>,
+    sender: Option<mpsc::Sender<Job>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -120,17 +130,21 @@ impl CacheReadSession {
         self.metadata_sender().map(drop)
     }
 
-    fn metadata_sender(&self) -> Result<mpsc::UnboundedSender<Job>> {
+    fn metadata_sender(&self) -> Result<(mpsc::Sender<Job>, bool)> {
         let mut slot = self
             .metadata
             .lock()
             .map_err(|_| anyhow::anyhow!("metadata driver unavailable"))?;
         if let Some(driver) = slot.as_ref() {
-            return Ok(driver.sender.as_ref().unwrap().clone());
+            let reentrant = driver
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.thread().id() == thread::current().id());
+            return Ok((driver.sender.as_ref().unwrap().clone(), reentrant));
         }
         let runtime = self.runtime()?;
         let pool = self.pool.clone();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(MAX_QUEUED);
         let thread = thread::Builder::new()
             .name("strata-read".into())
             .spawn(move || run(runtime, pool, receiver))?;
@@ -138,14 +152,14 @@ impl CacheReadSession {
             sender: Some(sender.clone()),
             thread: Some(thread),
         });
-        Ok(sender)
+        Ok((sender, false))
     }
 }
 
 fn run(
     runtime: Arc<tokio::runtime::Runtime>,
     pool: Arc<ReadPool>,
-    mut receiver: mpsc::UnboundedReceiver<Job>,
+    mut receiver: mpsc::Receiver<Job>,
 ) {
     // Keep C++ ownership out of the tasks. Even panic/abort is delivered
     // outside block_on, where a callback may safely do synchronous Nix I/O.
@@ -211,21 +225,26 @@ pub(super) fn submit(
                 key: key.to_owned(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
-                // Zero is unlimited. This bounds jobs in this runner only;
-                // it is not the native curl worker's global TCP socket cap.
-                limit: if connections == 0 {
-                    usize::MAX
-                } else {
-                    connections
-                },
+                limit: active_limit(connections),
             };
             Ok((session.metadata_sender()?, request))
         };
         match prepare() {
             Err(e) => completion.finish(Err(e)),
-            Ok((sender, request)) => {
+            Ok(((sender, reentrant), request)) => {
+                // The C++ callback uses the synchronous fallback on re-entry.
+                // Never wait on the driver itself, even for direct callers.
+                if reentrant || tokio::runtime::Handle::try_current().is_ok() {
+                    if let Err(error) = sender.try_send((request, completion)) {
+                        error
+                            .into_inner()
+                            .1
+                            .finish(Err(anyhow::anyhow!("metadata driver unavailable")));
+                    }
+                    return;
+                }
                 if let Err(mpsc::error::SendError((_, completion))) =
-                    sender.send((request, completion))
+                    sender.blocking_send((request, completion))
                 {
                     completion.finish(Err(anyhow::anyhow!("metadata driver closed")));
                 }
@@ -325,10 +344,49 @@ mod tests {
     }
 
     #[test]
+    fn bounded_admission_never_waits_inside_the_runtime() {
+        assert_eq!(active_limit(0), MAX_ACTIVE);
+        assert_eq!(active_limit(usize::MAX), MAX_ACTIVE);
+        assert_eq!(active_limit(1), 1);
+        let (tx, rx) = sync::channel();
+        let session = CacheReadSession::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        *session.metadata.lock().unwrap() = Some(Runner {
+            sender: Some(sender),
+            thread: None,
+        });
+        let settings = bridge::ffi::Settings {
+            netrc_file: b"",
+            ca_file: b"",
+            connect_timeout: 1,
+            stalled_download_timeout: 1,
+        };
+        runtime().unwrap().block_on(async {
+            for _ in 0..2 {
+                submit(
+                    &session,
+                    b"oci://example.invalid/cache",
+                    &settings,
+                    b"00000000000000000000000000000000.narinfo",
+                    0,
+                    record(&tx),
+                    narinfo_key,
+                );
+            }
+        });
+        assert_eq!(rx.try_recv().unwrap().0, -1);
+        let (request, completion) = receiver.try_recv().unwrap();
+        assert_eq!(request.limit, MAX_ACTIVE);
+        completion.finish(Ok(String::new()));
+        assert_eq!(rx.try_recv().unwrap().0, 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn rejection_and_unwind_each_complete_once() {
         let (tx, rx) = sync::channel::<Reply>();
         let session = CacheReadSession::default();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(MAX_QUEUED);
         drop(receiver);
         *session.metadata.lock().unwrap() = Some(Runner {
             sender: Some(sender),
@@ -406,7 +464,7 @@ mod tests {
         }
         assert!(session.metadata.lock().unwrap().is_none());
 
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(MAX_QUEUED);
         *session.metadata.lock().unwrap() = Some(Runner {
             sender: Some(sender),
             thread: None,
@@ -431,7 +489,7 @@ mod tests {
     fn cancellation_reaches_queued_reads_without_poisoning_the_session() {
         let (tx, rx) = sync::channel::<Reply>();
         let session = CacheReadSession::default();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(MAX_QUEUED);
         for i in 0..3 {
             if i == 2 {
                 bridge::interrupt(&session);
@@ -445,7 +503,7 @@ mod tests {
                 limit: 1,
             };
             let completion = record(&tx);
-            sender.send((request, completion)).unwrap();
+            sender.blocking_send((request, completion)).unwrap();
         }
         drop(sender);
         run(session.runtime().unwrap(), session.pool.clone(), receiver);

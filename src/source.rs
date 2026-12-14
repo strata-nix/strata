@@ -153,19 +153,33 @@ impl ResolvedSource {
             if standalone {
                 let (reader, writer) = tokio::io::duplex(256 * 1024);
                 let mut reader = SourceReader::new(reader);
-                let checked = tokio::task::spawn_blocking(move || {
-                    let mut file = tempfile::tempfile()?;
-                    nar::validate(&mut nar::Tee(&mut reader, &mut file))?;
-                    file.rewind()?;
-                    Ok::<_, anyhow::Error>(file)
+                let mut checked = tokio::task::spawn_blocking(move || {
+                    let result = (|| {
+                        let mut file = tempfile::tempfile()?;
+                        nar::validate(&mut nar::Tee(&mut reader, &mut file))?;
+                        file.rewind()?;
+                        Ok::<_, anyhow::Error>(file)
+                    })();
+                    // Keep the pipe open until the parser result is observable.
+                    (reader, result)
                 });
-                let pull =
-                    r.transport
-                        .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
-                            tokio::time::sleep(policy.delay(retry))
-                        });
-                let (size, checked) = tokio::join!(pull, checked);
-                return Ok((checked??, verified_identity(layer, size?)?));
+                let pull = r.transport.pull_verified(
+                    &r.reference,
+                    layer,
+                    writer,
+                    policy.policy(),
+                    |retry| tokio::time::sleep(policy.delay(retry)),
+                );
+                tokio::pin!(pull);
+                // A failed producer closes the pipe and makes the parser see
+                // EOF. An early parser failure must instead cancel the pull.
+                return tokio::select! {
+                    parsed = &mut checked => Ok((parsed?.1?, verified_identity(layer, pull.await?)?)),
+                    size = &mut pull => {
+                        let identity = verified_identity(layer, size?)?;
+                        Ok((checked.await?.1?, identity))
+                    }
+                };
             }
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
             let size = r
@@ -195,13 +209,20 @@ impl ResolvedSource {
             .and_then(|v| v.as_u64())
             .context("missing source narSize")?;
         ensure!(expected_size < u64::MAX, "source narSize is too large");
-        ensure!(
-            config.get("narHash").and_then(|v| v.as_str()).is_some(),
-            "missing source narHash"
-        );
-        let (raw, identity) = if compression == Compression::None {
-            raw_layer.await?
-        } else {
+        let expected_hash = config
+            .get("narHash")
+            .and_then(|v| v.as_str())
+            .context("missing source narHash")?;
+        if compression == Compression::None {
+            let declared = verified_identity(layer, expected_size)?;
+            ensure!(
+                expected_hash == declared.sri(),
+                "decoded source NAR identity mismatch"
+            );
+            let (file, identity) = raw_layer.await?;
+            return Ok((file, id, identity));
+        }
+        let (raw, identity) = {
             let (reader, writer) = tokio::io::duplex(256 * 1024);
             let mut reader = SourceReader::new(reader);
             let decoded = tokio::task::spawn_blocking(move || {
@@ -222,8 +243,7 @@ impl ResolvedSource {
             decoded.context("source decoder worker failed")??
         };
         ensure!(
-            config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
-                && expected_size == identity.size,
+            expected_hash == identity.sri() && expected_size == identity.size,
             "decoded source NAR identity mismatch"
         );
         Ok((raw, id, identity))

@@ -700,6 +700,12 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
+    if let Commands::Cache {
+        command: CacheCommand::Publish { to, .. } | CacheCommand::Import { to, .. },
+    } = &cli.command
+    {
+        strata::validate_cache_destination(to)?;
+    }
     let (settings, policy, plugin) = match &cli.command {
         // Credential management resolves only the native credential path.
         Commands::Registry { .. } => (
@@ -772,7 +778,7 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Publish { to, paths },
         } => {
-            let copy = |destination: &str| -> Result<()> {
+            let copy = |destination: &str, paths: &[String]| -> Result<()> {
                 let status = Command::new("nix")
                     .args([
                         "--extra-experimental-features",
@@ -782,45 +788,43 @@ fn main() -> Result<()> {
                         destination,
                         "--",
                     ])
-                    .args(&paths)
+                    .args(paths)
                     .status()?;
                 ensure!(status.success(), "native closure copy failed");
                 Ok(())
             };
-            let references = if plugin
-                && (to.starts_with("oci://") || to.starts_with("oci+http://"))
-            {
-                let mut registry = Registry::new(&to, &settings)?;
-                ensure!(
-                    to == format!(
-                        "{}://{}/{}",
-                        registry.protocol,
-                        registry.reference.registry(),
-                        registry.reference.repository()
-                    ),
-                    "cache publication requires a repository without a tag or digest"
-                );
-                copy(&to)?;
-                let closure = Command::new("nix")
-                    .args([
-                        "--extra-experimental-features",
-                        "nix-command",
-                        "path-info",
-                        "--recursive",
-                        "--",
-                    ])
-                    .args(&paths)
-                    .output()?;
-                std::io::stderr().write_all(&closure.stderr)?;
-                ensure!(closure.status.success(), "cannot enumerate native closure");
-                runtime()?.block_on(
-                    policy.read(registry.cache_references(std::str::from_utf8(&closure.stdout)?)),
-                )?
-            } else {
-                let directory = tempfile::tempdir()?;
-                copy(file_cache_url(directory.path())?.as_str())?;
-                runtime()?.block_on(publish_cache(&to, &settings, directory.path()))?
-            };
+            let references =
+                if plugin && (to.starts_with("oci://") || to.starts_with("oci+http://")) {
+                    // Resolve mutable installables only once. Both the closure
+                    // observation and copy use the resulting native store paths.
+                    let path_info = |args: &[&str], paths: &[String]| -> Result<Vec<u8>> {
+                        let output = Command::new("nix")
+                            .args(["--extra-experimental-features", "nix-command", "path-info"])
+                            .args(args)
+                            .arg("--")
+                            .args(paths)
+                            .output()?;
+                        std::io::stderr().write_all(&output.stderr)?;
+                        ensure!(output.status.success(), "cannot resolve native store paths");
+                        Ok(output.stdout)
+                    };
+                    let roots = String::from_utf8(path_info(&[], &paths)?)?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    ensure!(!roots.is_empty(), "empty native roots");
+                    let closure = strata::NativeClosure::parse(
+                        &path_info(&["--recursive", "--json", "--json-format", "1"], &roots)?,
+                        &roots,
+                    )?;
+                    copy(&to, &roots)?;
+                    let registry = Registry::new(&to, &settings)?;
+                    runtime()?.block_on(policy.read(registry.cache_references(closure)))?
+                } else {
+                    let directory = tempfile::tempdir()?;
+                    copy(file_cache_url(directory.path())?.as_str(), &paths)?;
+                    runtime()?.block_on(publish_cache(&to, &settings, directory.path()))?
+                };
             for reference in references {
                 println!("{reference}");
             }

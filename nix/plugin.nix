@@ -29,6 +29,9 @@ stdenv.mkDerivation {
   dontConfigure = true;
   buildPhase = ''
     runHook preBuild
+    # Only the upstream SDK provides aws-lc.pc. Resolve the static archive's
+    # dependencies once and fail here if pkg-config cannot supply the flags.
+    transportLibs="$(pkg-config --libs ${lib.optionalString (variant == "upstream") "aws-lc"} libzstd liblzma)"
     $CXX ${
       if stdenv.hostPlatform.isDarwin then "-dynamiclib -undefined dynamic_lookup" else "-shared"
     } -fPIC -O2 -Wall -Wextra \
@@ -36,13 +39,12 @@ stdenv.mkDerivation {
       -DSTRATA_NIX_VERSION='"${if variant == "determinate" then "2.35.6" else nix.version}"' \
       $(pkg-config --cflags nix-store nix-fetchers) -I${transport}/include \
       plugin/strata.cc plugin/source.cc plugin/store.cc ${transport}/lib/libstrata.a \
-      ${lib.optionalString (variant == "upstream") "$(pkg-config --libs aws-lc)"} \
-      $(pkg-config --libs libzstd liblzma) -lpthread -lm \
+      $transportLibs -lpthread -lm \
       ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
       ${lib.optionalString stdenv.hostPlatform.isDarwin "-framework Security -framework CoreFoundation -framework SystemConfiguration"} \
       -o libstrata-nix.so
     $CXX -std=c++17 -UNDEBUG -I${transport}/include tests/bridge.cc ${transport}/lib/libstrata.a \
-      $(pkg-config --libs aws-lc libzstd liblzma) -lpthread -lm \
+      $transportLibs -lpthread -lm \
       ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
       ${lib.optionalString stdenv.hostPlatform.isDarwin "-framework Security -framework CoreFoundation -framework SystemConfiguration"} \
       -o bridge-check

@@ -173,6 +173,35 @@ fn content_address(value: &str) -> Result<()> {
     Ok(())
 }
 
+// Both SDKs serialize a content address with the same method and
+// algorithm, but canonicalize the hash component to Nix32.
+pub(crate) fn same_content_address(left: &str, right: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    fn canonical(value: &str) -> Option<(&str, String)> {
+        content_address(value).ok()?;
+        let (prefix, hash) = value.rsplit_once(':')?;
+        let bytes = match prefix.rsplit(':').next()? {
+            "md5" => 16,
+            "sha1" => 20,
+            "sha256" | "blake3" => 32,
+            "sha512" => 64,
+            _ => return None,
+        };
+        if hash.len() == (bytes * 8usize).div_ceil(5) {
+            return Some((prefix, hash.into()));
+        }
+        let decoded = if hash.len() == bytes * 2 {
+            (0..bytes)
+                .map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).ok())
+                .collect::<Option<Vec<_>>>()?
+        } else {
+            STANDARD.decode(hash).ok()?
+        };
+        Some((prefix, crate::nix_base32(&decoded)))
+    }
+    left == right || canonical(left).is_some_and(|v| canonical(right) == Some(v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

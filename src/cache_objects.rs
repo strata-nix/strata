@@ -211,16 +211,8 @@ pub(crate) async fn exists_verified(
     pool: Option<&ReadPool>,
 ) -> Result<()> {
     let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
-    if kind.is_metadata() && r.transport.has_shared_reader() {
-        return crate::recovery::read(|| {
-            r.transport
-                .prefetch_blob(&r.reference, &payload, crate::MAX_METADATA_BYTES)
-        })
-        .await
-        .context(ExistingCacheArtifact);
-    }
-    // No reusable reader, or an unbounded log. Verify the typed config
-    // and check availability now. The actual read verifies all body bytes.
+    // Existence is a fresh availability observation. A consuming read
+    // separately authenticates the complete payload.
     let present = crate::recovery::read(|| r.transport.blob_exists(&r.reference, &payload.digest))
         .await
         .context(ExistingCacheArtifact)?;
@@ -246,6 +238,33 @@ pub(crate) async fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_existence_checks_require_fresh_payload_availability() {
+        let key = "debuginfo/0000000000000000000000000000000000000000.debug";
+        let kind = Kind::DebugInfo;
+        let layer = artifact::config_descriptor(kind.media_type(), b"{}").unwrap();
+        let config = serde_json::to_vec(&config(key, kind)).unwrap();
+        let (manifest, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, manifest.clone()),
+            ("HEAD", 200, vec![]),
+            ("GET", 200, manifest),
+            ("HEAD", 404, vec![]),
+        ]);
+        let pool = ReadPool::default();
+        crate::runtime().unwrap().block_on(async {
+            let settings = TransportSettings::default();
+            exists_verified(&repo, &settings, key, kind, Some(&pool))
+                .await
+                .unwrap();
+            let error = exists_verified(&repo, &settings, key, kind, Some(&pool))
+                .await
+                .unwrap_err();
+            assert!(error.is::<ExistingCacheArtifact>());
+        });
+        server.join().unwrap();
+    }
 
     #[test]
     fn recognizes_native_keys_and_separates_package_namespace() {

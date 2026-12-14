@@ -44,7 +44,7 @@ fn present_data<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<S
     String::deserialize(d).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Compression {
     None,
     Zstd,
@@ -131,6 +131,13 @@ pub(crate) fn encode_manifest(
         layers: vec![n],
         ..Default::default()
     };
+    serialize_manifest(m, config)
+}
+
+pub(crate) fn serialize_manifest(
+    m: OciImageManifest,
+    config: &[u8],
+) -> Result<(Vec<u8>, OciDescriptor)> {
     let bytes = if config.len() <= MAX_EMBEDDED_CONFIG_BYTES {
         // Use the standard OCI descriptor type only at the wire boundary.
         // The original descriptors and all blob transport APIs stay intact.
@@ -149,7 +156,6 @@ pub(crate) fn encode_manifest(
 
 // Caller has already applied the Strata metadata budget to the descriptor.
 pub(crate) fn verify_embedded_config(d: &OciDescriptor, data: &str) -> Result<Vec<u8>> {
-    validate_descriptor(d, false)?;
     let size = usize::try_from(d.size)?;
     let encoded_size = size
         .div_ceil(3)
@@ -221,6 +227,32 @@ mod tests {
             config_bytes
         );
         (bytes, id)
+    }
+
+    #[test]
+    fn signing_serialization_keeps_the_subject_and_annotations() {
+        let layer = config_descriptor(NAR, b"nar").unwrap();
+        let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"prior").unwrap();
+        let (mut m, _, _) =
+            decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
+                .unwrap();
+        let annotations =
+            std::collections::BTreeMap::from([("fixture".into(), "preserved".into())]);
+        m.subject = Some(config_descriptor(MANIFEST, b"subject").unwrap());
+        m.annotations = Some(annotations.clone());
+        m.config = config_descriptor(NARINFO, b"signed").unwrap();
+        m.config.annotations = Some(annotations.clone());
+        let (bytes, _) = serialize_manifest(m, b"signed").unwrap();
+        let (m, _, data) =
+            decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
+                .unwrap();
+        assert_eq!(m.subject.unwrap().digest, digest(b"subject"));
+        assert_eq!(m.annotations, Some(annotations.clone()));
+        assert_eq!(m.config.annotations, Some(annotations));
+        assert_eq!(
+            verify_embedded_config(&m.config, &data.unwrap()).unwrap(),
+            b"signed"
+        );
     }
 
     #[test]

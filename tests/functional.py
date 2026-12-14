@@ -279,9 +279,40 @@ try:
         declared.write_text("FOD_OK")
         expected_hash = run("nix", "hash", "file", "--type", "sha256", "--base16", str(declared))
         fixed_path = run("nix-store", "--add-fixed", "sha256", str(declared))
-        fixed_ref = run("strata", "cache", "publish", "--to", translation_repo, fixed_path).splitlines()[-1]
+        for selector in (":tag", ":latest", "@sha256:" + "a" * 64, ":tag@sha256:" + "b" * 64):
+            for action, env in [("publish", os.environ), ("publish", os.environ | {"NIX_CONFIG": config}),
+                                ("import", os.environ)]:
+                invalid = subprocess.run(["strata", "cache", action, "--to", translation_repo + selector,
+                                          str(root / "unavailable")], capture_output=True, text=True, env=env)
+                assert invalid.returncode and "without a tag or digest" in invalid.stderr and not invalid.stdout
+        # Change an ordinary result link after native root resolution.
+        # Copy and receipt lookup must still use the original store path.
+        link = root / "moving-result"
+        link.symlink_to(fixed_path)
+        wrapper = root / "resolve-once"
+        wrapper.mkdir()
+        real_nix = shutil.which("nix")
+        (wrapper / "nix").write_text(f"""#!{sys.executable}
+import os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+nix = {real_nix!r}
+link = Path({str(link)!r})
+if 'path-info' in args and str(link) in args:
+    subprocess.run([nix, *args], check=True)
+    link.unlink()
+    link.symlink_to({os.environ["STRATA_FIXTURE_TOOLS"]!r})
+else:
+    os.execv(nix, [nix, *args])
+""")
+        (wrapper / "nix").chmod(0o700)
+        fixed_ref = run("strata", "cache", "publish", "--to", translation_repo, str(link),
+                        env=os.environ | {"PATH": str(wrapper) + ":" + os.environ["PATH"]}).splitlines()[-1]
+        assert link.resolve() == Path(os.environ["STRATA_FIXTURE_TOOLS"])
         assert fixed_ref.startswith(translation_repo + "@sha256:")
         _, fixed_config = metadata_config(fixed_ref)
+        assert ("StorePath: " + fixed_path).encode() in fixed_config.splitlines()
+        assert run("strata", "cache", "publish", "--to", translation_repo, fixed_path) == fixed_ref
         # With no loaded OCI plugin the same command exports a native file cache.
         fallback_repo = registry_host + "/standalone-closure"
         fallback_ref = run("strata", "cache", "publish", "--to", fallback_repo, fixed_path,
@@ -550,6 +581,39 @@ try:
                 assert local_signed[path][field] == imported_signed[path][field], (path, field)
         receipts.append({"checked_import_closure": {"paths": sorted(imported_signed),
                          "root_has_self_reference": True, "native_metadata_preserved": True}})
+        # The native serializer canonicalizes a valid imported SRI hash,
+        # decimal size and reference ordering. Preserve the original spelling
+        # and manifest annotations when adding the native signature.
+        equivalent_repo = registry_host + "/equivalent-import"
+        lines = original_root.decode().splitlines()
+        replacements = {"NarHash": local_signed[output]["narHash"],
+                        "NarSize": "0" + str(local_signed[output]["narSize"]),
+                        "References": " ".join(reversed(references))}
+        equivalent = "".join(k + ": " + replacements.get(k, v) + "\n"
+                             for k, v in (line.split(": ", 1) for line in lines))
+        try:
+            root_info.write_text(equivalent)
+            run("strata", "cache", "import", "--to", equivalent_repo, str(stock_cache_dir))
+        finally:
+            root_info.write_bytes(original_root)
+        tag = root_key.removesuffix(".narinfo")
+        target = equivalent_repo + ":" + tag
+        envelope, before = metadata_config(target)
+        envelope["annotations"] = {"org.opencontainers.image.title": "fixture"}
+        envelope["config"]["annotations"] = {"fixture": "preserve"}
+        put = urllib.request.Request("http://127.0.0.1:15000/v2/equivalent-import/manifests/" + tag,
+            data=json.dumps(envelope).encode(), method="PUT",
+            headers={"Authorization": "Basic " + auth, "Content-Type": envelope["mediaType"]})
+        with urllib.request.urlopen(put) as response:
+            assert response.status == 201
+        signer = root / "import-sign-key"
+        run("nix-store", "--generate-binary-cache-key", "import-sign", str(signer), str(root / "import-sign-public"))
+        run("nix", "store", "sign", "--store", equivalent_repo, "--key-file", str(signer), output)
+        signed, after = metadata_config(target)
+        assert after.startswith(before + b"Sig: import-sign:")
+        assert signed["annotations"] == envelope["annotations"] and signed["layers"] == envelope["layers"]
+        assert signed["config"]["annotations"] == envelope["config"]["annotations"]
+        receipts.append({"equivalent_import_signed": True, "original_bytes_and_annotations": True})
         http_requests = []
         class StockCacheHandler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):

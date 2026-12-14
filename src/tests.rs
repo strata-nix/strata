@@ -768,7 +768,11 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
             if compression == Compression::Zstd {
                 assert_eq!(proof.encoded, original.encoded);
             }
-            let normalized = package_metadata(&text, compression, &proof).unwrap();
+            let normalized = rewritten_metadata(
+                &text,
+                &proof.descriptor().unwrap(),
+                (compression != Compression::Zstd).then_some(&proof.encoded),
+            );
             check_narinfo(&fields(&normalized).unwrap(), h, false).unwrap();
             parse_nar_key(fields(&normalized).unwrap()["URL"]).unwrap();
             validate_cache_fields(&normalized, &proof).unwrap();
@@ -820,7 +824,7 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         narinfo_syntax::validate(&original).unwrap();
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
-        let rewritten = rewritten_metadata(&original, &descriptor);
+        let rewritten = rewritten_metadata(&original, &descriptor, None);
         check_narinfo(&fields(&rewritten).unwrap(), h, false).unwrap();
         parse_nar_key(fields(&rewritten).unwrap()["URL"]).unwrap();
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
@@ -902,4 +906,115 @@ fn content_identity() {
         digest(b"hello"),
         "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     );
+}
+
+/// A finite loopback transcript. Closing the listener after the last reply
+/// also turns unexpected additional reads into ordinary connection errors.
+pub(crate) fn registry_responses(
+    responses: Vec<(&'static str, u16, Vec<u8>)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let repo = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (method, status, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{method} /v2/cache/"))
+            );
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (repo, server)
+}
+
+#[test]
+fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_failure() {
+    let raw = nar::regular_file();
+    let layer = artifact::config_descriptor(NAR, &raw).unwrap();
+    let hash = oci_transport::reader_identity(&mut raw.as_slice())
+        .unwrap()
+        .sri();
+    for (size, expected, transfer) in [
+        (raw.len() + 1, hash.clone(), false),
+        (
+            raw.len(),
+            FileIdentity {
+                hash: [1; 32],
+                size: 0,
+            }
+            .sri(),
+            false,
+        ),
+        (raw.len(), hash, true),
+    ] {
+        let config = serde_json::json!({"version":2,"narSize":size,"narHash":expected});
+        let (manifest, _) = artifact::encode_manifest(
+            SOURCE,
+            SOURCE_CONFIG_V2,
+            layer.clone(),
+            &serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let mut replies = vec![("GET", 200, manifest)];
+        if transfer {
+            replies.push(("GET", 503, vec![]));
+        }
+        let (repo, server) = registry_responses(replies);
+        let error = runtime()
+            .unwrap()
+            .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+            .unwrap_err();
+        if transfer {
+            assert!(
+                matches!(
+                    error.downcast_ref::<oci_client::errors::OciDistributionError>(),
+                    Some(oci_client::errors::OciDistributionError::ServerError { code: 503, .. })
+                ),
+                "{error:#}"
+            );
+        } else {
+            assert!(error.to_string().contains("mismatch"), "{error:#}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn receipt_requires_available_payload_even_when_metadata_is_complete() {
+    let hash = "00000000000000000000000000000000";
+    let path = format!("/nix/store/{hash}-fixture");
+    let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
+    let text = format!(
+        "StorePath: {path}\nNarSize: 7\nNarHash: {}\nURL: {}\nCompression: none\n",
+        layer.digest,
+        nar_key(&layer)
+    );
+    let local =
+        serde_json::json!({&path:{"narSize":7,"narHash":layer.digest,"references":[],"ca":null}});
+    let closure = NativeClosure::parse(&serde_json::to_vec(&local).unwrap(), &[path]).unwrap();
+    let (manifest, _) = artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
+    let (repo, server) = registry_responses(vec![("GET", 200, manifest), ("HEAD", 404, vec![])]);
+    let r = Registry::new(&repo, &Default::default()).unwrap();
+    let error = runtime()
+        .unwrap()
+        .block_on(r.cache_references(closure))
+        .unwrap_err();
+    assert!(error.to_string().contains("unavailable"), "{error:#}");
+    server.join().unwrap();
 }
