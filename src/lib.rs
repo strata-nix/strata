@@ -347,15 +347,12 @@ impl Registry {
         )
     }
     async fn config_bytes(&self, d: &OciDescriptor, data: Option<String>) -> Result<Vec<u8>> {
-        ensure_metadata_size(d)?;
         if let Some(data) = data {
+            ensure_metadata_size(d)?;
             artifact::verify_embedded_config(d, &data)
         } else {
-            recovery::read(|| {
-                self.transport
-                    .pull_blob_bytes(&self.reference, d, MAX_METADATA_BYTES)
-            })
-            .await
+            let blob = metadata_blob(d)?;
+            recovery::read(|| blob.pull(&self.transport, &self.reference)).await
         }
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {

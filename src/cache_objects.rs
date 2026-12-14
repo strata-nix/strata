@@ -135,7 +135,7 @@ pub(crate) async fn put_bytes(
     pool: Option<&ReadPool>,
 ) -> Result<()> {
     ensure!(kind.is_metadata(), "build logs require streaming upload");
-    crate::ensure_metadata_length(bytes.len() as u64)?;
+    // Both native adapters admit these bytes through read_metadata_upload.
     let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
     let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     if !r.available(&descriptor).await? {
@@ -153,29 +153,31 @@ pub(crate) async fn put_bytes(
     Ok(())
 }
 
-async fn checked_object(
+async fn object_manifest(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
     pool: Option<&ReadPool>,
-) -> Result<(Registry, oci_client::manifest::OciDescriptor)> {
+) -> Result<(Registry, oci_transport::OciImageManifest, Option<String>)> {
     let r = Registry::open(&reference(repository, key), settings, pool).await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;
-    let payload = manifest
-        .layers
-        .into_iter()
-        .next()
-        .expect("validated single layer");
-    if kind.is_metadata() {
-        crate::ensure_metadata_size(&payload)?;
-    }
+    Ok((r, manifest, data))
+}
+
+async fn check_config(
+    r: &Registry,
+    descriptor: &oci_transport::OciDescriptor,
+    data: Option<String>,
+    key: &str,
+    kind: Kind,
+) -> Result<()> {
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
     let metadata = r
-        .config_bytes(&manifest.config, data)
+        .config_bytes(descriptor, data)
         .await
         .context(ExistingCacheArtifact)?;
     let actual: Config = serde_json::from_slice(&metadata)?;
@@ -183,7 +185,7 @@ async fn checked_object(
         actual == config(key, kind),
         "native cache-file key or kind mismatch"
     );
-    Ok((r, payload))
+    Ok(())
 }
 
 pub(crate) async fn get_bytes(
@@ -194,13 +196,13 @@ pub(crate) async fn get_bytes(
     pool: Option<&ReadPool>,
 ) -> Result<Vec<u8>> {
     ensure!(kind.is_metadata(), "cache file is not bounded metadata");
-    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
-    crate::recovery::read(|| {
-        r.transport
-            .pull_blob_bytes(&r.reference, &payload, crate::MAX_METADATA_BYTES)
-    })
-    .await
-    .context(ExistingCacheArtifact)
+    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
+    // Reject an oversized layer before fetching even an external side-file config.
+    let payload = crate::metadata_blob(&manifest.layers[0])?;
+    check_config(&r, &manifest.config, data, key, kind).await?;
+    crate::recovery::read(|| payload.pull(&r.transport, &r.reference))
+        .await
+        .context(ExistingCacheArtifact)
 }
 
 pub(crate) async fn exists_verified(
@@ -210,10 +212,15 @@ pub(crate) async fn exists_verified(
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
+    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
+    let payload = &manifest.layers[0];
+    if kind.is_metadata() {
+        crate::ensure_metadata_size(payload)?;
+    }
+    check_config(&r, &manifest.config, data, key, kind).await?;
     // Existence is a fresh availability observation. A consuming read
     // separately authenticates the complete payload.
-    let present = r.available(&payload).await.context(ExistingCacheArtifact)?;
+    let present = r.available(payload).await.context(ExistingCacheArtifact)?;
     ensure!(present, ExistingCacheArtifact);
     Ok(())
 }
@@ -229,13 +236,43 @@ pub(crate) async fn get(
         let bytes = get_bytes(repository, settings, key, kind, pool).await?;
         return oci_transport::spool(&mut bytes.as_slice());
     }
-    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
-    r.blob(&payload).await.context(ExistingCacheArtifact)
+    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
+    check_config(&r, &manifest.config, data, key, kind).await?;
+    r.blob(&manifest.layers[0])
+        .await
+        .context(ExistingCacheArtifact)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_metadata_layer_fails_before_external_config_lookup() {
+        let key = "00000000000000000000000000000000.ls";
+        let kind = Kind::NarListing;
+        let mut layer = artifact::config_descriptor(kind.media_type(), b"{}").unwrap();
+        layer.size = crate::MAX_METADATA_BYTES as i64 + 1;
+        let (manifest, _) =
+            artifact::encode_manifest(ARTIFACT, CONFIG, layer, &vec![b' '; 65536]).unwrap();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, manifest.clone()),
+            ("GET", 200, manifest),
+        ]);
+        let settings = TransportSettings::default();
+        crate::runtime().unwrap().block_on(async {
+            let read = get_bytes(&repo, &settings, key, kind, None)
+                .await
+                .unwrap_err();
+            let exists = exists_verified(&repo, &settings, key, kind, None)
+                .await
+                .unwrap_err();
+            for error in [read, exists] {
+                assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
+            }
+        });
+        server.join().unwrap();
+    }
 
     #[test]
     fn repeated_existence_checks_require_fresh_payload_availability() {

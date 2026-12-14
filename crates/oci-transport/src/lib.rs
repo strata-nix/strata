@@ -27,6 +27,28 @@ use tokio_util::io::ReaderStream;
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+/// A descriptor admitted for an in-memory read. Borrow it so the size and
+/// digest cannot change between admission and transfer (including retries).
+pub struct BoundedBlob<'a>(&'a OciDescriptor);
+
+impl<'a> BoundedBlob<'a> {
+    pub fn new(d: &'a OciDescriptor, limit: u64) -> Result<Self> {
+        crate::validate_descriptor(d, false)?;
+        ensure!(d.size as u64 <= limit, "blob exceeds memory limit");
+        Ok(Self(d))
+    }
+
+    pub async fn pull(&self, transport: &Transport, reference: &Reference) -> Result<Vec<u8>> {
+        let mut output = streaming::ExpectedSizeWriter::new(Vec::new(), Some(self.0.size as u64));
+        transport
+            .client
+            .pull_blob(reference, self.0.digest.as_str(), &mut output)
+            .await?;
+        ensure!(output.matches_declared_size(), "blob identity mismatch");
+        Ok(output.into_inner())
+    }
+}
+
 #[derive(Clone)]
 pub struct Transport {
     client: Client,
@@ -122,15 +144,7 @@ impl Transport {
         d: &OciDescriptor,
         limit: u64,
     ) -> Result<Vec<u8>> {
-        crate::validate_descriptor(d, false)?;
-        let size = u64::try_from(d.size)?;
-        ensure!(size <= limit, "blob exceeds memory limit");
-        let mut output = streaming::ExpectedSizeWriter::new(Vec::new(), Some(size));
-        self.client
-            .pull_blob(reference, d.digest.as_str(), &mut output)
-            .await?;
-        ensure!(output.matches_declared_size(), "blob identity mismatch");
-        Ok(output.into_inner())
+        BoundedBlob::new(d, limit)?.pull(self, reference).await
     }
 
     /// Verify a complete known-size blob without retaining its payload.

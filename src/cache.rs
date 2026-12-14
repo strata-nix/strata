@@ -783,7 +783,6 @@ async fn put_narinfo_text(
         publication_proof(&r, scope, n, decoded, compression, uploads).await?;
     validate_proof_fields(&f, compression, &proof)?;
     let rewritten = rewritten_metadata(&text, &descriptor, None)?;
-    ensure_metadata_length(rewritten.len() as u64)?;
     ensure!(proof.raw.size > 0, "invalid native NarSize");
     r.reference = Reference::with_tag(
         r.reference.registry().to_owned(),
@@ -1096,6 +1095,11 @@ fn check_layer(
 
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) fn metadata_blob(d: &OciDescriptor) -> Result<oci_transport::BoundedBlob<'_>> {
+    // Typed manifest decoding has already validated the descriptor.
+    oci_transport::BoundedBlob::new(d, MAX_METADATA_BYTES)
+        .context("Strata metadata exceeds 16 MiB limit")
+}
 pub(super) fn ensure_metadata_size(descriptor: &OciDescriptor) -> Result<()> {
     // Typed manifest decoding has already validated the descriptor.
     ensure_metadata_length(descriptor.size as u64)

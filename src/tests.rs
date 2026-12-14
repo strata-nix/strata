@@ -1097,3 +1097,45 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn metadata_config_limit_applies_before_decode_or_fetch() {
+    let body = vec![b'x'; MAX_METADATA_BYTES as usize];
+    let mut descriptor = artifact::config_descriptor(NARINFO, &body).unwrap();
+    let (repo, server) = registry_responses(vec![("GET", 200, body.clone())]);
+    let registry = Registry::new(&repo, &Default::default()).unwrap();
+    runtime().unwrap().block_on(async {
+        descriptor.size += 1;
+        for data in [None, Some(String::new())] {
+            let error = registry.config_bytes(&descriptor, data).await.unwrap_err();
+            assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
+        }
+        descriptor.size -= 1;
+        assert_eq!(
+            registry.config_bytes(&descriptor, None).await.unwrap(),
+            body
+        );
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn native_metadata_unknown_size_stops_at_first_excess_byte() {
+    for size in [MAX_METADATA_BYTES, MAX_METADATA_BYTES + 1] {
+        let mut remaining = size;
+        let result = read_metadata_upload(
+            |buffer, count| {
+                *count = buffer.len().min(remaining as usize);
+                remaining -= *count as u64;
+                0
+            },
+            0,
+        );
+        assert_eq!(remaining, 0);
+        if size == MAX_METADATA_BYTES {
+            assert_eq!(result.unwrap().len() as u64, size);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("metadata limit"));
+        }
+    }
+}
