@@ -441,6 +441,10 @@ fn non_missing_status_envelopes_remain_errors() {
 #[test]
 #[ignore = "requires disposable registry in STRATA_TEST_REGISTRY and STRATA_TEST_NETRC credentials"]
 fn registry_cache_miss() {
+    extern "C" fn reject_unexpected_bytes(_: *mut c_void, _: *const u8, _: usize) -> i32 {
+        -1
+    }
+
     let repository = CString::new(std::env::var("STRATA_TEST_REGISTRY").unwrap()).unwrap();
     let netrc_file = CString::new(std::env::var("STRATA_TEST_NETRC").unwrap()).unwrap();
     let ca_file = CString::new("").unwrap();
@@ -457,7 +461,7 @@ fn registry_cache_miss() {
             repository.as_ptr(),
             &settings,
             key.as_ptr(),
-            None,
+            Some(reject_unexpected_bytes),
             std::ptr::null_mut(),
             &mut error,
         )
