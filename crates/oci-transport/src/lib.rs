@@ -27,8 +27,16 @@ use tokio_util::io::ReaderStream;
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+struct Prefetched {
+    reference: String,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
 pub struct Transport {
     client: Client,
+    // At most one bounded payload, shared only by readers of this client.
+    prefetched: std::sync::Arc<std::sync::Mutex<Option<Prefetched>>>,
 }
 
 impl Transport {
@@ -36,13 +44,19 @@ impl Transport {
         // Configure the standard HTTP client before constructing OCI's transport.
         // Configuration errors are returned rather than falling back to defaults.
         let client = http_transport::new(config)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            prefetched: Default::default(),
+        })
     }
 
     /// Constrain credential-bearing requests (including token exchanges) to one HTTPS origin.
     pub fn for_credential_origin(config: ClientConfig, authority: &str) -> Result<Self> {
         let client = http_transport::for_credential_origin(config, authority)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            prefetched: Default::default(),
+        })
     }
 
     /// Reuse only a matching standard HTTP transport in an owned read session.
@@ -50,7 +64,10 @@ impl Transport {
     /// the same I/O runtime alive until all pooled reads have completed.
     pub fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> Result<Self> {
         let client = http_transport::new_pooled(config, pool, scope)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            prefetched: Default::default(),
+        })
     }
 
     /// Share this client's HTTP and token state only if its registry
@@ -60,6 +77,7 @@ impl Transport {
             .try_bind_auth(reference.resolve_registry(), auth)
             .then(|| Self {
                 client: self.client.clone(),
+                prefetched: self.prefetched.clone(),
             })
     }
 
@@ -92,6 +110,27 @@ impl Transport {
             .await?)
     }
 
+    /// Can a subsequent read share the result with this client?
+    pub fn has_shared_reader(&self) -> bool {
+        std::sync::Arc::strong_count(&self.prefetched) > 1
+    }
+
+    /// Save one verified probe for a subsequent read of the same immutable blob.
+    pub async fn prefetch_blob(
+        &self,
+        reference: &Reference,
+        d: &OciDescriptor,
+        limit: u64,
+    ) -> Result<()> {
+        let bytes = self.pull_blob_bytes(reference, d, limit).await?;
+        *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()) = Some(Prefetched {
+            reference: reference.whole(),
+            digest: d.digest.clone(),
+            bytes,
+        });
+        Ok(())
+    }
+
     /// Fetch a known-size descriptor in memory, enforcing the caller's limit
     /// before allocating and the exact descriptor length during the transfer.
     pub async fn pull_blob_bytes(
@@ -103,6 +142,18 @@ impl Transport {
         crate::validate_descriptor(d, false)?;
         let size = u64::try_from(d.size)?;
         ensure!(size <= limit, "blob exceeds memory limit");
+        let cached = self
+            .prefetched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|item| {
+                item.digest == d.digest
+                    && item.bytes.len() as u64 == size
+                    && item.reference == reference.whole()
+            });
+        if let Some(item) = cached {
+            return Ok(item.bytes);
+        }
         let mut output = streaming::ExpectedSizeWriter::new(Vec::new(), Some(size));
         self.client
             .pull_blob(reference, d.digest.as_str(), &mut output)
@@ -330,6 +381,62 @@ mod tests {
             });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn prefetched_metadata_reuses_one_verified_body_on_the_bound_reader() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reference: Reference = format!("{}/cache:item", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let descriptor = config_descriptor("application/json", b"{}").unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+        });
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let transport = Transport::new(ClientConfig {
+                    protocol: oci_client::client::ClientProtocol::Http,
+                    ..Default::default()
+                })
+                .unwrap();
+                let reader = transport
+                    .try_clone_for_read(&reference, &RegistryAuth::Anonymous)
+                    .unwrap();
+                transport
+                    .prefetch_blob(&reference, &descriptor, 2)
+                    .await
+                    .unwrap();
+                worker.join().unwrap();
+                assert!(
+                    reader
+                        .pull_blob_bytes(&reference, &descriptor, 1)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    reader
+                        .pull_blob_bytes(&reference, &descriptor, 2)
+                        .await
+                        .unwrap(),
+                    b"{}"
+                );
+                assert!(transport.prefetched.lock().unwrap().is_none());
+            });
     }
 
     #[test]

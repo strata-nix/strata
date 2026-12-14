@@ -2,7 +2,6 @@
 use crate::transport::ReadPool;
 use crate::{ExistingCacheArtifact, Registry, TransportSettings, artifact, store_hash};
 use anyhow::{Context, Result, ensure};
-use oci_client::token_cache::RegistryOperation;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 
@@ -112,8 +111,8 @@ pub(crate) async fn put(
     let descriptor = identity.descriptor(kind.media_type())?;
     let r = Registry::open(&reference(repository, key), settings, None).await?;
     r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
+        .store_auth_if_needed(&r.reference, &r.auth)
+        .await;
     r.upload_blob(file, &descriptor).await?;
     r.publish_metadata(
         ARTIFACT,
@@ -137,8 +136,8 @@ pub(crate) async fn put_bytes(
     let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
     let r = Registry::open(&reference(repository, key), settings, None).await?;
     r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
+        .store_auth_if_needed(&r.reference, &r.auth)
+        .await;
     if !r
         .transport
         .blob_exists(&r.reference, &descriptor.digest)
@@ -169,7 +168,6 @@ async fn checked_object(
     let (manifest, _, data) = r
         .manifest_with_layer_types(ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;
-    crate::ensure_metadata_size(&manifest.config)?;
     let payload = &manifest.layers[0];
     if kind.is_metadata() {
         crate::ensure_metadata_size(payload)?;
@@ -213,7 +211,21 @@ pub(crate) async fn exists_verified(
     pool: Option<&ReadPool>,
 ) -> Result<()> {
     let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
-    r.verify_blob(&payload).await.context(ExistingCacheArtifact)
+    if kind.is_metadata() && r.transport.has_shared_reader() {
+        return crate::recovery::read(|| {
+            r.transport
+                .prefetch_blob(&r.reference, &payload, crate::MAX_METADATA_BYTES)
+        })
+        .await
+        .context(ExistingCacheArtifact);
+    }
+    // No reusable reader, or an unbounded log. Verify the typed config
+    // and check availability now. The actual read verifies all body bytes.
+    let present = crate::recovery::read(|| r.transport.blob_exists(&r.reference, &payload.digest))
+        .await
+        .context(ExistingCacheArtifact)?;
+    ensure!(present, ExistingCacheArtifact);
+    Ok(())
 }
 
 pub(crate) async fn get(

@@ -87,8 +87,8 @@ impl Registry {
             "source publication requires a tag destination without a digest"
         );
         self.transport
-            .auth(&self.reference, &self.auth, RegistryOperation::Push)
-            .await?;
+            .store_auth_if_needed(&self.reference, &self.auth)
+            .await;
         let descriptor = source.proof.descriptor()?;
         self.upload_blob(source.file, &descriptor).await?;
         let config = serde_json::to_vec(

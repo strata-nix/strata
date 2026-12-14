@@ -348,8 +348,8 @@ pub(super) async fn put_nar(
     );
     let r = Registry::open(repository, settings, None).await?;
     r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
+        .store_auth_if_needed(&r.reference, &r.auth)
+        .await;
     let proof = match encoded {
         Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
         None => NarProof::inspect(&mut file, Compression::Zstd)?,
@@ -427,9 +427,6 @@ pub(super) async fn update_signatures(
         bail!("signing conflict: current narinfo fields or signatures differ");
     }
     ensure_metadata_length(rewritten.len() as u64)?;
-    r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
     ensure!(
         r.transport.blob_exists(&r.reference, &layer.digest).await?,
         "native NAR blob must be uploaded before narinfo"
@@ -455,8 +452,8 @@ async fn put_narinfo_text(
     );
     let mut r = Registry::open(repository, settings, None).await?;
     r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
+        .store_auth_if_needed(&r.reference, &r.auth)
+        .await;
     let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
     n.media_type = compression.media_type().into();
     if let Some(size) = f.get("FileSize") {
@@ -515,9 +512,6 @@ async fn inspect_remote_proof(
         std::io::copy(&mut reader, &mut std::io::sink())?;
         Ok::<_, anyhow::Error>(raw)
     });
-    r.transport
-        .store_auth_if_needed(&r.reference, &r.auth)
-        .await;
     let policy = recovery::policy();
     let staged =
         r.transport

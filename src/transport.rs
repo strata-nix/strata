@@ -110,7 +110,7 @@ impl ReadPool {
             move || crate::interrupt::blocking(move || pool.reader(plaintext, &args.0, &args.1));
         let scope = format!("{}/{}", reference.registry(), reference.repository());
         let Some(key) = PoolPolicy::with_separate_roots(&base_config(plaintext, settings), &scope)
-            .filter(|_| !settings.ca_file.is_empty())
+            .filter(|_| plaintext || !settings.ca_file.is_empty())
         else {
             return load().await;
         };
@@ -179,7 +179,7 @@ impl ReadPool {
             None => crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?,
         };
         let mut config = base_config(plaintext, settings);
-        if settings.ca_file.is_empty() {
+        if plaintext || settings.ca_file.is_empty() {
             state.bundle = Vec::new();
             return Ok((new_transport(config)?, auth));
         }
@@ -246,7 +246,7 @@ fn base_config(plaintext: bool, settings: &TransportSettings) -> ClientConfig {
 
 fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
     let mut config = base_config(plaintext, settings);
-    if !settings.ca_file.is_empty() {
+    if !plaintext && !settings.ca_file.is_empty() {
         let pem = std::fs::read(&settings.ca_file).context("read Nix ssl-cert-file")?;
         config.tls_certs_only = bundle_certificates(&pem)?;
     }
@@ -430,5 +430,10 @@ mod policy_tests {
             ..Default::default()
         };
         assert!(new(false, &settings).is_err());
+        assert!(new(true, &settings).is_ok());
+        let reference = "localhost:5000/cache:fixture".parse().unwrap();
+        let pool = ReadPool::default();
+        assert!(pool.reader(true, &settings, &reference).is_ok());
+        assert!(pool.reader(false, &settings, &reference).is_err());
     }
 }

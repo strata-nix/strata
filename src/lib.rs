@@ -30,11 +30,12 @@ mod nar;
 mod narinfo_syntax;
 mod netrc;
 pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
+#[cfg(test)]
+use oci_client::token_cache::RegistryOperation;
 use oci_client::{
     Reference,
     manifest::{OciDescriptor, OciImageManifest},
     secrets::RegistryAuth,
-    token_cache::RegistryOperation,
 };
 use std::{
     collections::BTreeMap,
@@ -282,9 +283,6 @@ impl Registry {
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(d.size >= 0, "negative OCI descriptor size");
         self.blob_optional_size(d).await
-    }
-    async fn verify_blob(&self, d: &OciDescriptor) -> Result<()> {
-        recovery::read(|| self.transport.pull_blob_discard(&self.reference, d)).await
     }
     async fn blob_optional_size(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(
