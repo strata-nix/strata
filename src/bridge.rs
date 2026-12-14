@@ -520,10 +520,12 @@ pub(super) fn nar_open(
                 result = crate::interrupt::scoped(signal, failures.run(async {
                     let r = Registry::open(&repository, &settings, Some(&pool)).await?;
                     r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
-                    r.transport.stage_blob(
+                    // Nix may start a read on its 512 KiB copy coroutine.
+                    // Keep the transfer state off that stack across polls.
+                    Box::pin(r.transport.stage_blob(
                         &r.reference, &d, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
-                    ).await.map(|_| ())
+                    )).await.map(|_| ())
                 })) => result,
             }
         })?;

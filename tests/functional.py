@@ -282,6 +282,12 @@ try:
         fixed_ref = run("strata", "cache", "publish", "--to", translation_repo, fixed_path).splitlines()[-1]
         assert fixed_ref.startswith(translation_repo + "@sha256:")
         _, fixed_config = metadata_config(fixed_ref)
+        # With no loaded OCI plugin the same command exports a native file cache.
+        fallback_repo = registry_host + "/standalone-closure"
+        fallback_ref = run("strata", "cache", "publish", "--to", fallback_repo, fixed_path,
+                           env=os.environ | {"NIX_CONFIG": config + "netrc-file = " + str(client_netrc) + "\n"})
+        assert fallback_ref.startswith(fallback_repo + "@sha256:")
+        assert metadata_config(fallback_ref)[1].splitlines()[0] == fixed_config.splitlines()[0]
         fixed_local = json.loads(run("nix", "path-info", "--json", "--json-format", "1", fixed_path))[fixed_path]
         fixed_remote = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", translation_repo, fixed_path))[fixed_path]
         assert fixed_local["ca"] is not None and fixed_local["ca"] == fixed_remote["ca"]

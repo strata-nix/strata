@@ -139,7 +139,7 @@ fn nix_setting(name: &str) -> Result<String> {
     );
     nix_setting_output(&output.stdout)
 }
-fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySettings)> {
+fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySettings, bool)> {
     let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
@@ -156,7 +156,9 @@ fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySetting
         "unable to resolve Nix transfer settings"
     );
     // The full configuration can contain unrelated secrets. Never print it.
-    parse_transport_settings(&serde_json::from_slice(&output.stdout)?)
+    let config = serde_json::from_slice(&output.stdout)?;
+    let (settings, policy) = parse_transport_settings(&config)?;
+    Ok((settings, policy, config.get(HELPER_SETTING).is_some()))
 }
 
 fn parse_transport_settings(
@@ -698,7 +700,7 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
-    let (settings, policy) = match &cli.command {
+    let (settings, policy, plugin) = match &cli.command {
         // Credential management resolves only the native credential path.
         Commands::Registry { .. } => (
             TransportSettings {
@@ -706,6 +708,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             Default::default(),
+            false,
         ),
         _ => transport_settings()?,
     };
@@ -769,20 +772,56 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Publish { to, paths },
         } => {
-            let directory = tempfile::tempdir()?;
-            let destination = file_cache_url(directory.path())?;
-            let status = Command::new("nix")
-                .args([
-                    "--extra-experimental-features",
-                    "nix-command",
-                    "copy",
-                    "--to",
-                    destination.as_str(),
-                ])
-                .args(paths)
-                .status()?;
-            ensure!(status.success(), "native closure export failed");
-            for reference in runtime()?.block_on(publish_cache(&to, &settings, directory.path()))? {
+            let copy = |destination: &str| -> Result<()> {
+                let status = Command::new("nix")
+                    .args([
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "copy",
+                        "--to",
+                        destination,
+                        "--",
+                    ])
+                    .args(&paths)
+                    .status()?;
+                ensure!(status.success(), "native closure copy failed");
+                Ok(())
+            };
+            let references = if plugin
+                && (to.starts_with("oci://") || to.starts_with("oci+http://"))
+            {
+                let mut registry = Registry::new(&to, &settings)?;
+                ensure!(
+                    to == format!(
+                        "{}://{}/{}",
+                        registry.protocol,
+                        registry.reference.registry(),
+                        registry.reference.repository()
+                    ),
+                    "cache publication requires a repository without a tag or digest"
+                );
+                copy(&to)?;
+                let closure = Command::new("nix")
+                    .args([
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "path-info",
+                        "--recursive",
+                        "--",
+                    ])
+                    .args(&paths)
+                    .output()?;
+                std::io::stderr().write_all(&closure.stderr)?;
+                ensure!(closure.status.success(), "cannot enumerate native closure");
+                runtime()?.block_on(
+                    policy.read(registry.cache_references(std::str::from_utf8(&closure.stdout)?)),
+                )?
+            } else {
+                let directory = tempfile::tempdir()?;
+                copy(file_cache_url(directory.path())?.as_str())?;
+                runtime()?.block_on(publish_cache(&to, &settings, directory.path()))?
+            };
+            for reference in references {
                 println!("{reference}");
             }
         }

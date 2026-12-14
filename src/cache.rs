@@ -751,6 +751,40 @@ pub(super) fn validate_cache_descriptor(
     }
     Ok(())
 }
+impl Registry {
+    /// Nix copy does not report manifest digests. Resolve the resulting
+    /// closure tags using one client, without downloading their NARs.
+    pub async fn cache_references(&mut self, paths: &str) -> Result<Vec<String>> {
+        let mut refs = Vec::new();
+        for path in paths.lines() {
+            let basename = path
+                .strip_prefix("/nix/store/")
+                .context("invalid native store path")?;
+            let hash = native_store_path_hash(basename)?;
+            self.reference = Reference::with_tag(
+                self.reference.registry().into(),
+                self.reference.repository().into(),
+                hash.into(),
+            );
+            let (manifest, digest, data) = self.manifest_with_config(CACHE, &[NARINFO]).await?;
+            let text = checked_narinfo(self, &manifest, data, hash).await?;
+            ensure!(
+                text.lines()
+                    .any(|line| line.strip_prefix("StorePath: ") == Some(path)),
+                "published path mismatch"
+            );
+            refs.push(format!(
+                "{}://{}/{}@{digest}",
+                self.protocol,
+                self.reference.registry(),
+                self.reference.repository()
+            ));
+        }
+        ensure!(!refs.is_empty(), "empty native closure");
+        Ok(refs)
+    }
+}
+
 struct ImportEntry {
     text: String,
     path: std::path::PathBuf,
