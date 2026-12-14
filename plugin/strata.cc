@@ -1,4 +1,5 @@
 #include "internal.hh"
+#include "version.hh"
 #include "nix/store/global-paths.hh"
 #include "nix/util/config-global.hh"
 #include "nix/util/users.hh"
@@ -66,6 +67,11 @@ extern "C" void nix_plugin_entry()
 {
     if (nix::nixVersion != STRATA_NIX_VERSION)
         throw nix::Error("Strata plugin requires Nix %s, running %s", STRATA_NIX_VERSION, nix::nixVersion);
+#ifdef STRATA_DETERMINATE
+    if (!strata_plugin::supportsDeterminate(nix::determinateNixVersion))
+        throw nix::Error("Strata plugin requires Determinate Nix %s, running %s",
+            strata_plugin::supportedDeterminate, nix::determinateNixVersion);
+#endif
     static HelperConfig config;
     config.load();
     config.frozen = true;

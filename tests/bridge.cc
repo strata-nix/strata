@@ -1,5 +1,9 @@
 // Standalone generated-ABI smoke test. Does not need a Nix SDK or registry.
 #include "strata/src/bridge.rs.h"
+#include "../plugin/version.hh"
+
+static_assert(strata_plugin::supportsDeterminate("3.24.5"));
+static_assert(!strata_plugin::supportsDeterminate("3.24.4"));
 
 #include <cassert>
 #include <memory>
@@ -44,9 +48,14 @@ int main()
         auto session = strata::native_session({}, false, 0, {});
         strata::Settings settings{};
         Probe probe;
-        auto source = strata::fetch_source(*session, probe, bytes("oci://example.invalid/source:tag"), settings);
-        assert(source.status.code == -1 && source.fd == -1 && source.digest.empty());
+        auto source = strata::resolve_source(*session, probe, bytes("oci://example.invalid/source:tag"), settings);
+        assert(source.status.code == -1 && source.digest.empty());
         assert(std::string(source.status.message).find("interrupted") != std::string::npos);
+
+        int32_t fd = -1;
+        auto status = strata::fetch_source(*session, probe, std::move(source.source), fd);
+        assert(status.code == -1 && fd == -1);
+        assert(std::string(status.message).find("missing resolved source") != std::string::npos);
 
         strata::submit_narinfo(*session, {}, settings, bytes("not-a-narinfo"), 1, std::make_unique<Done>(rejected));
         assert(rejected.calls == 1 && rejected.drops == 1 && rejected.thread == std::this_thread::get_id());

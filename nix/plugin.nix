@@ -14,7 +14,10 @@ stdenv.mkDerivation {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../plugin ];
+    fileset = lib.fileset.unions [
+      ../plugin
+      ../tests/bridge.cc
+    ];
   };
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [
@@ -38,6 +41,11 @@ stdenv.mkDerivation {
       ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
       ${lib.optionalString stdenv.hostPlatform.isDarwin "-framework Security -framework CoreFoundation -framework SystemConfiguration"} \
       -o libstrata-nix.so
+    $CXX -std=c++17 -UNDEBUG -I${transport}/include tests/bridge.cc ${transport}/lib/libstrata.a \
+      $(pkg-config --libs aws-lc libzstd liblzma) -lpthread -lm \
+      ${lib.optionalString stdenv.hostPlatform.isLinux "-ldl"} \
+      ${lib.optionalString stdenv.hostPlatform.isDarwin "-framework Security -framework CoreFoundation -framework SystemConfiguration"} \
+      -o bridge-check
     runHook postBuild
   '';
   installPhase = ''
@@ -47,6 +55,7 @@ stdenv.mkDerivation {
   '';
   doInstallCheck = true;
   installCheckPhase = ''
+    ./bridge-check
     export HOME=$TMPDIR/home
     export NIX_CONF_DIR=$TMPDIR/conf NIX_USER_CONF_FILES=/dev/null
     mkdir -p "$HOME" "$NIX_CONF_DIR"
