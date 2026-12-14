@@ -14,12 +14,27 @@ MEDIA = {
 }
 
 
-def file_hash(path):
+def stream_identity(source):
     digest = hashlib.sha256()
+    size = 0
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+        size += len(block)
+    return size, digest.hexdigest()
+
+
+def command_identity(arguments):
+    # Inherit stderr so diagnostics cannot fill a pipe while stdout is drained.
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE) as child:
+        identity = stream_identity(child.stdout)
+        if child.wait():
+            raise subprocess.CalledProcessError(child.returncode, arguments)
+    return identity
+
+
+def file_hash(path):
     with Path(path).open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return stream_identity(source)[1]
 
 
 def artifact(reference, shared, auth, codec):
@@ -114,21 +129,19 @@ def legacy_cache_fixture(repository, directory, auth):
 def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run, receipts):
     measurements = []
 
-    def measured(label, arguments, output=None):
+    def measured(label, arguments, hash_output=False):
         rss = root / (label + ".rss-kib")
         command = [tool_time, "-f", "%M", "-o", str(rss), *arguments]
-        if output is None:
-            result = subprocess.run(command, capture_output=True)
-            stdout = result.stdout.decode()
+        if hash_output:
+            stdout = command_identity(command)
         else:
-            with output.open("wb") as destination:
-                result = subprocess.run(command, stdout=destination, stderr=subprocess.PIPE)
-            stdout = ""
-        if result.returncode:
-            raise RuntimeError(label + ": " + result.stderr.decode())
+            result = subprocess.run(command, capture_output=True)
+            if result.returncode:
+                raise RuntimeError(label + ": " + result.stderr.decode())
+            stdout = result.stdout.decode().strip()
         row = {"operation": label, "command": arguments, "peak_rss_kib": int(rss.read_text()), "rss_scope": "GNU time Linux max RSS including waited children; not concurrent RSS sum"}
         measurements.append(row)
-        return stdout.strip(), row
+        return stdout, row
 
     for mib in (32, 64):
         fixture = root / ("stream-" + str(mib))
@@ -145,21 +158,16 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
         with (fixture / "incompressible.bin").open("wb") as destination:
             for _ in range(part // (1024 * 1024)):
                 destination.write(random_bytes.randbytes(1024 * 1024))
-        raw_nar = root / ("stream-" + str(mib) + ".nar")
-        with raw_nar.open("wb") as destination:
-            subprocess.run(["nix-store", "--dump", str(fixture)], stdout=destination, check=True)
-        raw_size = raw_nar.stat().st_size
-        raw_digest = file_hash(raw_nar)
+        raw_size, raw_digest = command_identity(["nix-store", "--dump", str(fixture)])
         reference, publish = measured("source-publish-" + str(mib), ["strata", "source", "publish", "--to", source_repo + ":stream-" + str(mib), str(fixture)])
         encoded = artifact(reference, shared, auth, "zstd")
         assert encoded["encoded_bytes"] < raw_size
         assert encoded["raw_nar_bytes"] == raw_size
         assert encoded["raw_nar_hash"] == run("nix", "hash", "path", "--sri", str(fixture))
-        publish.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, **encoded})
-        fetched = root / ("stream-fetched-" + str(mib) + ".nar")
-        _, fetch = measured("source-fetch-" + str(mib), ["strata", "source", "fetch", reference], fetched)
-        assert fetched.stat().st_size == raw_size and file_hash(fetched) == raw_digest
-        fetch.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, **encoded})
+        publish.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, "raw_nar_sha256": raw_digest, **encoded})
+        fetched, fetch = measured("source-fetch-" + str(mib), ["strata", "source", "fetch", reference], hash_output=True)
+        assert fetched == (raw_size, raw_digest)
+        fetch.update({"fixture_mib": mib, "raw_nar_bytes": raw_size, "raw_nar_sha256": raw_digest, **encoded})
         store_path = run("nix", "store", "add-path", "--name", "strata-stream-" + str(mib), str(fixture))
         run("nix", "store", "sign", "--key-file", str(root / "signing-secret"), store_path)
         repository = registry_host + "/stream-cache-" + str(mib)
@@ -181,4 +189,4 @@ def run_streaming(root, shared, source_repo, registry_host, auth, tool_time, run
         after = json.loads(run("nix", "path-info", "--json", "--json-format", "1", "--store", imported_repo, store_path))[store_path]
         for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
             assert before[field] == after[field], field
-    receipts.append({"streaming_measurements": measurements, "measurement_limits": "One benign two-size run per exact variant; no throughput, aggregate concurrent RSS, daemon RSS, or performance parity claim. Temporary disk contains raw and encoded NAR spools."})
+    receipts.append({"streaming_measurements": measurements, "measurement_limits": "One benign two-size run per exact variant; no throughput, aggregate concurrent RSS, daemon RSS, or performance parity claim. Comparison streams are hashed and counted; production raw and encoded NAR spools remain in scope."})

@@ -105,8 +105,9 @@ struct OCIInputScheme final : InputScheme {
         auto cacheKey = [](const std::string & ref) {
             return Cache::Key{"strata-oci-source-v2", {{"url", ref}}};
         };
-        auto finish = [&](const StorePath & path) {
-            store.addTempRoot(path);
+        auto finish = [&](const StorePath & path, bool alreadyRooted = false) {
+            if (!alreadyRooted)
+                store.addTempRoot(path);
             auto accessor = store.requireStoreObjectAccessor(path);
             auto hash = store.queryPathInfo(path)->narHash;
             if (auto expected = original.getNarHash(); expected && *expected != hash)
@@ -123,7 +124,7 @@ struct OCIInputScheme final : InputScheme {
         };
         if (pinned(reference))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath);
+                return finish(cached->storePath, true);
 
         // Take ownership of the transport's fully verified, private NAR spool.
         // Native Nix owns decoding, content addressing and the store object lifetime.

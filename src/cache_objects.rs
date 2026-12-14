@@ -1,8 +1,6 @@
 //! Native binary-cache side files, carried unchanged in typed OCI artifacts.
 use crate::transport::ReadPool;
-use crate::{
-    ExistingCacheArtifact, Registry, TransportSettings, artifact, read_metadata, store_hash,
-};
+use crate::{ExistingCacheArtifact, Registry, TransportSettings, artifact, store_hash};
 use anyhow::{Context, Result, ensure};
 use oci_client::token_cache::RegistryOperation;
 use serde::{Deserialize, Serialize};
@@ -102,8 +100,12 @@ pub(crate) async fn put(
     key: &str,
     kind: Kind,
     mut file: File,
+    encoded: Option<crate::FileIdentity>,
 ) -> Result<()> {
-    let identity = crate::interrupt::identity(&mut file)?;
+    let identity = match encoded {
+        Some(identity) => identity,
+        None => crate::interrupt::identity(&mut file)?,
+    };
     if kind.is_metadata() {
         crate::ensure_metadata_length(identity.size)?;
     }
@@ -123,13 +125,51 @@ pub(crate) async fn put(
     Ok(())
 }
 
-pub(crate) async fn get(
+pub(crate) async fn put_bytes(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    kind: Kind,
+    bytes: Vec<u8>,
+    identity: crate::FileIdentity,
+) -> Result<()> {
+    ensure!(kind.is_metadata(), "build logs require streaming upload");
+    crate::ensure_metadata_length(bytes.len() as u64)?;
+    ensure!(
+        identity.size == bytes.len() as u64,
+        "cache payload size mismatch"
+    );
+    let descriptor = identity.descriptor(kind.media_type())?;
+    let r = Registry::new(&reference(repository, key), settings)?;
+    r.transport
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
+    if !r
+        .transport
+        .blob_exists(&r.reference, &descriptor.digest)
+        .await?
+    {
+        r.transport
+            .push_blob(&r.reference, bytes, &descriptor.digest)
+            .await?;
+    }
+    r.publish_metadata(
+        ARTIFACT,
+        CONFIG,
+        serde_json::to_vec(&config(key, kind))?,
+        descriptor,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn checked_object(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
     pool: Option<&ReadPool>,
-) -> Result<File> {
+) -> Result<(Registry, oci_client::manifest::OciDescriptor)> {
     let r = Registry::new_read(&reference(repository, key), settings, pool)?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(ARTIFACT, &[CONFIG], &[kind.media_type()])
@@ -141,17 +181,59 @@ pub(crate) async fn get(
     }
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
-    let metadata = read_metadata(
-        r.config_blob(&manifest.config, data)
-            .await
-            .context(ExistingCacheArtifact)?,
-    )?;
-    let actual: Config = serde_json::from_str(&metadata)?;
+    let metadata = r
+        .config_bytes(&manifest.config, data)
+        .await
+        .context(ExistingCacheArtifact)?;
+    let actual: Config = serde_json::from_slice(&metadata)?;
     ensure!(
         actual == config(key, kind),
         "native cache-file key or kind mismatch"
     );
-    r.blob(payload).await.context(ExistingCacheArtifact)
+    Ok((r, payload.clone()))
+}
+
+pub(crate) async fn get_bytes(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    kind: Kind,
+    pool: Option<&ReadPool>,
+) -> Result<Vec<u8>> {
+    ensure!(kind.is_metadata(), "cache file is not bounded metadata");
+    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
+    crate::recovery::read(|| {
+        r.transport
+            .pull_blob_bytes(&r.reference, &payload, crate::MAX_METADATA_BYTES)
+    })
+    .await
+    .context(ExistingCacheArtifact)
+}
+
+pub(crate) async fn exists_verified(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    kind: Kind,
+    pool: Option<&ReadPool>,
+) -> Result<()> {
+    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
+    r.verify_blob(&payload).await.context(ExistingCacheArtifact)
+}
+
+pub(crate) async fn get(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    kind: Kind,
+    pool: Option<&ReadPool>,
+) -> Result<File> {
+    if kind.is_metadata() {
+        let bytes = get_bytes(repository, settings, key, kind, pool).await?;
+        return oci_transport::spool(&mut bytes.as_slice());
+    }
+    let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
+    r.blob(&payload).await.context(ExistingCacheArtifact)
 }
 
 #[cfg(test)]

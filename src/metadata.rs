@@ -76,29 +76,21 @@ async fn callback_text(
 ) -> Result<String> {
     let Some(hash) = key.strip_suffix(".narinfo") else {
         // Realisations are separate cache-file artifacts.
-        return read_metadata(cache_get_read(repository, settings, key, Some(pool)).await?);
+        ensure!(
+            cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
+            "unsupported cache key"
+        );
+        let bytes = cache_objects::get_bytes(
+            repository,
+            settings,
+            key,
+            cache_objects::Kind::Realisation,
+            Some(pool),
+        )
+        .await?;
+        return Ok(String::from_utf8(bytes)?);
     };
-    let (r, m, data) = narinfo_manifest(repository, settings, hash, Some(pool)).await?;
-    let bytes = match data {
-        Some(data) => artifact::verify_embedded_config(&m.config, &data),
-        None => {
-            recovery::read(|| {
-                r.transport
-                    .pull_blob_bytes(&r.reference, &m.config, MAX_METADATA_BYTES)
-            })
-            .await
-        }
-    }
-    .context(ExistingCacheArtifact)?;
-    let text = String::from_utf8(bytes)?;
-
-    // Bind the OCI layer to this key. Nix's NarInfo parses the native hash,
-    // size, references, signatures and content address from the original text.
-    let f = fields(&text)?;
-    check_narinfo_path(&f, hash)?;
-    let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-    check_narinfo_layer(&f, compression, &m.layers[0])?;
-    Ok(text)
+    narinfo_text(repository, settings, hash, Some(pool)).await
 }
 
 type Job = (Request, Completion);

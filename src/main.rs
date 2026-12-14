@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use std::{
-    io::{IsTerminal, Read, Seek, SeekFrom, Write},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -152,7 +152,11 @@ fn nix_setting(name: &str) -> Result<String> {
 fn transport_settings() -> Result<TransportSettings> {
     Ok(TransportSettings {
         netrc_file: nix_setting("netrc-file")?,
-        credential_helpers: strata::CredentialHelpers::for_cli(&nix_setting(HELPER_SETTING)?)?,
+        credential_helpers: if rustix::process::geteuid().is_root() {
+            strata::CredentialHelpers::default()
+        } else {
+            strata::CredentialHelpers::for_cli(&nix_setting(HELPER_SETTING)?)?
+        },
         ca_file: nix_setting("ssl-cert-file")?,
         connect_timeout: nix_setting("connect-timeout")?
             .parse()
@@ -162,20 +166,27 @@ fn transport_settings() -> Result<TransportSettings> {
             .context("invalid Nix stalled-download-timeout")?,
     })
 }
-fn dump_nar(command: &mut Command) -> Result<std::fs::File> {
-    let mut file = tempfile::tempfile()?;
-    let status = command
-        .stdout(Stdio::from(file.try_clone()?))
-        .status()
+fn dump_nar(command: &mut Command, compression: Compression) -> Result<PreparedSource> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
         .context("run native source NAR export")?;
+    let result = PreparedSource::from_reader(&mut child.stdout.take().unwrap(), compression);
+    if result.is_err() {
+        // Stop an exporter blocked on a full pipe after preparation failed.
+        let _ = child.kill();
+    }
+    let status = child.wait().context("wait for native source NAR export")?;
     ensure!(status.success(), "native source NAR export failed");
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    result
 }
-fn dump_tree(path: &Path) -> Result<std::fs::File> {
-    dump_nar(Command::new("nix-store").arg("--dump").arg(path))
+fn dump_tree(path: &Path, compression: Compression) -> Result<PreparedSource> {
+    dump_nar(
+        Command::new("nix-store").arg("--dump").arg(path),
+        compression,
+    )
 }
-fn dump_store_path(path: &Path) -> Result<std::fs::File> {
+fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSource> {
     dump_nar(
         Command::new("nix")
             .args([
@@ -185,6 +196,7 @@ fn dump_store_path(path: &Path) -> Result<std::fs::File> {
                 "dump-path",
             ])
             .arg(path),
+        compression,
     )
 }
 fn file_cache_url(path: &Path) -> Result<url::Url> {
@@ -206,11 +218,16 @@ fn publish_tree(
     compression: Compression,
     settings: &TransportSettings,
 ) -> Result<String> {
-    publish_nar(
-        reference,
-        PreparedSource::new(dump_tree(path)?, compression)?,
-        settings,
-    )
+    validate_source_destination(reference, settings)?;
+    publish_nar(reference, dump_tree(path, compression)?, settings)
+}
+fn validate_source_destination(reference: &str, settings: &TransportSettings) -> Result<()> {
+    let registry = Registry::new(reference, settings)?;
+    ensure!(
+        registry.reference.tag().is_some() && registry.reference.digest().is_none(),
+        "source publication requires a tag destination without a digest"
+    );
+    Ok(())
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
     let output = Command::new("nix")
@@ -388,36 +405,33 @@ fn check_subdirectory_mode(dir: Option<&str>) -> Result<()> {
     if dir.is_none() {
         return Ok(());
     }
-    // Check native effective configuration rather than the origin scheme:
-    // any selected subdirectory will eventually be carried by an OCI URL.
-    // Capture the native config without logging it or exposing other settings.
+    // Any selected subdirectory will eventually be carried by an OCI URL.
+    // Query only the setting that changes the native parser's behavior.
     let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
             "nix-command",
             "config",
             "show",
-            "--json",
+            "nix-219-compat",
         ])
-        .stderr(Stdio::inherit())
         .output()
         .context("resolve native subdirectory compatibility mode")?;
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .contains("could not find setting 'nix-219-compat'")
+    {
+        return Ok(());
+    }
+    std::io::stderr().write_all(&output.stderr)?;
     ensure!(
         output.status.success(),
         "unable to resolve native subdirectory compatibility mode"
     );
-    let config: serde_json::Value =
-        serde_json::from_slice(&output.stdout).context("invalid native configuration output")?;
-    if let Some(setting) = config.get("nix-219-compat") {
-        let enabled = setting
-            .get("value")
-            .and_then(|value| value.as_bool())
-            .context("invalid native nix-219-compat setting")?;
-        ensure!(
-            !enabled,
-            "native subdirectory publication requires nix-219-compat disabled"
-        );
-    }
+    ensure!(
+        nix_setting_output(&output.stdout)? == "false",
+        "native subdirectory publication requires nix-219-compat disabled"
+    );
     Ok(())
 }
 fn snapshot_path(value: &serde_json::Value) -> Result<&Path> {
@@ -550,14 +564,17 @@ fn fetched_source(
     settings: &TransportSettings,
 ) -> Result<(std::fs::File, String)> {
     let (transport, expected) = source_reference(reference)?;
-    let (mut file, digest) = runtime()?.block_on(strata::source_get(transport, settings))?;
+    let (mut file, digest, verified) =
+        runtime()?.block_on(strata::source_get_with_identity(transport, settings))?;
     if let Some(expected) = expected {
-        let actual = file_identity(&mut file)?.sri();
+        let actual = match verified {
+            Some(identity) => identity.sri(),
+            None => file_identity(&mut file)?.sri(),
+        };
         ensure!(
             expected == actual,
             "source narHash does not match fetched native NAR"
         );
-        file.seek(SeekFrom::Start(0))?;
     }
     Ok((file, digest))
 }
@@ -662,8 +679,9 @@ fn main() -> Result<()> {
                     compression,
                 },
         } => {
+            validate_source_destination(&to, &settings)?;
             // Let native Nix choose and lock the flake, including its directory.
-            // Archive that exact reference, not a second resolution of a
+            // Fetch that exact reference, not a second resolution of a
             // potentially mutable original reference.
             let metadata = flake_json("metadata", &flake)?;
             let locked_url = locked_flake_url(&metadata)?;
@@ -671,10 +689,17 @@ fn main() -> Result<()> {
             check_subdirectory_mode(dir)?;
             let replay = native_flake_ref(locked_url)?;
             verify_selector_replay(&metadata, &replay)?;
-            let archive = flake_json("archive", locked_url)?;
-            let source =
-                PreparedSource::new(dump_store_path(snapshot_path(&archive)?)?, compression)?;
+            // Native prefetch materializes only the root with the same native
+            // fetcher authority; the locked input graph was checked above.
+            let prefetched = flake_json("prefetch", locked_url)?;
+            let archive = serde_json::json!({"path": prefetched.get("storePath")
+                .context("native flake prefetch omitted root path")?});
+            let source = dump_store_path(snapshot_path(&archive)?, compression)?;
             let hash = source.nar_hash();
+            ensure!(
+                prefetched.get("hash").and_then(|value| value.as_str()) == Some(hash.as_str()),
+                "native flake prefetch NAR hash does not match root snapshot"
+            );
             let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, &hash)?;
             let query = source_query(&hash, dir, verified_metadata)?;
             let published = publish_nar(&to, source, &settings)?;
@@ -766,6 +791,40 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_destination_is_rejected_before_native_dump() {
+        let error = publish_tree(
+            &format!("oci://example.invalid/source@sha256:{}", "a".repeat(64)),
+            Path::new("/nonexistent-source-before-native-dump"),
+            Compression::Zstd,
+            &TransportSettings::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("requires a tag destination"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_dump_requires_success_after_partial_output() {
+        for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
+            assert!(
+                dump_nar(
+                    Command::new("sh").args(["-c", "printf partial; exit 17"]),
+                    compression
+                )
+                .is_err()
+            );
+            let source = dump_nar(
+                Command::new("sh").args(["-c", "printf complete"]),
+                compression,
+            )
+            .unwrap();
+            let expected = oci_transport::reader_identity(&mut b"complete".as_slice()).unwrap();
+            assert_eq!(source.nar_hash(), expected.sri());
+        }
+    }
     #[test]
     fn file_cache_url_encodes_path_separately_from_query() {
         let path = Path::new("/tmp/ordinary?#%/cache");

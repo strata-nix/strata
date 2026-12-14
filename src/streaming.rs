@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use oci_client::manifest::OciDescriptor;
-use oci_transport::{FileIdentity, copy_identity, reader_identity};
+use oci_transport::{FileIdentity, IdentityWriter, copy_identity, reader_identity};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -16,20 +16,33 @@ pub(crate) fn decoded_reader(
     compression: Compression,
 ) -> Result<Box<dyn Read + '_>> {
     file.seek(SeekFrom::Start(0))?;
+    decoder(file, compression)
+}
+fn decoder(input: &mut dyn Read, compression: Compression) -> Result<Box<dyn Read + '_>> {
     Ok(match compression {
-        Compression::None => Box::new(file),
-        Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(file)?),
-        Compression::Xz => Box::new(xz2::read::XzDecoder::new_multi_decoder(file)),
+        Compression::None => Box::new(input),
+        Compression::Zstd => Box::new(zstd::stream::read::Decoder::new(input)?),
+        Compression::Xz => Box::new(xz2::read::XzDecoder::new_multi_decoder(input)),
     })
 }
 /// Materialize a compressed, verified source blob while hashing the decoded bytes.
+#[cfg(test)]
 pub(crate) fn decode_source(
     encoded: &mut File,
     compression: Compression,
     expected_size: u64,
 ) -> Result<(File, FileIdentity)> {
+    encoded.rewind()?;
+    decode_source_reader(encoded, compression, expected_size)
+}
+
+pub(crate) fn decode_source_reader(
+    encoded: &mut dyn Read,
+    compression: Compression,
+    expected_size: u64,
+) -> Result<(File, FileIdentity)> {
     let mut raw = tempfile::tempfile()?;
-    let mut decoder = decoded_reader(encoded, compression)?;
+    let mut decoder = decoder(encoded, compression)?;
     // Allow a single extra byte to detect a long decoded NAR.
     // Reaching a real decoder EOF still matters.
     let limit = expected_size
@@ -45,6 +58,10 @@ pub(crate) fn decode_source(
         decoder.read(&mut trailing)? == 0,
         "decoded source exceeds narSize"
     );
+    drop(decoder);
+    // Finish the encoded producer even for codecs that stop before encoded EOF.
+    // The transport must authenticate every encoded byte before admission.
+    std::io::copy(encoded, &mut std::io::sink())?;
     raw.seek(SeekFrom::Start(0))?;
     Ok((raw, identity))
 }
@@ -52,39 +69,51 @@ pub(crate) fn decode_source(
 fn decoded_identity(file: &mut File, compression: Compression) -> Result<FileIdentity> {
     reader_identity(&mut Reader(decoded_reader(file, compression)?))
 }
-pub(crate) fn encode(mut raw: File, compression: Compression) -> Result<File> {
+#[cfg(test)]
+pub(crate) fn encode(raw: File, compression: Compression) -> Result<File> {
+    Ok(encode_with_identity(raw, compression)?.0)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_with_identity(
+    mut raw: File,
+    compression: Compression,
+) -> Result<(File, FileIdentity)> {
     raw.seek(SeekFrom::Start(0))?;
     if compression == Compression::None {
-        return Ok(raw);
+        let identity = oci_transport::file_identity(&mut raw)?;
+        return Ok((raw, identity));
     }
-    let file = tempfile::tempfile()?;
-    let mut file = match compression {
+    let writer = IdentityWriter::new(tempfile::tempfile()?);
+    let writer = match compression {
         Compression::None => unreachable!(),
         Compression::Zstd => {
-            let mut encoder = zstd::stream::write::Encoder::new(file, 3)?;
+            let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
             std::io::copy(&mut raw, &mut encoder)?;
             encoder.finish()?
         }
         Compression::Xz => {
-            let mut encoder = xz2::write::XzEncoder::new(file, 6);
+            let mut encoder = xz2::write::XzEncoder::new(writer, 6);
             std::io::copy(&mut raw, &mut encoder)?;
             encoder.finish()?
         }
     };
+    let (mut file, identity) = writer.finish();
     file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok((file, identity))
 }
 pub(crate) fn package_zstd(mut file: File, proof: NarProof) -> Result<(File, NarProof)> {
     if proof.compression == Compression::Zstd {
         return Ok((file, proof));
     }
-    let mut encoder = zstd::stream::write::Encoder::new(tempfile::tempfile()?, 3)?;
+    let writer = IdentityWriter::new(tempfile::tempfile()?);
+    let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
     std::io::copy(
         &mut decoded_reader(&mut file, proof.compression)?,
         &mut encoder,
     )?;
-    let mut encoded = encoder.finish()?;
-    let normalized = NarProof::inspect(&mut encoded, Compression::Zstd)?;
+    let (mut encoded, identity) = encoder.finish()?.finish();
+    let normalized = NarProof::inspect_with_encoded(&mut encoded, Compression::Zstd, identity)?;
     ensure!(
         normalized.raw == proof.raw,
         "transcoded package NAR identity mismatch"
@@ -100,6 +129,14 @@ pub(crate) struct NarProof {
 impl NarProof {
     pub(crate) fn inspect(file: &mut File, compression: Compression) -> Result<Self> {
         let encoded = identity(file)?;
+        Self::inspect_with_encoded(file, compression, encoded)
+    }
+
+    pub(crate) fn inspect_with_encoded(
+        file: &mut File,
+        compression: Compression,
+        encoded: FileIdentity,
+    ) -> Result<Self> {
         let raw = if compression == Compression::None {
             encoded.clone()
         } else {

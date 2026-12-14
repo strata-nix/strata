@@ -8,8 +8,8 @@ use anyhow::{Result, ensure};
 use futures_util::TryStreamExt;
 pub use http_transport::{PoolPolicy, ReadPool, RequestOptions, read_attempt};
 pub use identity::{
-    FileIdentity, config_descriptor, copy_identity, digest, file_identity, inspect_identity,
-    reader_identity, spool, validate_descriptor, verify_manifest_digest,
+    FileIdentity, IdentityWriter, config_descriptor, copy_identity, digest, file_identity,
+    inspect_identity, reader_identity, spool, validate_descriptor, verify_manifest_digest,
 };
 use oci_client::client::Client;
 pub use oci_client::{
@@ -109,6 +109,19 @@ impl Transport {
             .await?;
         ensure!(output.matches_declared_size(), "blob identity mismatch");
         Ok(output.into_inner())
+    }
+
+    /// Verify a complete known-size blob without retaining its payload.
+    /// Success still requires the pinned client's digest check at transfer EOF.
+    pub async fn pull_blob_discard(&self, reference: &Reference, d: &OciDescriptor) -> Result<()> {
+        crate::validate_descriptor(d, false)?;
+        let mut output =
+            streaming::ExpectedSizeWriter::new(tokio::io::sink(), Some(u64::try_from(d.size)?));
+        self.client
+            .pull_blob(reference, d.digest.as_str(), &mut output)
+            .await?;
+        ensure!(output.matches_declared_size(), "blob identity mismatch");
+        Ok(())
     }
 
     pub async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
@@ -230,6 +243,70 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_blobs_require_complete_size_and_digest_verification() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (body, declared_size, valid_digest, succeeds) in [
+            (b"".as_slice(), 0, true, true),
+            (b"verified bytes".as_slice(), 14, true, true),
+            (b"abc".as_slice(), 4, true, false),
+            (b"abc".as_slice(), 2, true, false),
+            (b"abc".as_slice(), 3, false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let reference: Reference = format!("{}/cache:fixture", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let mut descriptor = config_descriptor("text/plain", body).unwrap();
+            descriptor.size = declared_size;
+            if !valid_digest {
+                descriptor.digest = digest(b"different bytes");
+            }
+            let path = format!("/v2/cache/blobs/{}", descriptor.digest);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(|line| line.unwrap());
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            });
+            runtime.block_on(async {
+                let transport = Transport::new(ClientConfig {
+                    protocol: oci_client::client::ClientProtocol::Http,
+                    ..Default::default()
+                })
+                .unwrap();
+                transport
+                    .store_auth_if_needed(&reference, &RegistryAuth::Anonymous)
+                    .await;
+                assert_eq!(
+                    transport
+                        .pull_blob_discard(&reference, &descriptor)
+                        .await
+                        .is_ok(),
+                    succeeds,
+                );
+            });
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn reader_binding_matches_the_complete_credential_without_replacing_it() {

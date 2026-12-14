@@ -1,5 +1,5 @@
 use super::*;
-use oci_transport::reader_identity;
+use oci_transport::{reader_identity, spool};
 use sha2::{Digest, Sha256};
 #[test]
 fn explicit_registry_references_preserve_authority() {
@@ -501,11 +501,12 @@ fn native_callback_reader() {
         false,
     )
     .unwrap();
-    let mut result = result;
+    let (mut result, copied) = result;
     assert_eq!(
         file_identity(&mut result).unwrap(),
         reader_identity(&mut std::io::Cursor::new(bytes)).unwrap()
     );
+    assert_eq!(copied, file_identity(&mut result).unwrap());
 }
 #[test]
 fn native_callback_metadata_honors_small_declared_size() {

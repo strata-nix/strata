@@ -267,12 +267,28 @@ fn cache_get(
     mut sink: Pin<&mut Output>,
 ) -> Status {
     call(|| {
+        let key = text(key)?;
+        if crate::cache::bounded_cache_key(key) {
+            let bytes = session.run_sync(
+                Some(probe),
+                session.recovery.run(crate::cache::cache_get_bytes_read(
+                    text(repository)?,
+                    &settings.owned(session)?,
+                    key,
+                    Some(&session.pool),
+                )),
+            )?;
+            for chunk in bytes.chunks(65536) {
+                ensure!(sink.as_mut().write(chunk) == 0, "Nix sink rejected bytes");
+            }
+            return Ok(());
+        }
         let file = session.run_sync(
             Some(probe),
             session.recovery.run(cache_get_read(
                 text(repository)?,
                 &settings.owned(session)?,
-                text(key)?,
+                key,
                 Some(&session.pool),
             )),
         )?;
@@ -291,20 +307,45 @@ fn cache_put(
 ) -> Status {
     call(|| {
         let key = text(key)?;
-        let bytes = native::read_upload(
+        let repository = text(repository)?;
+        crate::validate_registry_reference(repository)?;
+        if native::is_metadata(key)? {
+            let (bytes, identity) = native::read_metadata_upload(
+                |data, count| source.as_mut().read(data, count),
+                size_hint,
+            )?;
+            return session.run_sync(
+                Some(probe),
+                session
+                    .recovery
+                    .options
+                    .scope(crate::cache::cache_put_bytes_with_identity(
+                        repository,
+                        &settings.owned(session)?,
+                        key,
+                        bytes,
+                        identity,
+                    )),
+            );
+        }
+        let (bytes, encoded) = native::read_upload(
             |data, count| source.as_mut().read(data, count),
             size_hint,
-            native::is_metadata(key)?,
+            false,
         )?;
         session.run_sync(
             Some(probe),
-            session.recovery.options.scope(crate::cache_put(
-                text(repository)?,
-                &settings.owned(session)?,
-                key,
-                bytes,
-                size_hint,
-            )),
+            session
+                .recovery
+                .options
+                .scope(crate::cache::cache_put_with_identity(
+                    repository,
+                    &settings.owned(session)?,
+                    key,
+                    bytes,
+                    size_hint,
+                    Some(encoded),
+                )),
         )
     })
 }

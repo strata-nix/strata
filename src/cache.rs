@@ -106,6 +106,10 @@ pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Comp
 }
 pub(super) fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> {
     let f = fields(text)?;
+    validate_cache_fields_map(&f, proof)
+}
+
+pub(super) fn validate_cache_fields_map(f: &BTreeMap<&str, &str>, proof: &NarProof) -> Result<()> {
     ensure!(
         Compression::parse(f.get("Compression").context("missing Compression")?)?
             == proof.compression,
@@ -255,8 +259,42 @@ pub async fn cache_put(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
+    file: File,
+    size_hint: usize,
+) -> Result<()> {
+    cache_put_with_identity(repository, settings, key, file, size_hint, None).await
+}
+
+pub(crate) async fn cache_put_bytes_with_identity(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    bytes: Vec<u8>,
+    identity: FileIdentity,
+) -> Result<()> {
+    ensure_metadata_length(bytes.len() as u64)?;
+    ensure!(
+        identity.size == bytes.len() as u64,
+        "native cache write size mismatch"
+    );
+    if let Some(kind) = cache_objects::kind(key) {
+        ensure!(kind.is_metadata(), "build logs require streaming upload");
+        return cache_objects::put_bytes(repository, settings, key, kind, bytes, identity).await;
+    }
+    let hash = key
+        .strip_suffix(".narinfo")
+        .context("unsupported native cache write key")?;
+    store_hash(hash)?;
+    put_narinfo_text(repository, settings, hash, String::from_utf8(bytes)?).await
+}
+
+pub(crate) async fn cache_put_with_identity(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
     mut file: File,
     size_hint: usize,
+    encoded: Option<FileIdentity>,
 ) -> Result<()> {
     if size_hint != 0 {
         ensure!(
@@ -265,22 +303,22 @@ pub async fn cache_put(
         );
     }
     if let Some(kind) = cache_objects::kind(key) {
-        return cache_objects::put(repository, settings, key, kind, file).await;
+        return cache_objects::put(repository, settings, key, kind, file, encoded).await;
     }
-    let r = Registry::new(repository, settings)?;
-    r.transport
-        .auth(&r.reference, &r.auth, RegistryOperation::Push)
-        .await?;
     if key.starts_with("nar/") {
         let expected = native_nar_descriptor(key)?;
         ensure!(
             Compression::from_media_type(&expected.media_type)? == Compression::Zstd,
             "package OCI writes require zstd; use native nix copy to transcode the input cache"
         );
-        let proof = NarProof::inspect(
-            &mut file,
-            Compression::from_media_type(&expected.media_type)?,
-        )?;
+        let r = Registry::new(repository, settings)?;
+        r.transport
+            .auth(&r.reference, &r.auth, RegistryOperation::Push)
+            .await?;
+        let proof = match encoded {
+            Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
+            None => NarProof::inspect(&mut file, Compression::Zstd)?,
+        };
         ensure!(
             proof.encoded.digest() == expected.digest,
             "native NAR key does not match encoded bytes"
@@ -301,32 +339,45 @@ pub async fn cache_put(
     store_hash(hash)?;
     file.seek(SeekFrom::Start(0))?;
     let text = read_metadata(file)?;
+    put_narinfo_text(repository, settings, hash, text).await
+}
+
+async fn put_narinfo_text(
+    repository: &str,
+    settings: &TransportSettings,
+    hash: &str,
+    text: String,
+) -> Result<()> {
     let f = fields(&text)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(
         compression == Compression::Zstd,
         "package OCI writes require zstd; use native nix copy to transcode the input cache"
     );
+    let mut r = Registry::new(repository, settings)?;
+    r.transport
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
     let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
     n.media_type = compression.media_type().into();
     if let Some(size) = f.get("FileSize") {
         n.size = size.parse()?;
         ensure!(n.size >= 0, "invalid FileSize");
     }
-    ensure!(
-        r.transport.blob_exists(&r.reference, &n.digest).await?,
-        "native NAR blob must be uploaded before narinfo"
-    );
     let known = uploaded_nars()
         .lock()
         .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
         .remove(&upload_identity(&r, &n.digest));
     let proof = if let Some(proof) = known {
+        ensure!(
+            r.transport.blob_exists(&r.reference, &n.digest).await?,
+            "native NAR blob must be uploaded before narinfo"
+        );
         proof
     } else {
-        NarProof::inspect(&mut r.blob_optional_size(&n).await?, compression)?
+        inspect_remote_proof(&r, &n, compression).await?
     };
-    validate_cache_fields(&text, &proof)?;
+    validate_cache_fields_map(&f, &proof)?;
     let descriptor = proof.descriptor()?;
     ensure!(
         descriptor.digest == n.digest && (n.size == -1 || descriptor.size == n.size),
@@ -335,15 +386,83 @@ pub async fn cache_put(
     let rewritten = rewritten_metadata(&text, &descriptor);
     ensure_metadata_length(rewritten.len() as u64)?;
     check_narinfo(&fields(&rewritten)?, hash)?;
-    let tagged = Registry::new(&format!("{repository}:{hash}"), settings)?;
-    tagged
-        .transport
-        .auth(&tagged.reference, &tagged.auth, RegistryOperation::Push)
-        .await?;
-    tagged
-        .publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), descriptor)
+    r.reference = Reference::with_tag(
+        r.reference.registry().to_owned(),
+        r.reference.repository().to_owned(),
+        hash.to_owned(),
+    );
+    r.publish_metadata(CACHE, NARINFO, rewritten.into_bytes(), descriptor)
         .await?;
     Ok(())
+}
+
+// A narinfo update can refer to a previously uploaded NAR. Its decoded
+// identity must still be checked, but no caller consumes the encoded bytes.
+// The bounded pipe replaces the complete proof-only download file.
+async fn inspect_remote_proof(
+    r: &Registry,
+    descriptor: &OciDescriptor,
+    compression: Compression,
+) -> Result<NarProof> {
+    recovery::read(|| async {
+        let (reader, writer) = tokio::io::duplex(256 * 1024);
+        let reader = source::SourceReader::new(reader);
+        let checked =
+            tokio::task::spawn_blocking(move || inspect_proof_reader(reader, compression));
+        r.transport
+            .store_auth_if_needed(&r.reference, &r.auth)
+            .await;
+        let staged = r.transport.stage_blob(
+            &r.reference,
+            descriptor,
+            writer,
+            oci_client::client::BlobRecovery {
+                max_attempts: 1,
+                replay_without_ranges: false,
+                retry_timeouts: false,
+            },
+            |_| std::future::ready(()),
+        );
+        let (staged, checked) = tokio::join!(staged, checked);
+        staged?;
+        checked.context("proof decoder worker failed")?
+    })
+    .await
+}
+
+fn inspect_proof_reader(reader: impl Read, compression: Compression) -> Result<NarProof> {
+    struct Checked<R> {
+        reader: R,
+        identity: oci_transport::IdentityWriter<std::io::Sink>,
+    }
+    impl<R: Read> Read for Checked<R> {
+        fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.reader.read(data)?;
+            self.identity.write_all(&data[..n])?;
+            Ok(n)
+        }
+    }
+    let mut checked = Checked {
+        reader,
+        identity: oci_transport::IdentityWriter::new(std::io::sink()),
+    };
+    let raw = match compression {
+        Compression::None => oci_transport::reader_identity(&mut checked)?,
+        Compression::Zstd => {
+            let mut decoder = zstd::stream::read::Decoder::new(&mut checked)?;
+            oci_transport::reader_identity(&mut decoder)?
+        }
+        Compression::Xz => {
+            let mut decoder = xz2::read::XzDecoder::new_multi_decoder(&mut checked);
+            oci_transport::reader_identity(&mut decoder)?
+        }
+    };
+    std::io::copy(&mut checked, &mut std::io::sink())?;
+    Ok(NarProof {
+        encoded: checked.identity.finish().1,
+        raw,
+        compression,
+    })
 }
 pub async fn cache_has(repository: &str, settings: &TransportSettings, key: &str) -> Result<bool> {
     cache_has_read(repository, settings, key, None).await
@@ -363,6 +482,20 @@ pub(super) async fn cache_has_read(
             .await;
         return recovery::read(|| r.transport.blob_exists(&r.reference, &d.digest)).await;
     }
+    if let Some(kind) = cache_objects::kind(key) {
+        return match cache_objects::exists_verified(repository, settings, key, kind, pool).await {
+            Ok(_) => Ok(true),
+            Err(error) if is_missing(&error) => Ok(false),
+            Err(error) => Err(error),
+        };
+    }
+    if let Some(hash) = key.strip_suffix(".narinfo") {
+        return match narinfo_text(repository, settings, hash, pool).await {
+            Ok(_) => Ok(true),
+            Err(error) if is_missing(&error) => Ok(false),
+            Err(error) => Err(error),
+        };
+    }
     match cache_get_read(repository, settings, key, pool).await {
         Ok(_) => Ok(true),
         Err(error) if is_missing(&error) => Ok(false),
@@ -371,6 +504,34 @@ pub(super) async fn cache_has_read(
 }
 pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str) -> Result<File> {
     cache_get_read(repository, settings, key, None).await
+}
+
+pub(super) fn bounded_cache_key(key: &str) -> bool {
+    match cache_objects::kind(key) {
+        Some(kind) => kind.is_metadata(),
+        None => key.ends_with(".narinfo"),
+    }
+}
+
+pub(super) async fn cache_get_bytes_read(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    pool: Option<&ReadPool>,
+) -> Result<Vec<u8>> {
+    if let Some(kind) = cache_objects::kind(key) {
+        ensure!(
+            kind.is_metadata(),
+            "unbounded cache payload requires a file"
+        );
+        return cache_objects::get_bytes(repository, settings, key, kind, pool).await;
+    }
+    let hash = key
+        .strip_suffix(".narinfo")
+        .context("unsupported cache key")?;
+    Ok(narinfo_text(repository, settings, hash, pool)
+        .await?
+        .into_bytes())
 }
 
 pub(super) async fn cache_get_read(
@@ -393,17 +554,29 @@ pub(super) async fn cache_get_read(
     let hash = key
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
+    let text = narinfo_text(repository, settings, hash, pool).await?;
+    let mut config = tempfile::tempfile()?;
+    config.write_all(text.as_bytes())?;
+    config.seek(SeekFrom::Start(0))?;
+    Ok(config)
+}
+
+pub(super) async fn narinfo_text(
+    repository: &str,
+    settings: &TransportSettings,
+    hash: &str,
+    pool: Option<&ReadPool>,
+) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository, settings, hash, pool).await?;
-    let mut config = r
-        .config_blob(&m.config, data)
+    let bytes = r
+        .config_bytes(&m.config, data)
         .await
         .context(ExistingCacheArtifact)?;
-    let text = read_metadata(config.try_clone()?)?;
+    let text = String::from_utf8(bytes)?;
     let f = fields(&text)?;
     let compression = check_narinfo(&f, hash)?;
     check_narinfo_layer(&f, compression, &m.layers[0])?;
-    config.seek(SeekFrom::Start(0))?;
-    Ok(config)
+    Ok(text)
 }
 
 pub(super) async fn narinfo_manifest(
@@ -465,11 +638,11 @@ pub(super) fn validate_cache_descriptor(
             "cache FileSize descriptor mismatch"
         );
     }
-    let mut hashbytes = [0; 32];
-    for (i, slot) in hashbytes.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
-    }
     if let Some(value) = f.get("FileHash") {
+        let mut hashbytes = [0; 32];
+        for (i, slot) in hashbytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&descriptor.digest[7 + i * 2..9 + i * 2], 16)?;
+        }
         ensure!(
             hash_matches(
                 value,
@@ -488,6 +661,7 @@ pub async fn publish_cache(
     settings: &TransportSettings,
     directory: &Path,
 ) -> Result<Vec<String>> {
+    validate_registry_reference(repository)?;
     let files = cache_files::CacheFiles::new(directory)?;
     let mut entries = BTreeMap::new();
     for e in files.entries()? {
@@ -529,7 +703,7 @@ pub async fn publish_cache(
             raw,
             compression,
         };
-        validate_cache_fields(&text, &proof)?;
+        validate_cache_fields_map(&f, &proof)?;
         let basename = f
             .get("StorePath")
             .context("missing StorePath")?
@@ -556,44 +730,67 @@ pub async fn publish_cache(
         entries.insert(basename.to_owned(), (text, path, references, proof));
     }
     ensure!(!entries.is_empty(), "cache contains no narinfo files");
-    let mut done = std::collections::BTreeSet::new();
-    let mut order = vec![];
-    while done.len() < entries.len() {
-        let mut progressed = false;
-        for (basename, (_, _, refs, _)) in &entries {
-            if done.contains(basename) {
-                continue;
-            }
+    let mut remaining = BTreeMap::new();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (basename, (_, _, refs, _)) in &entries {
+        let mut count = 0usize;
+        for reference in refs {
             ensure!(
-                refs.iter().all(|r| entries.contains_key(r)),
+                entries.contains_key(reference),
                 "cache closure is incomplete"
             );
-            if !refs.iter().all(|r| r == basename || done.contains(r)) {
-                continue;
+            if reference != basename {
+                count += 1;
+                dependents
+                    .entry(reference.as_str())
+                    .or_default()
+                    .push(basename.as_str());
             }
-            order.push(basename.clone());
-            done.insert(basename.clone());
-            progressed = true;
         }
-        ensure!(
-            progressed,
-            "cyclic cache references require explicit support"
-        );
+        remaining.insert(basename.as_str(), count);
     }
+    let mut ready: std::collections::BTreeSet<&str> = remaining
+        .iter()
+        .filter_map(|(name, count)| (*count == 0).then_some(*name))
+        .collect();
+    let mut order = Vec::with_capacity(entries.len());
+    while let Some(name) = ready.pop_first() {
+        order.push(name.to_owned());
+        for dependent in dependents.get(name).into_iter().flatten() {
+            let count = remaining.get_mut(dependent).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(*dependent);
+            }
+        }
+    }
+    ensure!(
+        order.len() == entries.len(),
+        "cyclic cache references require explicit support"
+    );
     let mut published = vec![];
     for basename in order {
         let hash = native_store_path_hash(&basename)?;
         let (text, path, _, proof) = entries.remove(&basename).unwrap();
-        let mut file = spool(&mut files.open(&path)?)?;
-        ensure!(
-            NarProof::inspect(&mut file, proof.compression)? == proof,
-            "cache payload changed after closure preflight"
-        );
-        let (file, proof) = package_zstd(file, proof)?;
+        let (file, proof) = if proof.compression != Compression::Zstd {
+            // The normalized zstd file is the upload snapshot. Hash the
+            // confined input as it is decoded, so an input mutation is
+            // still detected before the first network write.
+            normalize_import(files.open(&path)?, proof)?
+        } else {
+            let mut file = tempfile::tempfile()?;
+            let encoded = oci_transport::copy_identity(&mut files.open(&path)?, &mut file)?;
+            ensure!(
+                NarProof::inspect_with_encoded(&mut file, proof.compression, encoded)? == proof,
+                "cache payload changed after closure preflight"
+            );
+            package_zstd(file, proof)?
+        };
         let text = package_metadata(&text, &proof)?;
         ensure_metadata_length(text.len() as u64)?;
-        check_narinfo(&fields(&text)?, hash)?;
-        validate_cache_fields(&text, &proof)?;
+        let f = fields(&text)?;
+        check_narinfo(&f, hash)?;
+        validate_cache_fields_map(&f, &proof)?;
         let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
@@ -606,4 +803,101 @@ pub async fn publish_cache(
         );
     }
     Ok(published)
+}
+
+fn normalize_import(input: File, expected: NarProof) -> Result<(File, NarProof)> {
+    struct CheckedInput {
+        file: File,
+        identity: oci_transport::IdentityWriter<std::io::Sink>,
+    }
+    impl Read for CheckedInput {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.file.read(bytes)?;
+            self.identity.write_all(&bytes[..n])?;
+            Ok(n)
+        }
+    }
+    let mut checked = CheckedInput {
+        file: input,
+        identity: oci_transport::IdentityWriter::new(std::io::sink()),
+    };
+    let writer = oci_transport::IdentityWriter::new(tempfile::tempfile()?);
+    let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
+    let raw = match expected.compression {
+        Compression::None => oci_transport::copy_identity(&mut checked, &mut encoder)?,
+        Compression::Xz => {
+            let mut decoder = xz2::read::XzDecoder::new_multi_decoder(&mut checked);
+            oci_transport::copy_identity(&mut decoder, &mut encoder)?
+        }
+        Compression::Zstd => unreachable!(),
+    };
+    let encoded_input = checked.identity.finish().1;
+    ensure!(
+        encoded_input == expected.encoded && raw == expected.raw,
+        "cache payload changed after closure preflight"
+    );
+    let (mut file, encoded) = encoder.finish()?.finish();
+    let normalized = NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?;
+    ensure!(
+        normalized.raw == expected.raw,
+        "transcoded package NAR identity mismatch"
+    );
+    Ok((file, normalized))
+}
+
+#[cfg(test)]
+mod tempfile_followup_tests {
+    use super::*;
+
+    #[test]
+    fn proof_only_reader_keeps_both_identities_without_a_file() {
+        let raw = b"decoded proof payload";
+        for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
+            let encoded = match compression {
+                Compression::None => raw.to_vec(),
+                Compression::Zstd => zstd::stream::encode_all(raw.as_slice(), 3).unwrap(),
+                Compression::Xz => {
+                    let mut output = Vec::new();
+                    let mut encoder = xz2::write::XzEncoder::new(&mut output, 6);
+                    encoder.write_all(raw).unwrap();
+                    encoder.finish().unwrap();
+                    output
+                }
+            };
+            let proof = inspect_proof_reader(encoded.as_slice(), compression).unwrap();
+            assert_eq!(proof.encoded.digest(), artifact::digest(&encoded));
+            assert_eq!(proof.encoded.size, encoded.len() as u64);
+            assert_eq!(proof.raw.digest(), artifact::digest(raw));
+            assert_eq!(proof.raw.size, raw.len() as u64);
+        }
+        assert!(inspect_proof_reader(&b"bad xz"[..], Compression::Xz).is_err());
+    }
+
+    #[test]
+    fn normalized_import_checks_mutation_before_upload() {
+        for compression in [Compression::None, Compression::Xz] {
+            let mut input = tempfile::tempfile().unwrap();
+            match compression {
+                Compression::None => input.write_all(b"snapshot").unwrap(),
+                Compression::Xz => {
+                    let mut encoder = xz2::write::XzEncoder::new(&mut input, 6);
+                    encoder.write_all(b"snapshot").unwrap();
+                    encoder.finish().unwrap();
+                }
+                Compression::Zstd => unreachable!(),
+            }
+            let expected = NarProof::inspect(&mut input, compression).unwrap();
+            let (mut output, proof) =
+                normalize_import(input.try_clone().unwrap(), expected.clone()).unwrap();
+            assert_eq!(proof.raw, expected.raw);
+            assert_eq!(proof.compression, Compression::Zstd);
+            assert_eq!(proof.encoded, file_identity(&mut output).unwrap());
+
+            input.set_len(0).unwrap();
+            input.rewind().unwrap();
+            input.write_all(b"changed").unwrap();
+            input.flush().unwrap();
+            assert!(normalize_import(input, expected).is_err());
+        }
+    }
 }

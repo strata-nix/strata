@@ -13,9 +13,11 @@ mod transport;
 pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
+use oci_transport::Transport;
 pub use oci_transport::{FileIdentity, file_identity};
-use oci_transport::{Transport, spool};
-use streaming::{NarProof, decode_source, encode, package_zstd};
+use streaming::{NarProof, package_zstd};
+#[cfg(test)]
+use streaming::{decode_source, encode};
 use transport::ReadPool;
 mod nar;
 mod narinfo_syntax;
@@ -42,7 +44,7 @@ mod native;
 mod source;
 pub use cache::*;
 pub use native::*;
-pub use source::{PreparedSource, source_get};
+pub use source::{PreparedSource, source_get, source_get_with_identity};
 
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
@@ -168,6 +170,15 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
     );
     Ok((authority, reference))
 }
+
+pub(crate) fn validate_registry_reference(value: &str) -> Result<()> {
+    let (protocol, rest) = value
+        .split_once("://")
+        .context("registry reference requires a protocol")?;
+    protocol_is_plaintext(protocol)?;
+    parse_explicit_reference(rest, false)?;
+    Ok(())
+}
 impl Registry {
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
         Self::new_read(value, settings, None)
@@ -234,18 +245,24 @@ impl Registry {
             layers,
         )
     }
-    async fn config_blob(&self, d: &OciDescriptor, data: Option<String>) -> Result<File> {
+    async fn config_bytes(&self, d: &OciDescriptor, data: Option<String>) -> Result<Vec<u8>> {
         ensure_metadata_size(d)?;
         if let Some(data) = data {
-            let bytes = artifact::verify_embedded_config(d, &data)?;
-            spool(&mut bytes.as_slice())
+            artifact::verify_embedded_config(d, &data)
         } else {
-            self.blob(d).await
+            recovery::read(|| {
+                self.transport
+                    .pull_blob_bytes(&self.reference, d, MAX_METADATA_BYTES)
+            })
+            .await
         }
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(d.size >= 0, "negative OCI descriptor size");
         self.blob_optional_size(d).await
+    }
+    async fn verify_blob(&self, d: &OciDescriptor) -> Result<()> {
+        recovery::read(|| self.transport.pull_blob_discard(&self.reference, d)).await
     }
     async fn blob_optional_size(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(

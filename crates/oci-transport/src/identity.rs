@@ -77,35 +77,49 @@ impl FileIdentity {
         })
     }
 }
-struct HashWriter<'a, W> {
-    hash: &'a mut Sha256,
-    out: &'a mut W,
+pub struct IdentityWriter<W> {
+    output: W,
+    hash: Sha256,
+    size: u64,
 }
-impl<W: Write> Write for HashWriter<'_, W> {
+
+impl<W> IdentityWriter<W> {
+    pub fn new(output: W) -> Self {
+        Self {
+            output,
+            hash: Sha256::new(),
+            size: 0,
+        }
+    }
+
+    pub fn finish(self) -> (W, FileIdentity) {
+        (
+            self.output,
+            FileIdentity {
+                hash: self.hash.finalize().into(),
+                size: self.size,
+            },
+        )
+    }
+}
+
+impl<W: Write> Write for IdentityWriter<W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        let written = self.out.write(b)?;
+        let written = self.output.write(b)?;
         self.hash.update(&b[..written]);
+        self.size += written as u64;
         Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
+        self.output.flush()
     }
 }
 
 /// Copy into the destination and compute the SHA-256 identity of the bytes written.
 pub fn copy_identity(reader: &mut dyn Read, out: &mut impl Write) -> Result<FileIdentity> {
-    let mut hash = Sha256::new();
-    let size = std::io::copy(
-        reader,
-        &mut HashWriter {
-            hash: &mut hash,
-            out,
-        },
-    )?;
-    Ok(FileIdentity {
-        hash: hash.finalize().into(),
-        size,
-    })
+    let mut writer = IdentityWriter::new(out);
+    std::io::copy(reader, &mut writer)?;
+    Ok(writer.finish().1)
 }
 /// Hash exactly the bytes consumed by a streaming format check, including
 /// buffered reads. The check must consume a complete stream through EOF.

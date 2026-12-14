@@ -186,12 +186,28 @@ pub unsafe extern "C" fn strata_cache_get(
     error: *mut *mut c_char,
 ) -> c_int {
     ffi(error, || {
+        let sink = sink.context("null sink")?;
+        let key = unsafe { input(key)? };
+        if cache::bounded_cache_key(key) {
+            let bytes = runtime()?.block_on(cache::cache_get_bytes_read(
+                unsafe { input(repository)? },
+                &unsafe { transport_settings(settings)? },
+                key,
+                None,
+            ))?;
+            for chunk in bytes.chunks(65536) {
+                ensure!(
+                    sink(ctx, chunk.as_ptr(), chunk.len()) == 0,
+                    "Nix sink rejected bytes"
+                );
+            }
+            return Ok(());
+        }
         let file = runtime()?.block_on(cache_get(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
-            unsafe { input(key)? },
+            key,
         ))?;
-        let sink = sink.context("null sink")?;
         transfer(file, |data| sink(ctx, data.as_ptr(), data.len()))
     })
 }
@@ -201,7 +217,7 @@ pub(super) fn read_source(
     ctx: *mut c_void,
     size_hint: usize,
     metadata: bool,
-) -> Result<File> {
+) -> Result<(File, FileIdentity)> {
     let source = source.context("null source")?;
     read_upload(
         |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
@@ -214,7 +230,26 @@ pub(super) fn read_upload(
     mut source: impl FnMut(&mut [u8], &mut usize) -> i32,
     size_hint: usize,
     metadata: bool,
-) -> Result<File> {
+) -> Result<(File, FileIdentity)> {
+    let (mut file, identity) =
+        read_upload_to(&mut source, size_hint, metadata, tempfile::tempfile()?)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok((file, identity))
+}
+
+pub(super) fn read_metadata_upload(
+    mut source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    size_hint: usize,
+) -> Result<(Vec<u8>, FileIdentity)> {
+    read_upload_to(&mut source, size_hint, true, Vec::new())
+}
+
+fn read_upload_to<W: Write>(
+    source: &mut impl FnMut(&mut [u8], &mut usize) -> i32,
+    size_hint: usize,
+    metadata: bool,
+    destination: W,
+) -> Result<(W, FileIdentity)> {
     let limit = match (metadata, size_hint) {
         (true, 0) => Some(MAX_METADATA_BYTES),
         (true, size) => {
@@ -227,7 +262,7 @@ pub(super) fn read_upload(
         (false, 0) => None,
         (false, size) => Some(size as u64),
     };
-    let mut file = tempfile::tempfile()?;
+    let mut writer = oci_transport::IdentityWriter::new(destination);
     let mut total = 0u64;
     let mut buffer = [0u8; 65536];
     loop {
@@ -247,7 +282,7 @@ pub(super) fn read_upload(
             limit.is_none_or(|limit| n as u64 <= limit - total),
             "native publication exceeds expected size or metadata limit"
         );
-        file.write_all(&buffer[..n])?;
+        writer.write_all(&buffer[..n])?;
         total += n as u64;
     }
     if size_hint != 0 {
@@ -256,8 +291,7 @@ pub(super) fn read_upload(
             "native publication size mismatch"
         );
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+    Ok(writer.finish())
 }
 /// # Safety
 /// Inputs and callback pointers must remain valid for the synchronous call.
@@ -273,16 +307,45 @@ pub unsafe extern "C" fn strata_cache_put(
 ) -> c_int {
     ffi(error, || {
         let key = unsafe { input(key)? };
-        let bytes = read_source(source, ctx, size_hint, is_metadata(key)?)?;
+        let metadata = is_metadata(key)?;
+        let repository = unsafe { input(repository)? };
+        validate_registry_reference(repository)?;
+        let source = source.context("null source")?;
+        if metadata {
+            let (bytes, identity) = read_metadata_upload(
+                |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
+                size_hint,
+            )?;
+            let session = CacheReadSession::default();
+            return session.run_sync(
+                None,
+                session
+                    .recovery
+                    .options
+                    .scope(cache::cache_put_bytes_with_identity(
+                        repository,
+                        &unsafe { transport_settings(settings)? },
+                        key,
+                        bytes,
+                        identity,
+                    )),
+            );
+        }
+        let (bytes, encoded) = read_upload(
+            |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
+            size_hint,
+            false,
+        )?;
         let session = CacheReadSession::default();
         session.run_sync(
             None,
-            session.recovery.options.scope(cache_put(
-                unsafe { input(repository)? },
+            session.recovery.options.scope(cache_put_with_identity(
+                repository,
                 &unsafe { transport_settings(settings)? },
                 key,
                 bytes,
                 size_hint,
+                Some(encoded),
             )),
         )
     })
@@ -292,7 +355,11 @@ pub(super) fn is_metadata(key: &str) -> Result<bool> {
     let metadata = if let Some(kind) = cache_objects::kind(key) {
         kind.is_metadata()
     } else if key.starts_with("nar/") {
-        native_nar_descriptor(key)?;
+        let descriptor = native_nar_descriptor(key)?;
+        ensure!(
+            Compression::from_media_type(&descriptor.media_type)? == Compression::Zstd,
+            "package OCI writes require zstd; use native nix copy to transcode the input cache"
+        );
         false
     } else {
         let hash = key
@@ -302,6 +369,75 @@ pub(super) fn is_metadata(key: &str) -> Result<bool> {
         true
     };
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod upload_regression {
+    use super::*;
+
+    #[test]
+    fn upload_copy_reports_exact_identity_across_partial_reads() {
+        let payload = b"encoded NAR fixture with deliberately short reads";
+        let mut offset = 0;
+        let (mut file, identity) = read_upload(
+            |buffer, count| {
+                let len = buffer.len().min(3).min(payload.len() - offset);
+                buffer[..len].copy_from_slice(&payload[offset..offset + len]);
+                offset += len;
+                *count = len;
+                0
+            },
+            payload.len(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(identity, file_identity(&mut file).unwrap());
+        assert_eq!(identity.size, payload.len() as u64);
+        assert_eq!(file.stream_position().unwrap(), 0);
+    }
+
+    #[test]
+    fn bounded_metadata_upload_keeps_bytes_and_checks_limits() {
+        let payload = b"small realisation payload";
+        let mut offset = 0;
+        let (bytes, identity) = read_metadata_upload(
+            |buffer, count| {
+                let n = buffer.len().min(2).min(payload.len() - offset);
+                buffer[..n].copy_from_slice(&payload[offset..offset + n]);
+                offset += n;
+                *count = n;
+                0
+            },
+            payload.len(),
+        )
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(identity.digest(), artifact::digest(payload));
+        assert_eq!(identity.size, payload.len() as u64);
+
+        let mut calls = 0;
+        assert!(
+            read_metadata_upload(
+                |_, _| {
+                    calls += 1;
+                    0
+                },
+                MAX_METADATA_BYTES as usize + 1,
+            )
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert!(
+            read_metadata_upload(
+                |_, count| {
+                    *count = 0;
+                    0
+                },
+                1,
+            )
+            .is_err()
+        );
+    }
 }
 /// # Safety
 /// Input/output pointers must remain valid for the synchronous call.

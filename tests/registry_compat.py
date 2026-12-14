@@ -16,8 +16,27 @@ import urllib.parse
 import urllib.request
 
 
+def stream_identity(source):
+    digest = hashlib.sha256()
+    size = 0
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
+        size += len(block)
+    return size, digest.hexdigest()
+
+
+def command_identity(arguments):
+    # Inherit stderr so diagnostics cannot fill a pipe while stdout is drained.
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE) as child:
+        identity = stream_identity(child.stdout)
+        if child.wait():
+            raise subprocess.CalledProcessError(child.returncode, arguments)
+    return identity
+
+
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    with Path(path).open("rb") as source:
+        return stream_identity(source)[1]
 
 
 def run(*arguments):
@@ -117,9 +136,7 @@ def main(args):
     source = root / "source"
     source.mkdir()
     (source / "message").write_text("Strata ordinary authenticated registry qualification.\n")
-    with (root / "expected.nar").open("wb") as output:
-        subprocess.run(["nix-store", "--dump", str(source)], stdout=output, check=True)
-    source_digest = digest(root / "expected.nar")
+    source_size, source_digest = command_identity(["nix-store", "--dump", str(source)])
     expression = ('let tools = builtins.storePath ' + json.dumps(args.tools) + '; in builtins.derivation { '
                   'name = "strata-registry-input-addressed"; system = builtins.currentSystem; '
                   'builder = tools + "/bin/bash"; args = [ "-c" "printf registry-fixture > $out" ]; }')
@@ -185,9 +202,7 @@ def main(args):
             for mode, scheme, port in (("basic", "oci+http", 15001), ("bearer-native-distribution", "oci", 15003)):
                 uri = f"{scheme}://127.0.0.1:{port}/{mode}"
                 reference = run("strata", "source", "publish", "--to", uri + "-source:fixture", str(source))
-                with (root / (mode + ".nar")).open("wb") as output:
-                    subprocess.run(["strata", "source", "fetch", reference], stdout=output, check=True)
-                assert digest(root / (mode + ".nar")) == source_digest
+                assert command_identity(["strata", "source", "fetch", reference]) == (source_size, source_digest)
                 run("nix", "copy", "--to", uri + "-cache", path)
                 remote = json.loads(run("nix", "path-info", "--store", uri + "-cache", "--json", "--json-format", "1", path))[path]
                 for field in ("narHash", "narSize", "references", "signatures", "deriver", "ca"):
@@ -215,7 +230,7 @@ def main(args):
                            "--setenv", "PATH", os.environ["PATH"], "--"]
                 run(*sandbox, "nix", "copy", "--from", uri + "-cache", path)
                 run(*sandbox, "nix", "store", "verify", "--sigs-needed", "1", path)
-                rows.append({"mechanism": mode, "source_reference": reference, "source_nar_sha256": source_digest,
+                rows.append({"mechanism": mode, "source_reference": reference, "source_nar_sha256": source_digest, "source_nar_bytes": source_size,
                              "cache_path": path, "cache_metadata": remote, "input_addressed_signed_fixture": True, "fresh_consumer_absent_initially": True,
                              "native_content_signature_verify": "PASS", "native_metadata_cache": metadata_cache})
         finally:

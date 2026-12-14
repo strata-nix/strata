@@ -22,8 +22,6 @@ struct Transfer final : strata::Output {
 
     void check(int status, const char * message) const
     {
-        if (error)
-            std::rethrow_exception(error);
         if (status != 0)
             throw Error("Strata OCI transfer failed: %s", message ? message : "object unavailable");
     }
@@ -54,6 +52,7 @@ struct Upload final : strata::Input {
 struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virtual StoreConfig, BinaryCacheStoreConfig {
     std::string scheme = "oci";
     std::string authority;
+    std::string repositoryURL;
     Setting<uint32_t> retryAttempts{this, 0, "retry-attempts", "Total attempts for each OCI read."};
     Setting<uint32_t> retryDelay{this, 0, "retry-delay", "Initial OCI read retry delay in milliseconds."};
     Setting<uint32_t> rateDelay{this, 0, "retry-delay-rate-limited", "Initial OCI 429/503 delay in milliseconds."};
@@ -82,7 +81,7 @@ struct OCIStoreConfig final : std::enable_shared_from_this<OCIStoreConfig>, virt
     {
         this->scheme = scheme;
         this->authority = authority;
-        validateURL(std::string(scheme) + "://" + std::string(authority));
+        repositoryURL = transportURL(validateURL(std::string(scheme) + "://" + std::string(authority)));
     }
     static std::string name() { return "Strata OCI Binary Cache"; }
     static StringSet uriSchemes() { return {"oci", "oci+http"}; }
@@ -172,7 +171,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         NativeInterrupt probe;
         checkInterrupt();
         auto result = strata::cache_put(*readSession, probe,
-            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            bridgeBytes(config->repositoryURL),
             transport.value, bridgeBytes(path), upload, sizeHint);
         if (upload.error)
             std::rethrow_exception(upload.error);
@@ -202,7 +201,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         NativeInterrupt probe;
         checkEnabled();
         auto result = strata::cache_has(*readSession, probe,
-            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            bridgeBytes(config->repositoryURL),
             transport.value, bridgeBytes(path));
         checkInterrupt();
         if (result.code == 0 || result.code == 1)
@@ -252,7 +251,7 @@ struct OCIStore final : virtual BinaryCacheStore {
                 return BinaryCacheStore::getFile(path, std::move(callback));
             checkEnabled();
             auto owner = shared_from_this();
-            auto repository = transportURL(validateURL(config->scheme + "://" + config->authority));
+            const auto & repository = config->repositoryURL;
             NativeTransportSettings transport;
             auto connections = fileTransferSettings.httpConnections.get();
             auto submit = realisation ? strata::submit_realisation : strata::submit_narinfo;
@@ -365,7 +364,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         };
         checkEnabled();
         auto stream = strata::nar_open(*readSession,
-            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            bridgeBytes(config->repositoryURL),
             transport.value, recovery, bridgeBytes(info->url), info->fileSize, status);
         check(status);
         std::vector<unsigned char> buffer(64 * 1024);
@@ -396,7 +395,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         NativeInterrupt probe;
         checkEnabled();
         auto result = strata::cache_get(*readSession, probe,
-            bridgeBytes(transportURL(validateURL(config->scheme + "://" + config->authority))),
+            bridgeBytes(config->repositoryURL),
             transport.value, bridgeBytes(path), transfer);
         if (transfer.error)
             std::rethrow_exception(transfer.error);
