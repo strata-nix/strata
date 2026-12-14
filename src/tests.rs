@@ -564,7 +564,7 @@ fn streaming_codec_roundtrips_and_compressed_identities() {
             }
         );
         assert_eq!(
-            native_nar_descriptor(&key).unwrap().digest,
+            any_nar_descriptor(&key).unwrap().digest,
             proof.encoded.digest()
         );
     }
@@ -999,15 +999,48 @@ fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_fa
 }
 
 #[test]
+fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
+    let hash = "00000000000000000000000000000000";
+    let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
+    let text = format!(
+        "StorePath: /nix/store/{hash}-fixture\nNarSize: 7\nNarHash: {}\nURL: {}\nCompression: none\nExtra: vendor: value\nSig: a:b25l\nSig: b:dHdv\n",
+        layer.digest,
+        nar_key(&layer)
+    );
+    let (manifest, _) = artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
+    let key = format!("{hash}.narinfo");
+    let pool = ReadPool::default();
+    for session in [None, Some(&pool)] {
+        let (repo, server) = registry_responses(vec![("GET", 200, manifest.clone())]);
+        let bytes = runtime()
+            .unwrap()
+            .block_on(cache_get_bytes_read(
+                &repo,
+                &Default::default(),
+                &key,
+                session,
+            ))
+            .unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn plain_receipt_checks_both_native_identities_before_availability() {
-    for (hash_matches, size, ending, status) in [
-        (false, 7, "\n", None),
-        (true, 8, "\n", None),
-        (true, 7, "", None),
-        (true, 7, "\r\n", None),
-        (true, 7, "\n", Some(404)),
-        (true, 7, "\n", Some(200)),
-        (true, 7, "\nProvenance: vendor: value\n", Some(200)),
+    for (hash_matches, size, file_matches, ending, status) in [
+        (false, 7, None, "\n", None),
+        (true, 8, None, "\n", None),
+        (true, 7, None, "\n", Some(404)),
+        (false, 7, Some(true), "\n", None),
+        (true, 8, Some(true), "\n", None),
+        (true, 7, Some(false), "\n", None),
+        (true, 7, None, "", None),
+        (true, 7, None, "\r\n", None),
+        (true, 7, Some(true), "\n", Some(404)),
+        (true, 7, Some(true), "\n", Some(200)),
+        (true, 7, None, "\n", Some(200)),
+        (true, 7, None, "\nProvenance: vendor: value\n", Some(200)),
     ] {
         let hash = "00000000000000000000000000000000";
         let path = format!("/nix/store/{hash}-fixture");
@@ -1017,8 +1050,13 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
         } else {
             digest(b"another")
         };
+        let file = match file_matches {
+            Some(true) => format!("FileHash: {}\n", layer.digest),
+            Some(false) => format!("FileHash: {}\n", digest(b"another")),
+            None => String::new(),
+        };
         let text = format!(
-            "StorePath: {path}\nNarSize: {size}\nNarHash: {native}\nURL: {}\nCompression: none{ending}",
+            "StorePath: {path}\nNarSize: {size}\nNarHash: {native}\nURL: {}\n{file}Compression: none{ending}",
             nar_key(&layer)
         );
         let local =
@@ -1038,6 +1076,9 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
             Some(_) => assert!(result.unwrap_err().to_string().contains("unavailable")),
             None if ending != "\n" => {
                 assert!(result.unwrap_err().to_string().contains("native narinfo"))
+            }
+            None if file_matches == Some(false) => {
+                assert!(result.unwrap_err().to_string().contains("FileHash"))
             }
             None => assert!(result.unwrap_err().to_string().contains("plain NAR")),
         }

@@ -83,7 +83,7 @@ pub(super) fn fields_with_signatures<'a>(
     mut signature: impl FnMut(&'a str, &'a str) -> Result<()>,
 ) -> Result<BTreeMap<&'a str, &'a str>> {
     let mut fields = BTreeMap::new();
-    for line in text.lines() {
+    for line in narinfo_syntax::framed_lines(text)? {
         let (k, v) = field(line)?;
         if k == "Sig" {
             signature(line, v)?;
@@ -230,7 +230,7 @@ pub(super) fn rewritten_metadata(
     Ok(output)
 }
 
-pub(super) fn native_nar_descriptor(key: &str) -> Result<OciDescriptor> {
+fn native_nar_key(key: &str) -> Result<([u8; 32], Compression)> {
     let value = key.strip_prefix("nar/").context("invalid native NAR key")?;
     let (value, compression) = if let Some(v) = value.strip_suffix(".nar.zst") {
         (v, Compression::Zstd)
@@ -241,22 +241,28 @@ pub(super) fn native_nar_descriptor(key: &str) -> Result<OciDescriptor> {
     } else {
         bail!("unsupported native NAR suffix");
     };
-    let bytes = decode_nix32(value)?;
-    Ok(OciDescriptor {
-        media_type: compression.media_type().into(),
-        digest: FileIdentity::format_digest(&bytes),
-        size: -1,
-        ..Default::default()
-    })
+    Ok((decode_nix32(value)?, compression))
 }
 pub(super) fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
+    Ok(parse_any_nar_key(key)?.0)
+}
+// Native URLs already supply the binary proof key. OCI URLs need only
+// their canonical text unless a publication proof is requested.
+fn parse_any_nar_key(key: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
     if key
         .strip_prefix("nar/")
         .is_some_and(|s| s.get(..52).is_some() && s.as_bytes().get(52) == Some(&b'.'))
     {
-        native_nar_descriptor(key)
+        let (hash, compression) = native_nar_key(key)?;
+        let descriptor = OciDescriptor {
+            media_type: compression.media_type().into(),
+            digest: FileIdentity::format_digest(&hash),
+            size: -1,
+            ..Default::default()
+        };
+        Ok((descriptor, Some(hash)))
     } else {
-        parse_nar_key(key)
+        Ok((parse_nar_key(key)?, None))
     }
 }
 pub(super) fn nar_key(d: &OciDescriptor) -> String {
@@ -303,7 +309,7 @@ struct ProofState {
         rustix::process::Uid,
         rustix::process::Uid,
     )>,
-    entries: std::collections::VecDeque<(String, Compression, ProofSlot)>,
+    entries: std::collections::VecDeque<([u8; 32], Compression, ProofSlot)>,
     publications: usize,
     // Only zstd is writable. Store the encoded hash once as the key.
     pending: BTreeMap<[u8; 32], (u64, FileIdentity)>,
@@ -358,13 +364,7 @@ impl UploadProofs {
         Publication(self.state.clone())
     }
 
-    fn remember(
-        &self,
-        repository: &str,
-        auth: &RegistryAuth,
-        digest: &str,
-        proof: &NarProof,
-    ) -> Result<()> {
+    fn remember(&self, repository: &str, auth: &RegistryAuth, proof: &NarProof) -> Result<()> {
         let mut state = self.scoped(repository, auth)?;
         if state.publications != 0
             && state.pending.len() == MAX_PENDING_PROOFS
@@ -372,7 +372,12 @@ impl UploadProofs {
         {
             // Keep the fresh upload available for its metadata callback.
             // Never replace a pinned verification or exceed either bound.
-            Self::slot_locked(&mut state, digest, proof.compression, Some(proof))?;
+            Self::slot_locked(
+                &mut state,
+                proof.encoded.hash,
+                proof.compression,
+                Some(proof),
+            );
         } else {
             state.retain_proof(proof);
         }
@@ -407,23 +412,23 @@ impl UploadProofs {
         &self,
         repository: &str,
         auth: &RegistryAuth,
-        digest: &str,
+        hash: [u8; 32],
         codec: Compression,
     ) -> Result<ProofSlot> {
         let mut state = self.scoped(repository, auth)?;
-        Self::slot_locked(&mut state, digest, codec, None)
+        Ok(Self::slot_locked(&mut state, hash, codec, None))
     }
 
     fn slot_locked(
         state: &mut ProofState,
-        digest: &str,
+        hash: [u8; 32],
         codec: Compression,
         fresh: Option<&NarProof>,
-    ) -> Result<ProofSlot> {
+    ) -> ProofSlot {
         let existing = state
             .entries
             .iter()
-            .position(|(d, c, _)| d == digest && *c == codec)
+            .position(|(d, c, _)| *d == hash && *c == codec)
             .map(|i| state.entries.remove(i).unwrap());
         if let Some(entry) = &existing
             && let Some(proof) = entry.2.get()
@@ -439,7 +444,6 @@ impl UploadProofs {
                 .as_ref()
                 .is_none_or(|entry| entry.2.get().is_none())
         {
-            let hash = sha256(digest)?;
             state.pending.get(&hash).map(|(size, raw)| NarProof {
                 encoded: FileIdentity { hash, size: *size },
                 raw: raw.clone(),
@@ -455,7 +459,7 @@ impl UploadProofs {
             }
             let slot = entry.2.clone();
             entries.push_back(entry);
-            return Ok(slot);
+            return slot;
         }
         let slot = Arc::new(tokio::sync::OnceCell::new_with(pending));
         if entries.len() == MAX_UPLOAD_PROOFS {
@@ -465,17 +469,17 @@ impl UploadProofs {
                 .iter()
                 .position(|(_, _, v)| Arc::strong_count(v) == 1)
             else {
-                return Ok(slot);
+                return slot;
             };
             entries.remove(i);
         }
-        entries.push_back((digest.into(), codec, slot.clone()));
-        Ok(slot)
+        entries.push_back((hash, codec, slot.clone()));
+        slot
     }
 }
 
 pub(super) enum WriteKey<'a> {
-    Nar(String),
+    Nar([u8; 32]),
     NarInfo(&'a str),
     Auxiliary(&'a str, cache_objects::Kind),
 }
@@ -486,12 +490,12 @@ impl<'a> WriteKey<'a> {
             return Ok(Self::Auxiliary(key, kind));
         }
         if key.starts_with("nar/") {
-            let expected = native_nar_descriptor(key)?;
+            let (hash, compression) = native_nar_key(key)?;
             ensure!(
-                expected.media_type == Compression::Zstd.media_type(),
+                compression == Compression::Zstd,
                 "package OCI writes require zstd; use native nix copy to transcode the input cache"
             );
-            return Ok(Self::Nar(expected.digest));
+            return Ok(Self::Nar(hash));
         }
         let hash = store_hash(
             key.strip_suffix(".narinfo")
@@ -602,17 +606,17 @@ pub(super) async fn cache_put_file(
         None if uploads.is_some() => NarProof::inspect_compressed(&mut file, Compression::Zstd)?,
         None => NarProof::inspect(&mut file, Compression::Zstd)?,
     };
-    let descriptor = proof.descriptor()?;
     ensure!(
-        descriptor.digest == expected,
+        proof.encoded.hash == expected,
         "native NAR key does not match encoded bytes"
     );
+    let descriptor = proof.descriptor()?;
     interrupt::check()?;
     if let Some(uploads) = uploads {
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
-        uploads.remember(scope, &r.auth, &descriptor.digest, &proof)?;
+        uploads.remember(scope, &r.auth, &proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
@@ -641,7 +645,6 @@ type SignatureLines<'a> = BTreeMap<(&'a str, Vec<u8>), &'a str>;
 type SigningFields<'a> = (BTreeMap<&'a str, &'a str>, SignatureLines<'a>);
 
 fn signing_fields(text: &str) -> Result<SigningFields<'_>> {
-    narinfo_syntax::check_framing(text)?;
     let mut lines = BTreeMap::new();
     let fields = fields_with_signatures(text, |line, sig| {
         let (name, value) = sig.split_once(':').context("invalid native signature")?;
@@ -766,7 +769,7 @@ async fn put_narinfo_text(
     );
     let scope = repository.value;
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let mut n = any_nar_descriptor(f.get("URL").context("missing native NAR URL")?)?;
+    let (mut n, decoded) = parse_any_nar_key(f.get("URL").context("missing native NAR URL")?)?;
     if n.size == -1 {
         ensure!(
             n.media_type == compression.media_type(),
@@ -776,12 +779,9 @@ async fn put_narinfo_text(
         n.media_type = compression.media_type().into();
     }
     n.size = publication_size(n.size, f.get("FileSize").copied())?;
-    let (proof, descriptor) = publication_proof(&r, scope, &n, compression, uploads).await?;
+    let (proof, descriptor) =
+        publication_proof(&r, scope, n, decoded, compression, uploads).await?;
     validate_proof_fields(&f, compression, &proof)?;
-    ensure!(
-        descriptor.digest == n.digest && (n.size == -1 || descriptor.size == n.size),
-        "metadata encoded descriptor mismatch"
-    );
     let rewritten = rewritten_metadata(&text, &descriptor, None)?;
     ensure_metadata_length(rewritten.len() as u64)?;
     ensure!(proof.raw.size > 0, "invalid native NarSize");
@@ -798,22 +798,30 @@ async fn put_narinfo_text(
 async fn publication_proof(
     r: &Registry,
     repository: &str,
-    n: &OciDescriptor,
+    mut descriptor: OciDescriptor,
+    decoded: Option<[u8; 32]>,
     compression: Compression,
     uploads: Option<&UploadProofs>,
 ) -> Result<(NarProof, OciDescriptor)> {
+    let hash = decoded.map_or_else(|| sha256(&descriptor.digest), Ok)?;
     let slot = match uploads {
-        Some(uploads) => uploads.slot(repository, &r.auth, &n.digest, compression)?,
+        Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
         None => ProofSlot::default(),
     };
     let mut fetched = false;
     let proof = slot
         .get_or_try_init(|| {
             fetched = true;
-            inspect_remote_proof(r, n, compression)
+            inspect_remote_proof(r, &descriptor, hash, compression)
         })
         .await?;
-    let descriptor = proof.descriptor()?;
+    // Keep the canonical registry digest and bind the proof in binary.
+    let size = i64::try_from(proof.encoded.size)?;
+    ensure!(
+        proof.encoded.hash == hash && (descriptor.size == -1 || descriptor.size == size),
+        "metadata encoded descriptor mismatch"
+    );
+    descriptor.size = size;
     if !fetched {
         ensure!(
             r.available(&descriptor).await?,
@@ -832,6 +840,7 @@ async fn publication_proof(
 async fn inspect_remote_proof(
     r: &Registry,
     descriptor: &OciDescriptor,
+    hash: [u8; 32],
     compression: Compression,
 ) -> Result<NarProof> {
     let (raw, size) = source::consume_blob(r, descriptor, move |reader| {
@@ -840,19 +849,24 @@ async fn inspect_remote_proof(
         Ok(raw)
     })
     .await?;
+    check_encoded_size(descriptor, size)?;
     Ok(NarProof {
-        encoded: descriptor_identity(descriptor, size)?,
+        encoded: FileIdentity { hash, size },
         raw,
         compression,
     })
 }
 
 // This binds a size to the descriptor. It does not authenticate a transfer.
-pub(super) fn descriptor_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
+fn check_encoded_size(descriptor: &OciDescriptor, size: u64) -> Result<()> {
     ensure!(
         descriptor.size == -1 || descriptor.size as u64 == size,
         "encoded size mismatch"
     );
+    Ok(())
+}
+pub(super) fn descriptor_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
+    check_encoded_size(descriptor, size)?;
     Ok(FileIdentity {
         hash: sha256(&descriptor.digest)?,
         size,
@@ -1001,11 +1015,10 @@ async fn checked_narinfo(
 // Native NarInfo owns scalar interpretation. Borrow only the five fields
 // needed for OCI binding, while retaining duplicate detection for extensions.
 fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Result<()> {
-    narinfo_syntax::check_framing(text)?;
     let (mut path, mut compression, mut url, mut file_size, mut file_hash) =
         (None, None, None, None, None);
     let mut others = std::collections::BTreeSet::new();
-    for line in text.lines() {
+    for line in narinfo_syntax::framed_lines(text)? {
         let (key, value) = field(line)?;
         let slot = match key {
             "StorePath" => &mut path,
@@ -1028,7 +1041,8 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
         file_size,
         file_hash,
         layer,
-    )
+    )?;
+    Ok(())
 }
 
 async fn narinfo_manifest(
@@ -1041,11 +1055,11 @@ async fn narinfo_manifest(
     Ok((r, m, data))
 }
 
-pub(super) fn check_narinfo_layer(
+fn check_narinfo_layer(
     f: &BTreeMap<&str, &str>,
     compression: Compression,
     descriptor: &OciDescriptor,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     check_layer(
         compression,
         f.get("URL").copied(),
@@ -1060,7 +1074,7 @@ fn check_layer(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     ensure!(
         compression == Compression::from_media_type(&descriptor.media_type)?,
         "cache layer compression mismatch"
@@ -1100,26 +1114,30 @@ pub(super) fn validate_cache_descriptor(
         f.get("FileSize").copied(),
         f.get("FileHash").copied(),
         descriptor,
-    )
+    )?;
+    Ok(())
 }
+// Return the descriptor identity only when FileHash required decoding it.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     if let Some(size) = size {
         ensure!(
             size.parse::<u64>()? == descriptor.size as u64,
             "cache FileSize descriptor mismatch"
         );
     }
-    if let Some(value) = hash {
-        ensure!(
-            sha256(value)? == sha256(&descriptor.digest)?,
-            "cache FileHash descriptor mismatch"
-        );
-    }
-    Ok(())
+    let Some(value) = hash else {
+        return Ok(None);
+    };
+    let decoded = sha256(&descriptor.digest)?;
+    ensure!(
+        sha256(value)? == decoded,
+        "cache FileHash descriptor mismatch"
+    );
+    Ok(Some(decoded))
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1221,11 +1239,11 @@ impl Registry {
         expected.check(&path, &f)?;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
         let layer = &manifest.layers[0];
-        check_narinfo_layer(&f, codec, layer)?;
+        let decoded = check_narinfo_layer(&f, codec, layer)?;
         if codec == Compression::None {
             ensure!(
                 layer.size as u64 == expected.nar_size
-                    && sha256(&layer.digest)? == expected.nar_hash,
+                    && decoded.map_or_else(|| sha256(&layer.digest), Ok)? == expected.nar_hash,
                 "plain NAR descriptor differs from native identity for {path}"
             );
         }
@@ -1791,9 +1809,7 @@ mod tempfile_followup_tests {
                 threads.spawn(move || {
                     for n in (lane..MAX_UPLOAD_PROOFS * 2).step_by(4) {
                         let proof = proof(n);
-                        uploads
-                            .remember("one", auth, &proof.encoded.digest(), &proof)
-                            .unwrap();
+                        uploads.remember("one", auth, &proof).unwrap();
                     }
                 });
             }
@@ -1806,8 +1822,12 @@ mod tempfile_followup_tests {
         // The first shared payload is needed again after reusable eviction.
         for n in (0..MAX_UPLOAD_PROOFS * 2).chain([0]) {
             let expected = proof(n);
+            let key = format!("nar/{}.nar.zst", nix_base32(&expected.encoded.hash));
+            let (descriptor, decoded) = parse_any_nar_key(&key).unwrap();
+            assert_eq!(descriptor.digest, expected.encoded.digest());
+            assert_eq!(decoded, Some(expected.encoded.hash));
             let slot = uploads
-                .slot("one", &auth, &expected.encoded.digest(), Compression::Zstd)
+                .slot("one", &auth, decoded.unwrap(), Compression::Zstd)
                 .unwrap();
             assert_eq!(slot.get(), Some(&expected));
         }
@@ -1815,18 +1835,11 @@ mod tempfile_followup_tests {
         assert!(uploads.state.lock().unwrap().pending.is_empty());
         let abandoned = uploads.begin();
         let last = proof(999);
-        uploads
-            .remember("one", &auth, &last.encoded.digest(), &last)
-            .unwrap();
+        uploads.remember("one", &auth, &last).unwrap();
         drop(abandoned);
         assert!(
             uploads
-                .slot(
-                    "one",
-                    &auth,
-                    &proof(999).encoded.digest(),
-                    Compression::Zstd
-                )
+                .slot("one", &auth, last.encoded.hash, Compression::Zstd)
                 .unwrap()
                 .get()
                 .is_none()
@@ -1858,7 +1871,6 @@ mod tempfile_followup_tests {
                 .remember(
                     &repo,
                     &RegistryAuth::Anonymous,
-                    &id.digest(),
                     &NarProof {
                         raw: id.clone(),
                         encoded: id.clone(),
@@ -1875,25 +1887,27 @@ mod tempfile_followup_tests {
             let r = Registry::open(&repo, &Default::default(), Some(&uploads.pool))
                 .await
                 .unwrap();
-            uploads
-                .remember(&repo, &r.auth, &descriptor.digest, &fresh)
-                .unwrap();
-            let (first, _) =
-                publication_proof(&r, &repo, &descriptor, Compression::Zstd, Some(&uploads))
-                    .await
-                    .unwrap();
+            uploads.remember(&repo, &r.auth, &fresh).unwrap();
+            let read = || {
+                publication_proof(
+                    &r,
+                    &repo,
+                    descriptor.clone(),
+                    Some(fresh.encoded.hash),
+                    Compression::Zstd,
+                    Some(&uploads),
+                )
+            };
+            let (first, _) = read().await.unwrap();
             assert_eq!(first, fresh);
             for n in 0..MAX_UPLOAD_PROOFS {
                 id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
                 uploads
-                    .slot(&repo, &r.auth, &id.digest(), Compression::Zstd)
+                    .slot(&repo, &r.auth, id.hash, Compression::Zstd)
                     .unwrap();
             }
             for _ in 0..2 {
-                let (proof, _) =
-                    publication_proof(&r, &repo, &descriptor, Compression::Zstd, Some(&uploads))
-                        .await
-                        .unwrap();
+                let (proof, _) = read().await.unwrap();
                 assert_eq!(proof.raw.digest(), digest(&raw));
             }
         });
@@ -1911,7 +1925,6 @@ mod tempfile_followup_tests {
             session.uploads.remember(
                 "repo",
                 &RegistryAuth::Anonymous,
-                &raw.digest(),
                 &NarProof {
                     encoded: raw.clone(),
                     raw,
@@ -1931,56 +1944,52 @@ mod tempfile_followup_tests {
     fn upload_proofs_are_reusable_and_local_to_the_repository_and_store() {
         let uploads = UploadProofs::default();
         let raw = oci_transport::reader_identity(&mut b"nar".as_slice()).unwrap();
-        let digest = raw.digest();
+        let hash = raw.hash;
         let proof = NarProof {
             encoded: raw.clone(),
             raw,
             compression: Compression::None,
         };
         let auth = RegistryAuth::Anonymous;
-        let slot = |repo: &str, digest: &str| {
-            uploads
-                .slot(repo, &auth, digest, Compression::None)
-                .unwrap()
+        let slot = |repo: &str, hash: [u8; 32]| {
+            uploads.slot(repo, &auth, hash, Compression::None).unwrap()
         };
-        let shared = slot("one", &digest);
+        let shared = slot("one", hash);
         shared.set(proof.clone()).unwrap();
-        assert_eq!(slot("one", &digest).get(), Some(&proof));
-        assert!(slot("one", "other").get().is_none());
+        assert_eq!(slot("one", hash).get(), Some(&proof));
+        assert!(slot("one", [0; 32]).get().is_none());
         assert!(
             uploads
-                .slot("one", &auth, &digest, Compression::Zstd)
+                .slot("one", &auth, hash, Compression::Zstd)
                 .unwrap()
                 .get()
                 .is_none()
         );
         assert!(
             UploadProofs::default()
-                .slot("one", &auth, &digest, Compression::None)
+                .slot("one", &auth, hash, Compression::None)
                 .unwrap()
                 .get()
                 .is_none()
         );
         for n in 0..MAX_UPLOAD_PROOFS + 3 {
-            drop(
-                uploads
-                    .slot("one", &auth, &n.to_string(), Compression::None)
-                    .unwrap(),
-            );
+            let mut other = [0; 32];
+            other[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            drop(slot("one", other));
         }
         assert_eq!(
             uploads.state.lock().unwrap().entries.len(),
             MAX_UPLOAD_PROOFS
         );
-        assert_eq!(slot("one", &digest).get(), Some(&proof));
-        assert!(slot("two", &digest).get().is_none());
-        slot("two", &digest).set(proof).unwrap();
+        assert_eq!(slot("one", hash).get(), Some(&proof));
+        assert!(slot("two", hash).get().is_none());
+        slot("two", hash).set(proof).unwrap();
         assert!(
             uploads
                 .slot(
                     "two",
                     &RegistryAuth::Basic("fixture".into(), "changed".into()),
-                    &digest,
+                    hash,
                     Compression::None
                 )
                 .unwrap()
@@ -2014,10 +2023,16 @@ mod tempfile_followup_tests {
                 .await
                 .unwrap();
             for _ in 0..2 {
-                let (proof, _) =
-                    publication_proof(&r, &repo, &descriptor, Compression::Zstd, Some(&uploads))
-                        .await
-                        .unwrap();
+                let (proof, _) = publication_proof(
+                    &r,
+                    &repo,
+                    descriptor.clone(),
+                    None,
+                    Compression::Zstd,
+                    Some(&uploads),
+                )
+                .await
+                .unwrap();
                 assert_eq!(proof.raw.digest(), digest(&raw));
             }
         }));
@@ -2040,7 +2055,8 @@ mod tempfile_followup_tests {
             let r = Registry::open(&repo, &Default::default(), Some(&uploads.pool))
                 .await
                 .unwrap();
-            let read = || publication_proof(&r, &repo, &descriptor, codec, Some(&uploads));
+            let read =
+                || publication_proof(&r, &repo, descriptor.clone(), None, codec, Some(&uploads));
             let ((a, _), (b, _)) = tokio::try_join!(read(), read()).unwrap();
             assert_eq!(a, b);
             assert_eq!(a.raw.digest(), digest(&raw));
@@ -2236,9 +2252,16 @@ mod publication_tests {
         );
         check_transport_fields(&text, &hash, &layer).unwrap();
         signing_fields(&text).unwrap();
-        for invalid in [text.replace("\n", "\r\n"), text.trim_end().to_owned()] {
+        for invalid in [
+            text.replace("\n", "\r\n"),
+            text.trim_end().to_owned(),
+            format!("{text}Extra2: \0\n"),
+        ] {
+            assert!(fields(&invalid).is_err());
             assert!(check_transport_fields(&invalid, &hash, &layer).is_err());
             assert!(signing_fields(&invalid).is_err());
+            assert!(narinfo_syntax::receipt_fields(&invalid).is_err());
+            assert!(narinfo_syntax::import_fields(&invalid).is_err());
         }
         for line in text.lines().filter(|line| !line.starts_with("Sig: ")) {
             assert!(check_transport_fields(&format!("{text}{line}\n"), &hash, &layer).is_err());

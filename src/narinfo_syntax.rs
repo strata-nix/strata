@@ -2,7 +2,8 @@
 //! Signature trust and experimental feature availability remain native decisions.
 use anyhow::{Context, Result, bail, ensure};
 
-pub(crate) fn check_framing(text: &str) -> Result<()> {
+// Validate before lines() can discard a carriage return or hide a missing LF.
+pub(crate) fn framed_lines(text: &str) -> Result<std::str::Lines<'_>> {
     ensure!(
         text.ends_with('\n'),
         "native narinfo requires a final newline"
@@ -11,11 +12,10 @@ pub(crate) fn check_framing(text: &str) -> Result<()> {
         !text.contains(['\0', '\r']),
         "invalid native narinfo framing"
     );
-    Ok(())
+    Ok(text.lines())
 }
 
 pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
-    check_framing(text)?;
     let fields = crate::fields_with_signatures(text, |_, signature| {
         let (name, bytes) = signature
             .split_once(':')
