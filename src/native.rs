@@ -372,6 +372,35 @@ pub(super) fn is_metadata(key: &str) -> Result<bool> {
     Ok(metadata)
 }
 
+/// # Safety
+/// Input/output pointers must remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_has(
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    let mut exists = false;
+    let result = ffi(error, || {
+        exists = runtime()?.block_on(cache_has(
+            unsafe { input(repository)? },
+            &unsafe { transport_settings(settings)? },
+            unsafe { input(key)? },
+        ))?;
+        Ok(())
+    });
+    if result == 0 && !exists { 1 } else { result }
+}
+/// # Safety
+/// The pointer must be null or a string returned by Strata, freed exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_free(p: *mut c_char) {
+    if !p.is_null() {
+        drop(unsafe { CString::from_raw(p) });
+    }
+}
+
 #[cfg(test)]
 mod upload_regression {
     use super::*;
@@ -438,33 +467,5 @@ mod upload_regression {
             )
             .is_err()
         );
-    }
-}
-/// # Safety
-/// Input/output pointers must remain valid for the synchronous call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_cache_has(
-    repository: *const c_char,
-    settings: *const StrataTransportSettings,
-    key: *const c_char,
-    error: *mut *mut c_char,
-) -> c_int {
-    let mut exists = false;
-    let result = ffi(error, || {
-        exists = runtime()?.block_on(cache_has(
-            unsafe { input(repository)? },
-            &unsafe { transport_settings(settings)? },
-            unsafe { input(key)? },
-        ))?;
-        Ok(())
-    });
-    if result == 0 && !exists { 1 } else { result }
-}
-/// # Safety
-/// The pointer must be null or a string returned by Strata, freed exactly once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strata_free(p: *mut c_char) {
-    if !p.is_null() {
-        drop(unsafe { CString::from_raw(p) });
     }
 }
