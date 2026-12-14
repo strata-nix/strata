@@ -267,7 +267,7 @@ try:
         assert Path(aux["output"]).name in trace
         assert "STRATA_BUILD_LOG" in run("nix", "log", "--store", cache_uri, aux["drv"])
         receipts.append({"floating_ca": {"fresh_store": True, "builders": 0, "output": aux["output"],
-                                         "registered_trace": trace, "signed_mapping_required": True}})
+                                         "registered_trace": trace, "signed_mapping_used": True}})
         run("nix", "flake", "archive", "--json", source_uri)
         registry.terminate()
         registry.wait()
