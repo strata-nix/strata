@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -48,6 +49,59 @@ def run(*arguments):
 
 def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+class PublicPing(http.server.BaseHTTPRequestHandler):
+    """Public discovery in front of the fixture's Basic-auth Distribution."""
+    def log_message(self, *_):
+        pass
+
+    def forward(self):
+        if self.path == "/v2/" and self.command == "GET":
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        assert self.path.startswith("/v2/public-ping-")
+        length = int(self.headers.get("Content-Length", 0))
+        assert 0 <= length <= 1024 * 1024 and not self.headers.get("Transfer-Encoding")
+        upstream = http.client.HTTPConnection("127.0.0.1", 15001, timeout=15)
+        try:
+            upstream.request(self.command, self.path, self.rfile.read(length), dict(self.headers))
+            response = upstream.getresponse()
+            if self.command == "POST":
+                self.server.initiations.append(response.status)
+            self.send_response(response.status)
+            for name, value in response.getheaders():
+                if name.lower() in ("www-authenticate", "location", "docker-content-digest",
+                                     "content-type", "content-length", "range"):
+                    self.send_header(name, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(response.read(1024 * 1024))
+        finally:
+            upstream.close()
+
+    do_GET = do_HEAD = do_POST = do_PUT = forward
+
+
+def public_ping_publication(source, path, identity):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PublicPing) as server:
+        server.initiations = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            uri = f"oci+http://127.0.0.1:{server.server_port}/public-ping"
+            ref = run("strata", "source", "publish", "--to", uri + "-source:fixture", str(source))
+            assert command_identity(["strata", "source", "fetch", ref]) == identity
+            assert server.initiations[:2] == [401, 202], server.initiations
+            server.initiations.clear()
+            run("nix", "copy", "--to", uri + "-cache", path)
+            assert server.initiations[:2] == [401, 202], server.initiations
+            assert run("nix", "path-info", "--store", uri + "-cache", path) == path
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class TokenFixture(http.server.BaseHTTPRequestHandler):
@@ -200,6 +254,7 @@ def main(args):
                     time.sleep(.05)
             else:
                 raise RuntimeError("Token-authenticated Distribution startup failed")
+            public_ping_publication(source, path, (source_size, source_digest))
             for mode, scheme, port in (("basic", "oci+http", 15001), ("bearer-native-distribution", "oci", 15003)):
                 uri = f"{scheme}://127.0.0.1:{port}/{mode}"
                 reference = run("strata", "source", "publish", "--to", uri + "-source:fixture", str(source))
@@ -246,7 +301,7 @@ def main(args):
     assert any("pull" in scope for scopes in fixture["grants"] for scope in scopes)
     receipt = {"result": "PASS", "variant": args.variant, "nix_version": run("nix", "--version"),
                "plugin_sha256": digest(args.plugin + "/lib/strata/libstrata-nix.so"), "strata_sha256": digest(args.strata + "/bin/strata"),
-               "script_sha256": digest(__file__), "mechanisms": rows,
+               "script_sha256": digest(__file__), "mechanisms": rows, "public_ping_publication": "PASS",
                "metadata_cache_script_sha256": digest(Path(__file__).with_name("metadata_cache.py")),
                "metadata_meter_script_sha256": digest(Path(__file__).with_name("benchmark.py")),
                "distribution_version": run(args.tools + "/bin/registry", "--version"),
