@@ -258,9 +258,9 @@ impl Registry {
                 .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
         })
         .await?;
-        artifact::decode_manifest(
+        artifact::decode_verified_manifest(
             bytes.as_ref(),
-            &claimed,
+            claimed,
             self.reference.digest(),
             kind,
             configs,
@@ -306,9 +306,8 @@ impl Registry {
         config: Vec<u8>,
         n: OciDescriptor,
     ) -> Result<String> {
-        let c = artifact::config_descriptor(config_type, &config)?;
-        ensure_metadata_size(&c)?;
-        let (bytes, id) = artifact::encode_manifest(kind, c.clone(), n, &config)?;
+        ensure_metadata_length(config.len() as u64)?;
+        let (bytes, id, c) = artifact::encode_manifest(kind, config_type, n, &config)?;
         if !self
             .transport
             .blob_exists(&self.reference, &c.digest)

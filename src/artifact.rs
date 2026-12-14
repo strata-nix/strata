@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oci_client::manifest::{OciDescriptor, OciImageManifest};
 use oci_spec::image::Descriptor;
-use oci_transport::verify_manifest_digest;
 pub use oci_transport::{MANIFEST, digest};
 pub(crate) use oci_transport::{config_descriptor, validate_descriptor};
 use serde::{Deserialize, Deserializer};
@@ -20,12 +19,21 @@ pub const NAR: &str = "application/vnd.nix.nar";
 const MAX_EMBEDDED_CONFIG_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
-struct ManifestConfigData {
+#[serde(rename_all = "camelCase")]
+struct WireManifest {
+    schema_version: u8,
+    media_type: Option<String>,
+    artifact_type: Option<String>,
     config: ConfigData,
+    layers: Vec<OciDescriptor>,
+    subject: Option<OciDescriptor>,
+    annotations: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
 struct ConfigData {
+    #[serde(flatten)]
+    descriptor: OciDescriptor,
     // Distinguish absence from a present non-string (including null). Only
     // absence selects normal blob retrieval.
     #[serde(default, deserialize_with = "present_data")]
@@ -67,16 +75,30 @@ impl Compression {
         }
     }
 }
-pub(crate) fn decode_manifest(
+// pull_manifest_raw verifies the response header and the reference against
+// these exact bytes, or computes SHA-256 when neither claim is present.
+pub(crate) fn decode_verified_manifest(
     bytes: &[u8],
-    claimed: &str,
+    actual: String,
     pin: Option<&str>,
     kind: &str,
     configs: &[&str],
     layers: &[&str],
 ) -> Result<(OciImageManifest, String, Option<String>)> {
-    let actual = verify_manifest_digest(bytes, claimed, pin)?;
-    let m: OciImageManifest = serde_json::from_slice(bytes)?;
+    ensure!(
+        actual.starts_with("sha256:") && pin.is_none_or(|p| p == actual),
+        "expected matching SHA-256 manifest digest"
+    );
+    let wire: WireManifest = serde_json::from_slice(bytes)?;
+    let m = OciImageManifest {
+        schema_version: wire.schema_version,
+        media_type: wire.media_type,
+        artifact_type: wire.artifact_type,
+        config: wire.config.descriptor,
+        layers: wire.layers,
+        subject: wire.subject,
+        annotations: wire.annotations,
+    };
     ensure!(
         m.schema_version == 2 && m.media_type.as_deref() == Some(MANIFEST),
         "unsupported OCI manifest"
@@ -92,33 +114,24 @@ pub(crate) fn decode_manifest(
         layers.contains(&m.layers[0].media_type.as_str()),
         "unexpected artifact layer media type"
     );
-    // Inspect optional OCI descriptor data only in the verified raw
-    // manifest bytes, after all typed descriptor and layer checks.
-    let data = serde_json::from_slice::<ManifestConfigData>(bytes)?
-        .config
-        .data;
-    Ok((m, actual, data))
+    Ok((m, actual, wire.config.data))
 }
 
 pub(crate) fn encode_manifest(
     kind: &str,
-    c: OciDescriptor,
+    config_type: &str,
     n: OciDescriptor,
     config: &[u8],
-) -> Result<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, String, OciDescriptor)> {
     let m = OciImageManifest {
         schema_version: 2,
         media_type: Some(MANIFEST.into()),
         artifact_type: Some(kind.into()),
-        config: c,
+        config: config_descriptor(config_type, config)?,
         layers: vec![n],
         ..Default::default()
     };
     let bytes = if config.len() <= MAX_EMBEDDED_CONFIG_BYTES {
-        ensure!(
-            m.config.size == i64::try_from(config.len())? && m.config.digest == digest(config),
-            "blob identity mismatch"
-        );
         // Use the standard OCI descriptor type only at the wire boundary.
         // The original descriptors and all blob transport APIs stay intact.
         let mut manifest = serde_json::to_value(&m)?;
@@ -132,7 +145,7 @@ pub(crate) fn encode_manifest(
         serde_json::to_vec(&m)?
     };
     let id = digest(&bytes);
-    Ok((bytes, id))
+    Ok((bytes, id, m.config))
 }
 
 // Caller has already applied the Strata metadata budget to the descriptor.
@@ -170,6 +183,18 @@ mod tests {
         assert!(validate_descriptor(&descriptor, false).is_err());
     }
 
+    fn decode_manifest(
+        bytes: &[u8],
+        claimed: &str,
+        pin: Option<&str>,
+        kind: &str,
+        configs: &[&str],
+        layers: &[&str],
+    ) -> Result<(OciImageManifest, String, Option<String>)> {
+        let id = oci_transport::verify_manifest_digest(bytes, claimed, pin)?;
+        decode_verified_manifest(bytes, id, pin, kind, configs, layers)
+    }
+
     fn check_embedded_roundtrip(
         kind: &str,
         config_type: &str,
@@ -181,8 +206,8 @@ mod tests {
         assert_eq!(config.size, config_bytes.len() as i64);
         assert_eq!(config.digest, digest(config_bytes));
         let layer = config_descriptor(layer_type, payload).unwrap();
-        let (bytes, id) =
-            encode_manifest(kind, config.clone(), layer.clone(), config_bytes).unwrap();
+        let (bytes, id, _) =
+            encode_manifest(kind, config_type, layer.clone(), config_bytes).unwrap();
         assert_eq!(id, digest(&bytes));
         let (manifest, actual, data) =
             decode_manifest(&bytes, &id, Some(&id), kind, &[config_type], &[layer_type]).unwrap();
@@ -249,7 +274,7 @@ mod tests {
             let config = vec![b'x'; size];
             let c = config_descriptor(NARINFO, &config).unwrap();
             let n = config_descriptor(NAR, b"native NAR").unwrap();
-            let (bytes, id) = encode_manifest(CACHE, c.clone(), n.clone(), &config).unwrap();
+            let (bytes, id, _) = encode_manifest(CACHE, NARINFO, n.clone(), &config).unwrap();
             let (manifest, actual, data) =
                 decode_manifest(&bytes, &id, Some(&id), CACHE, &[NARINFO], &[NAR]).unwrap();
             assert_eq!(actual, id);
@@ -281,13 +306,51 @@ mod tests {
     }
 
     #[test]
+    fn verified_manifest_still_requires_the_pin_and_unique_descriptor_fields() {
+        let layer = config_descriptor(NAR, b"nar").unwrap();
+        let (bytes, id, _) = encode_manifest(CACHE, NARINFO, layer, b"config").unwrap();
+        assert!(
+            decode_verified_manifest(
+                &bytes,
+                id,
+                Some(&digest(b"other")),
+                CACHE,
+                &[NARINFO],
+                &[NAR]
+            )
+            .is_err()
+        );
+        let json = String::from_utf8(bytes).unwrap();
+        for duplicate in [r#""data":"","#, r#""size":0,"#, r#""digest":"other","#] {
+            let invalid = json.replacen(r#""config":{"#, &format!(r#""config":{{{duplicate}"#), 1);
+            let bytes = invalid.as_bytes();
+            assert!(
+                decode_verified_manifest(bytes, digest(bytes), None, CACHE, &[NARINFO], &[NAR])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn optional_descriptor_data_requires_a_string_when_present() {
-        let absent: ManifestConfigData = serde_json::from_str(r#"{"config":{}}"#).unwrap();
-        assert!(absent.config.data.is_none());
-        let present: ManifestConfigData =
-            serde_json::from_str(r#"{"config":{"data":""}}"#).unwrap();
-        assert_eq!(present.config.data.as_deref(), Some(""));
-        assert!(serde_json::from_str::<ManifestConfigData>(r#"{"config":{"data":null}}"#).is_err());
+        let config = config_descriptor(NARINFO, b"").unwrap();
+        let mut value = serde_json::to_value(config).unwrap();
+        assert!(
+            serde_json::from_value::<ConfigData>(value.clone())
+                .unwrap()
+                .data
+                .is_none()
+        );
+        value["data"] = "".into();
+        assert_eq!(
+            serde_json::from_value::<ConfigData>(value.clone())
+                .unwrap()
+                .data
+                .as_deref(),
+            Some("")
+        );
+        value["data"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<ConfigData>(value).is_err());
     }
 
     #[test]
