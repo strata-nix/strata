@@ -178,10 +178,17 @@ impl ReadPool {
             Some(auth) => auth,
             None => crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?,
         };
+        // Bind while the client is private. Concurrent waiters on the same
+        // resolution must never race to insert the first auth-store entry.
+        let bound_reader = |client: &Transport| {
+            client
+                .try_clone_for_read(reference, &auth)
+                .context("bind fresh OCI reader")
+        };
         let mut config = base_config(plaintext, settings);
         if plaintext || settings.ca_file.is_empty() {
             state.bundle = Vec::new();
-            return Ok((new_transport(config)?, auth));
+            return Ok((bound_reader(&new_transport(config)?)?, auth));
         }
 
         let mut bundle = std::mem::take(&mut state.bundle);
@@ -194,7 +201,7 @@ impl ReadPool {
         let scope = format!("{}/{}", reference.registry(), reference.repository());
         let Some(transport) = PoolPolicy::with_separate_roots(&config, &scope) else {
             config.tls_certs_only = bundle_certificates(&bundle)?;
-            return Ok((new_transport(config)?, auth));
+            return Ok((bound_reader(&new_transport(config)?)?, auth));
         };
         let key = ReadPolicy {
             transport,
@@ -215,9 +222,7 @@ impl ReadPool {
         }
         config.tls_certs_only = bundle_certificates(&key.bundle)?;
         let client = new_transport(config)?;
-        let reader = client
-            .try_clone_for_read(reference, &auth)
-            .context("bind fresh OCI reader")?;
+        let reader = bound_reader(&client)?;
         state.entry = Some((key, client));
         Ok((reader, auth))
     }
@@ -433,7 +438,9 @@ mod policy_tests {
         assert!(new(true, &settings).is_ok());
         let reference = "localhost:5000/cache:fixture".parse().unwrap();
         let pool = ReadPool::default();
-        assert!(pool.reader(true, &settings, &reference).is_ok());
+        let (reader, _) = pool.reader(true, &settings, &reference).unwrap();
+        let other = RegistryAuth::Basic("other".into(), "test".into());
+        assert!(reader.try_clone_for_read(&reference, &other).is_none());
         assert!(pool.reader(false, &settings, &reference).is_err());
     }
 }
