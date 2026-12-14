@@ -193,7 +193,6 @@ impl ResolvedSource {
         let config: serde_json::Value =
             serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
         let compression = Compression::from_media_type(&m.layers[0].media_type)?;
-        let policy = recovery::policy();
         let layer = &m.layers[0];
         // Standalone exports validate framing while producing their spool.
         // The plugin performs this parse with its own pinned libutil instead.
@@ -209,6 +208,7 @@ impl ResolvedSource {
                 .await?;
                 return Ok((file, size));
             }
+            let policy = recovery::policy();
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
             let size = r
                 .transport
