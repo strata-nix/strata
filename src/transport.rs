@@ -364,6 +364,66 @@ mod policy_tests {
     }
 
     #[test]
+    #[ignore = "requires STRATA_OCI_TEST_CA and a proxy-free test environment"]
+    fn concurrent_resolution_observes_subsequent_netrc_and_trust_changes() {
+        use std::{
+            fs,
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let ca = root.path().join("roots");
+        let netrc = root.path().join("netrc");
+        let fixture = fs::read(std::env::var("STRATA_OCI_TEST_CA").unwrap()).unwrap();
+        fs::write(&ca, &fixture).unwrap();
+        fs::write(
+            &netrc,
+            "machine registry.example login fixture password first",
+        )
+        .unwrap();
+        let settings = TransportSettings {
+            netrc_file: netrc.to_str().unwrap().into(),
+            ca_file: ca.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let reference = "registry.example/cache:fixture".parse().unwrap();
+        let pool = ReadPool::default();
+        let resolve = || pool.resolve(false, &settings, &reference);
+        crate::runtime().unwrap().block_on(async {
+            let mut first = pin!(resolve());
+            let mut second = pin!(resolve());
+            {
+                // Hold the reader until both callers have joined the same lookup.
+                let _guard = pool.state.lock().unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                let flight = pool.resolving.lock().unwrap().upgrade().unwrap();
+                assert!(second.as_mut().poll(&mut cx).is_pending());
+                assert!(Arc::ptr_eq(
+                    &flight,
+                    &pool.resolving.lock().unwrap().upgrade().unwrap()
+                ));
+            }
+            let (a, b) = tokio::join!(first, second);
+            let expected = RegistryAuth::Basic("fixture".into(), "first".into());
+            assert_eq!(a.unwrap().1, expected);
+            assert_eq!(b.unwrap().1, expected);
+            fs::write(
+                &netrc,
+                "machine registry.example login fixture password second",
+            )
+            .unwrap();
+            let rotated = RegistryAuth::Basic("fixture".into(), "second".into());
+            assert_eq!(resolve().await.unwrap().1, rotated);
+            fs::write(&ca, "empty trust bundle").unwrap();
+            assert!(resolve().await.is_err());
+            assert!(pool.state.lock().unwrap().entry.is_none());
+            fs::write(&ca, &fixture).unwrap();
+            assert_eq!(resolve().await.unwrap().1, rotated);
+        });
+    }
+
+    #[test]
     fn invalid_native_ca_configuration_fails_closed() {
         let settings = TransportSettings {
             ca_file: "/nonexistent/strata-ca.pem".into(),
