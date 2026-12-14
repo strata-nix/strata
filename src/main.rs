@@ -134,14 +134,6 @@ fn nix_setting(name: &str) -> Result<String> {
         ])
         .output()
         .with_context(|| format!("read Nix {name} setting"))?;
-    // The companion CLI also supports plain Nix without a loaded plugin.
-    if name == HELPER_SETTING
-        && !output.status.success()
-        && String::from_utf8_lossy(&output.stderr)
-            .contains("could not find setting 'strata-credential-helpers'")
-    {
-        return Ok(String::new());
-    }
     std::io::stderr().write_all(&output.stderr)?;
     ensure!(
         output.status.success(),
@@ -149,22 +141,92 @@ fn nix_setting(name: &str) -> Result<String> {
     );
     nix_setting_output(&output.stdout)
 }
-fn transport_settings() -> Result<TransportSettings> {
-    Ok(TransportSettings {
-        netrc_file: nix_setting("netrc-file")?,
-        credential_helpers: if rustix::process::geteuid().is_root() {
-            strata::CredentialHelpers::default()
+fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySettings)> {
+    let output = Command::new("nix")
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "config",
+            "show",
+            "--json",
+        ])
+        .output()
+        .context("read Nix transfer settings")?;
+    std::io::stderr().write_all(&output.stderr)?;
+    ensure!(
+        output.status.success(),
+        "unable to resolve Nix transfer settings"
+    );
+    // The full configuration can contain unrelated secrets. Never print it.
+    parse_transport_settings(&serde_json::from_slice(&output.stdout)?)
+}
+
+fn parse_transport_settings(
+    config: &serde_json::Value,
+) -> Result<(TransportSettings, strata::NarRecoverySettings)> {
+    let value = |name: &str| &config[name]["value"];
+    let path = |name: &str| -> Result<String> {
+        let raw = value(name)
+            .as_str()
+            .with_context(|| format!("invalid Nix {name}"))?;
+        ensure!(
+            !raw.contains(['\r', '\n', '\0']),
+            "invalid path in Nix {name}"
+        );
+        Ok(raw.to_owned())
+    };
+    let number = |name: &str| {
+        value(name)
+            .as_u64()
+            .with_context(|| format!("invalid Nix {name}"))
+    };
+    let helpers = if rustix::process::geteuid().is_root() || config.get(HELPER_SETTING).is_none() {
+        strata::CredentialHelpers::default()
+    } else {
+        let mappings: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(value(HELPER_SETTING).clone())
+                .context("invalid Nix helper setting")?;
+        let mut pairs = String::new();
+        for (host, program) in mappings {
+            ensure!(
+                !host.contains('=')
+                    && !host.contains(char::is_whitespace)
+                    && !program.contains(char::is_whitespace),
+                "invalid Nix helper mapping"
+            );
+            pairs.push_str(&format!("{host}={program} "));
+        }
+        strata::CredentialHelpers::for_cli(&pairs)?
+    };
+    let settings = TransportSettings {
+        netrc_file: path("netrc-file")?,
+        credential_helpers: helpers,
+        ca_file: if value("ssl-cert-file").is_null() && config.get("ssl-cert-file").is_some() {
+            String::new()
         } else {
-            strata::CredentialHelpers::for_cli(&nix_setting(HELPER_SETTING)?)?
+            path("ssl-cert-file")?
         },
-        ca_file: nix_setting("ssl-cert-file")?,
-        connect_timeout: nix_setting("connect-timeout")?
-            .parse()
-            .context("invalid Nix connect-timeout")?,
-        stalled_download_timeout: nix_setting("stalled-download-timeout")?
-            .parse()
-            .context("invalid Nix stalled-download-timeout")?,
-    })
+        connect_timeout: number("connect-timeout")?,
+        stalled_download_timeout: number("stalled-download-timeout")?,
+    };
+    // Standalone reads use conservative range-only recovery. Older Nix
+    // installations without these options keep their single attempt.
+    let policy = if config.get("filetransfer-retry-attempts").is_some() {
+        strata::NarRecoverySettings {
+            attempts: number("filetransfer-retry-attempts")?.try_into()?,
+            delay_ms: number("filetransfer-retry-delay")?.try_into()?,
+            rate_limited_delay_ms: number("filetransfer-retry-delay-rate-limited")?.try_into()?,
+            max_delay_ms: number("filetransfer-retry-max-delay")?.try_into()?,
+            jitter: value("filetransfer-retry-jitter")
+                .as_bool()
+                .context("invalid Nix retry jitter")?
+                .into(),
+            determinate: 0,
+        }
+    } else {
+        Default::default()
+    };
+    Ok((settings, policy))
 }
 fn dump_nar(command: &mut Command, compression: Compression) -> Result<PreparedSource> {
     let mut child = command
@@ -560,12 +622,13 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     Ok((transport, nar_hash))
 }
 fn fetched_source(
+    policy: strata::NarRecoverySettings,
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<(std::fs::File, String)> {
     let (transport, expected) = source_reference(reference)?;
     let (mut file, digest, verified) =
-        runtime()?.block_on(strata::source_get_with_identity(transport, settings))?;
+        runtime()?.block_on(policy.read(strata::source_get_with_identity(transport, settings)))?;
     if let Some(expected) = expected {
         let actual = match verified {
             Some(identity) => identity.sri(),
@@ -647,12 +710,15 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
-    let settings = match &cli.command {
+    let (settings, policy) = match &cli.command {
         // Credential management resolves only the native credential path.
-        Commands::Registry { .. } => TransportSettings {
-            netrc_file: nix_setting("netrc-file")?,
-            ..Default::default()
-        },
+        Commands::Registry { .. } => (
+            TransportSettings {
+                netrc_file: nix_setting("netrc-file")?,
+                ..Default::default()
+            },
+            Default::default(),
+        ),
         _ => transport_settings()?,
     };
     match cli.command {
@@ -667,7 +733,7 @@ fn main() -> Result<()> {
         Commands::Source {
             command: SourceCommand::Fetch { reference },
         } => {
-            let (mut file, digest) = fetched_source(&reference, &settings)?;
+            let (mut file, digest) = fetched_source(policy, &reference, &settings)?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
             eprintln!("{digest}");
         }
@@ -735,7 +801,11 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Get { repository, key },
         } => {
-            let mut file = runtime()?.block_on(strata::cache_get(&repository, &settings, &key))?;
+            let mut file = runtime()?.block_on(policy.read(strata::cache_get(
+                &repository,
+                &settings,
+                &key,
+            )))?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
         }
         Commands::Registry {
@@ -835,6 +905,40 @@ mod tests {
         );
         assert_eq!(url.to_file_path().unwrap(), path);
         assert_eq!(url.query(), Some("compression=zstd"));
+    }
+
+    #[test]
+    fn batched_nix_settings_keep_paths_and_read_policy() {
+        let mut cfg = serde_json::json!({
+            "netrc-file":{"value":"/some directory/netrc"},
+            "ssl-cert-file":{"value":null},
+            "connect-timeout":{"value":4},
+            "stalled-download-timeout":{"value":9},
+            "filetransfer-retry-attempts":{"value":3},
+            "filetransfer-retry-delay":{"value":7},
+            "filetransfer-retry-delay-rate-limited":{"value":13},
+            "filetransfer-retry-max-delay":{"value":27},
+            "filetransfer-retry-jitter":{"value":false}
+        });
+        let (settings, policy) = parse_transport_settings(&cfg).unwrap();
+        assert_eq!(settings.netrc_file, "/some directory/netrc");
+        assert_eq!(settings.ca_file, "");
+        assert_eq!(
+            (settings.connect_timeout, settings.stalled_download_timeout),
+            (4, 9)
+        );
+        assert_eq!(
+            (
+                policy.attempts,
+                policy.delay_ms,
+                policy.rate_limited_delay_ms,
+                policy.max_delay_ms,
+                policy.jitter
+            ),
+            (3, 7, 13, 27, 0)
+        );
+        cfg["connect-timeout"]["value"] = serde_json::json!("unknown");
+        assert!(parse_transport_settings(&cfg).is_err());
     }
 
     #[test]

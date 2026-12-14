@@ -15,10 +15,17 @@ pub use artifact::{
 };
 use oci_transport::Transport;
 pub use oci_transport::{FileIdentity, file_identity};
-use streaming::{NarProof, package_zstd};
 #[cfg(test)]
-use streaming::{decode_source, encode};
+use streaming::encode;
+use streaming::{NarProof, package_zstd};
+pub use transport::NarRecoverySettings;
 use transport::ReadPool;
+
+impl NarRecoverySettings {
+    pub async fn read<T>(self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        recovery::Recovery::new(self, false).run(work).await
+    }
+}
 mod nar;
 mod narinfo_syntax;
 mod netrc;
