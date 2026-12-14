@@ -64,11 +64,8 @@ pub(crate) fn decode_source_reader(
         identity.size == expected_size,
         "decoded source NAR size mismatch"
     );
-    let mut trailing = [0u8; 1];
-    ensure!(
-        decoder.read(&mut trailing)? == 0,
-        "decoded source exceeds narSize"
-    );
+    // Both consumers reached EOF with a byte of allowance remaining,
+    // so this was decoder EOF, never the Take limit.
     drop(decoder);
     // Finish the encoded producer even for codecs that stop before encoded EOF.
     // The transport must authenticate every encoded byte before admission.
@@ -132,7 +129,6 @@ impl NarProof {
             std::io::copy(input, &mut std::io::sink())?;
             Ok(())
         })?;
-        file.rewind()?;
         Ok(Self {
             encoded,
             raw: raw.expect("inspection completed"),
@@ -150,7 +146,6 @@ impl NarProof {
         } else {
             decoded_identity(file, compression)?
         };
-        file.seek(SeekFrom::Start(0))?;
         Ok(Self {
             encoded,
             raw,

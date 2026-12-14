@@ -30,9 +30,10 @@ struct OCIInputScheme final : InputScheme {
             return {};
         auto base = url;
         base.query.clear();
-        validateURL(base.to_string());
+        auto serialized = base.to_string();
+        validateURL(serialized);
         Input input;
-        input.attrs = {{"type", "oci"}, {"url", base.to_string()}};
+        input.attrs = {{"type", "oci"}, {"url", serialized}};
         for (const auto & [key, value] : url.query) {
             if (key == "narHash" || key == "rev")
                 input.attrs[key] = value;
@@ -141,14 +142,14 @@ struct OCIInputScheme final : InputScheme {
         auto session = std::make_shared<rust::Box<strata::CacheReadSession>>(nativeSession(globalRecovery(), false));
         auto cancel = createInterruptCallback([session] { strata::interrupt(**session); });
         checkInterrupt();
+        auto url = validateURL(reference);
         auto result = strata::resolve_source(**session, probe,
-            bridgeBytes(transportURL(validateURL(reference))), transport.value);
+            bridgeBytes(transportURL(url)), transport.value);
         checkInterrupt();
         if (result.status.code != 0)
             throw Error("Strata OCI transfer failed: %s", result.status.message.empty() ? "object unavailable" : result.status.message.c_str());
         if (result.digest.empty())
             throw Error("OCI source transport did not return a manifest digest");
-        auto url = validateURL(reference);
         auto path = url.renderPath();
         auto at = path.rfind('@');
         auto colon = path.rfind(':');

@@ -37,7 +37,7 @@ impl CacheFiles {
     pub(crate) fn entries(&self) -> Result<rustix::fs::Dir> {
         Ok(rustix::fs::Dir::read_from(&self.root)?)
     }
-    pub(crate) fn open(&self, path: &Path) -> Result<File> {
+    pub(crate) fn open(&self, path: &Path) -> Result<(File, std::fs::Metadata)> {
         ensure!(
             !path.as_os_str().is_empty()
                 && path
@@ -101,12 +101,10 @@ impl CacheFiles {
         anyhow::bail!("confined file-cache import is unsupported on this platform")
     }
 }
-fn regular(file: File) -> Result<File> {
-    ensure!(
-        file.metadata()?.is_file(),
-        "cache entry is not a regular file"
-    );
-    Ok(file)
+fn regular(file: File) -> Result<(File, std::fs::Metadata)> {
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "cache entry is not a regular file");
+    Ok((file, metadata))
 }
 
 #[cfg(test)]
@@ -154,7 +152,7 @@ mod tests {
             "nar/parent-link",
             "nar/absolute-link",
         ] {
-            let mut file = files.open(Path::new(path)).unwrap();
+            let (mut file, _) = files.open(Path::new(path)).unwrap();
             let mut bytes = String::new();
             file.read_to_string(&mut bytes).unwrap();
             assert_eq!(bytes, "cache data");
@@ -176,6 +174,7 @@ mod tests {
         files
             .open(Path::new("info"))
             .unwrap()
+            .0
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "original");

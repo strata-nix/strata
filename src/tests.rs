@@ -773,7 +773,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 &proof.descriptor().unwrap(),
                 (compression != Compression::Zstd).then_some(&proof.encoded),
             );
-            check_narinfo(&fields(&normalized).unwrap(), h, false).unwrap();
+            check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
             parse_nar_key(fields(&normalized).unwrap()["URL"]).unwrap();
             validate_cache_fields(&normalized, &proof).unwrap();
             let fields = fields(&normalized).unwrap();
@@ -825,7 +825,7 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
         let rewritten = rewritten_metadata(&original, &descriptor, None);
-        check_narinfo(&fields(&rewritten).unwrap(), h, false).unwrap();
+        check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
         parse_nar_key(fields(&rewritten).unwrap()["URL"]).unwrap();
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
         assert_eq!(
@@ -889,7 +889,7 @@ fn native_metadata() {
     let text = format!(
         "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
     );
-    check_narinfo(&fields(&text).unwrap(), h, false).unwrap();
+    check_narinfo(&fields(&text).unwrap(), h).unwrap();
     parse_nar_key(fields(&text).unwrap()["URL"]).unwrap();
     assert_eq!(store_hash(h).unwrap(), h);
 }
@@ -937,7 +937,9 @@ pub(crate) fn registry_responses(
                 body.len()
             )
             .unwrap();
-            stream.write_all(&body).unwrap();
+            if method != "HEAD" {
+                stream.write_all(&body).unwrap();
+            }
         }
     });
     (repo, server)
@@ -996,25 +998,42 @@ fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_fa
 }
 
 #[test]
-fn receipt_requires_available_payload_even_when_metadata_is_complete() {
-    let hash = "00000000000000000000000000000000";
-    let path = format!("/nix/store/{hash}-fixture");
-    let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
-    let text = format!(
-        "StorePath: {path}\nNarSize: 7\nNarHash: {}\nURL: {}\nCompression: none\n",
-        layer.digest,
-        nar_key(&layer)
-    );
-    let local =
-        serde_json::json!({&path:{"narSize":7,"narHash":layer.digest,"references":[],"ca":null}});
-    let closure = NativeClosure::parse(&serde_json::to_vec(&local).unwrap(), &[path]).unwrap();
-    let (manifest, _) = artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
-    let (repo, server) = registry_responses(vec![("GET", 200, manifest), ("HEAD", 404, vec![])]);
-    let r = Registry::new(&repo, &Default::default()).unwrap();
-    let error = runtime()
-        .unwrap()
-        .block_on(r.cache_references(closure))
-        .unwrap_err();
-    assert!(error.to_string().contains("unavailable"), "{error:#}");
-    server.join().unwrap();
+fn plain_receipt_checks_both_native_identities_before_availability() {
+    for (hash_matches, size, status) in [
+        (false, 7, None),
+        (true, 8, None),
+        (true, 7, Some(404)),
+        (true, 7, Some(200)),
+    ] {
+        let hash = "00000000000000000000000000000000";
+        let path = format!("/nix/store/{hash}-fixture");
+        let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
+        let native = if hash_matches {
+            layer.digest.clone()
+        } else {
+            digest(b"another")
+        };
+        let text = format!(
+            "StorePath: {path}\nNarSize: {size}\nNarHash: {native}\nURL: {}\nCompression: none\n",
+            nar_key(&layer)
+        );
+        let local =
+            serde_json::json!({&path:{"narSize":size,"narHash":native,"references":[],"ca":null}});
+        let closure = NativeClosure::parse(&serde_json::to_vec(&local).unwrap(), &[path]).unwrap();
+        let (manifest, _) =
+            artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
+        let mut replies = vec![("GET", 200, manifest)];
+        if let Some(status) = status {
+            replies.push(("HEAD", status, b"fixture".to_vec()));
+        }
+        let (repo, server) = registry_responses(replies);
+        let r = Registry::new(&repo, &Default::default()).unwrap();
+        let result = runtime().unwrap().block_on(r.cache_references(closure));
+        match status {
+            Some(200) => assert_eq!(result.unwrap().len(), 1),
+            Some(_) => assert!(result.unwrap_err().to_string().contains("unavailable")),
+            None => assert!(result.unwrap_err().to_string().contains("plain NAR")),
+        }
+        server.join().unwrap();
+    }
 }

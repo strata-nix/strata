@@ -21,6 +21,38 @@ impl Read for SourceReader {
     }
 }
 
+/// Keep the reader alive until its result is observable. This lets an
+/// early decoder/spool error cancel the producer without a secondary pipe
+/// error, while producer failures still take precedence over truncated EOF.
+pub(super) async fn consume_blob<T: Send + 'static>(
+    registry: &Registry,
+    layer: &OciDescriptor,
+    consume: impl FnOnce(&mut SourceReader) -> Result<T> + Send + 'static,
+) -> Result<(T, u64)> {
+    let (reader, writer) = tokio::io::duplex(256 * 1024);
+    let mut reader = SourceReader::new(reader);
+    let mut checked = tokio::task::spawn_blocking(move || {
+        let result = consume(&mut reader);
+        (reader, result)
+    });
+    let policy = recovery::policy();
+    let pull = registry.transport.pull_verified(
+        &registry.reference,
+        layer,
+        writer,
+        policy.policy(),
+        |retry| tokio::time::sleep(policy.delay(retry)),
+    );
+    tokio::pin!(pull);
+    tokio::select! {
+        parsed = &mut checked => Ok((parsed?.1?,pull.await?)),
+        size = &mut pull => {
+            let size=size?;
+            Ok((checked.await?.1?,size))
+        }
+    }
+}
+
 pub struct PreparedSource {
     file: File,
     proof: NarProof,
@@ -29,7 +61,7 @@ impl PreparedSource {
     /// Prepare a native dump in one pass, retaining only its upload backing.
     pub fn from_reader(raw: &mut dyn Read, compression: Compression) -> Result<Self> {
         let writer = oci_transport::IdentityWriter::new(tempfile::tempfile()?);
-        let (mut file, encoded, identity) = match compression {
+        let (file, encoded, identity) = match compression {
             Compression::None => {
                 let mut writer = writer;
                 std::io::copy(raw, &mut writer)?;
@@ -49,7 +81,6 @@ impl PreparedSource {
                 (file, encoded, identity)
             }
         };
-        file.rewind()?;
         Ok(Self {
             file,
             proof: NarProof {
@@ -86,9 +117,6 @@ impl Registry {
             self.reference.tag().is_some() && self.reference.digest().is_none(),
             "source publication requires a tag destination without a digest"
         );
-        self.transport
-            .store_auth_if_needed(&self.reference, &self.auth)
-            .await;
         let descriptor = source.proof.descriptor()?;
         self.upload_blob(source.file, &descriptor).await?;
         let config = serde_json::to_vec(
@@ -151,35 +179,14 @@ impl ResolvedSource {
         // The plugin performs this parse with its own pinned libutil instead.
         let raw_layer = async {
             if standalone {
-                let (reader, writer) = tokio::io::duplex(256 * 1024);
-                let mut reader = SourceReader::new(reader);
-                let mut checked = tokio::task::spawn_blocking(move || {
-                    let result = (|| {
-                        let mut file = tempfile::tempfile()?;
-                        nar::validate(&mut nar::Tee(&mut reader, &mut file))?;
-                        file.rewind()?;
-                        Ok::<_, anyhow::Error>(file)
-                    })();
-                    // Keep the pipe open until the parser result is observable.
-                    (reader, result)
-                });
-                let pull = r.transport.pull_verified(
-                    &r.reference,
-                    layer,
-                    writer,
-                    policy.policy(),
-                    |retry| tokio::time::sleep(policy.delay(retry)),
-                );
-                tokio::pin!(pull);
-                // A failed producer closes the pipe and makes the parser see
-                // EOF. An early parser failure must instead cancel the pull.
-                return tokio::select! {
-                    parsed = &mut checked => Ok((parsed?.1?, verified_identity(layer, pull.await?)?)),
-                    size = &mut pull => {
-                        let identity = verified_identity(layer, size?)?;
-                        Ok((checked.await?.1?, identity))
-                    }
-                };
+                let (file, size) = consume_blob(&r, layer, |reader| {
+                    let mut file = tempfile::tempfile()?;
+                    nar::validate(&mut nar::Tee(reader, &mut file))?;
+                    file.rewind()?;
+                    Ok(file)
+                })
+                .await?;
+                return Ok((file, verified_identity(layer, size)?));
             }
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
             let size = r
@@ -222,26 +229,10 @@ impl ResolvedSource {
             let (file, identity) = raw_layer.await?;
             return Ok((file, id, identity));
         }
-        let (raw, identity) = {
-            let (reader, writer) = tokio::io::duplex(256 * 1024);
-            let mut reader = SourceReader::new(reader);
-            let decoded = tokio::task::spawn_blocking(move || {
-                crate::streaming::decode_source_reader(
-                    &mut reader,
-                    compression,
-                    expected_size,
-                    standalone,
-                )
-            });
-            let staged =
-                r.transport
-                    .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
-                        tokio::time::sleep(policy.delay(retry))
-                    });
-            let (staged, decoded) = tokio::join!(staged, decoded);
-            staged?;
-            decoded.context("source decoder worker failed")??
-        };
+        let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
+            crate::streaming::decode_source_reader(reader, compression, expected_size, standalone)
+        })
+        .await?;
         ensure!(
             expected_hash == identity.sri() && expected_size == identity.size,
             "decoded source NAR identity mismatch"
@@ -262,7 +253,10 @@ mod tests {
             let mut source =
                 PreparedSource::from_reader(&mut content.as_slice(), compression).unwrap();
             assert_eq!(source.proof.raw, expected);
-            assert_eq!(source.file.stream_position().unwrap(), 0);
+            assert_eq!(
+                source.file.stream_position().unwrap(),
+                source.proof.encoded.size
+            );
             assert_eq!(
                 NarProof::inspect(&mut source.file, compression).unwrap(),
                 source.proof
@@ -289,6 +283,38 @@ mod tests {
     }
 
     #[test]
+    fn compressed_transfer_reports_the_producer_or_consumer_failure() {
+        for failure in [true, false] {
+            let encoded = zstd::stream::encode_all(b"fixture".as_slice(), 3).unwrap();
+            let layer =
+                artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![(
+                "GET",
+                if failure { 503 } else { 200 },
+                encoded,
+            )]);
+            let r = Registry::new(&repo, &Default::default()).unwrap();
+            let error = runtime()
+                .unwrap()
+                .block_on(consume_blob(&r, &layer, |reader| {
+                    let mut decoder = streaming::decoder(reader, Compression::Zstd)?;
+                    decoder.read_exact(&mut [0])?;
+                    Err::<(), _>(anyhow::anyhow!("fixture spool failed"))
+                }))
+                .unwrap_err();
+            if failure {
+                assert!(matches!(
+                    error.downcast_ref::<oci_client::errors::OciDistributionError>(),
+                    Some(oci_client::errors::OciDistributionError::ServerError { code: 503, .. })
+                ));
+            } else {
+                assert_eq!(error.to_string(), "fixture spool failed");
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn bounded_async_bridge_drains_and_rejects_truncated_compressed_input() {
         crate::runtime().unwrap().block_on(async {
             use tokio::io::AsyncWriteExt;
@@ -297,6 +323,7 @@ mod tests {
                 let mut source =
                     PreparedSource::from_reader(&mut content.as_slice(), compression).unwrap();
                 let mut encoded = Vec::new();
+                source.file.rewind().unwrap();
                 source.file.read_to_end(&mut encoded).unwrap();
                 for truncated in [false, true] {
                     let bytes = if truncated {
@@ -348,6 +375,7 @@ fn source_layer_resumes_in_one_decoder_with_one_budget() {
         let raw = nar::regular_file();
         let mut source = PreparedSource::from_reader(&mut raw.as_slice(), compression).unwrap();
         let mut bytes = Vec::new();
+        source.file.rewind().unwrap();
         source.file.read_to_end(&mut bytes).unwrap();
         let config = serde_json::to_vec(
             &serde_json::json!({"version":2, "narHash":source.nar_hash(),"narSize":raw.len()}),

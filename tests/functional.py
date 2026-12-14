@@ -302,6 +302,11 @@ if 'path-info' in args and str(link) in args:
     subprocess.run([nix, *args], check=True)
     link.unlink()
     link.symlink_to({os.environ["STRATA_FIXTURE_TOOLS"]!r})
+elif 'copy' in args:
+    assert '--stdin' in args and '--no-recursive' in args
+    paths = sys.stdin.read()
+    assert paths.splitlines() == [{fixed_path!r}]
+    subprocess.run([nix, *args], input=paths, text=True, check=True)
 else:
     os.execv(nix, [nix, *args])
 """)
@@ -581,16 +586,20 @@ else:
                 assert local_signed[path][field] == imported_signed[path][field], (path, field)
         receipts.append({"checked_import_closure": {"paths": sorted(imported_signed),
                          "root_has_self_reference": True, "native_metadata_preserved": True}})
-        # The native serializer canonicalizes a valid imported SRI hash,
+        # The native serializer canonicalizes a prefixed Base64 hash, signatures,
         # decimal size and reference ordering. Preserve the original spelling
         # and manifest annotations when adding the native signature.
         equivalent_repo = registry_host + "/equivalent-import"
         lines = original_root.decode().splitlines()
-        replacements = {"NarHash": local_signed[output]["narHash"],
+        replacements = {"NarHash": local_signed[output]["narHash"].replace("sha256-", "sha256:"),
                         "NarSize": "0" + str(local_signed[output]["narSize"]),
                         "References": " ".join(reversed(references))}
         equivalent = "".join(k + ": " + replacements.get(k, v) + "\n"
                              for k, v in (line.split(": ", 1) for line in lines))
+        # Nix writes padded Base64 when it reserializes this signature.
+        equivalent = "".join((line.rstrip("=") if line.startswith("Sig: ") else line) + "\n"
+                             for line in equivalent.splitlines())
+        assert "Sig: " in equivalent and "NarHash: sha256:" in equivalent
         try:
             root_info.write_text(equivalent)
             run("strata", "cache", "import", "--to", equivalent_repo, str(stock_cache_dir))
@@ -611,6 +620,7 @@ else:
         run("nix", "store", "sign", "--store", equivalent_repo, "--key-file", str(signer), output)
         signed, after = metadata_config(target)
         assert after.startswith(before + b"Sig: import-sign:")
+        assert after.count(b"Sig: ") == before.count(b"Sig: ") + 1
         assert signed["annotations"] == envelope["annotations"] and signed["layers"] == envelope["layers"]
         assert signed["config"]["annotations"] == envelope["config"]["annotations"]
         receipts.append({"equivalent_import_signed": True, "original_bytes_and_annotations": True})

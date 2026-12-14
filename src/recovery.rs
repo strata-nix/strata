@@ -114,8 +114,14 @@ impl Recovery {
         }
     }
 
+    // Make retry settings available to nested reads without retrying or
+    // suppressing an entire publication.
+    pub(crate) async fn scope<T>(&self, work: impl Future<Output = T>) -> T {
+        self.options.scope(POLICY.scope(self.policy, work)).await
+    }
+
     pub(crate) async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let result = self.options.scope(POLICY.scope(self.policy, work)).await;
+        let result = self.scope(work).await;
         if self.suppress
             && let Err(error) = &result
             && suppresses(error)
@@ -127,7 +133,16 @@ impl Recovery {
             {
                 *state = Some((
                     Instant::now() + Duration::from_secs(60),
-                    format!("{error:#}"),
+                    if self.policy.determinate != 0 {
+                        String::new()
+                    } else {
+                        let mut reason = format!("{error:#}").replace('\0', " ");
+                        if reason.len() > 8192 {
+                            reason.truncate(reason.floor_char_boundary(8192));
+                            reason.shrink_to_fit();
+                        }
+                        reason
+                    },
                 ));
             }
         }
@@ -157,6 +172,54 @@ mod tests {
             message: "fixture".into(),
         }
         .into()
+    }
+
+    #[test]
+    fn disabled_store_retains_only_the_native_diagnostic_budget() {
+        for determinate in [0, 1] {
+            let recovery = Recovery::new(
+                NarRecoverySettings {
+                    determinate,
+                    ..Default::default()
+                },
+                true,
+            );
+            let result: Result<()> = crate::runtime().unwrap().block_on(
+                recovery.run(async { Err(status(503).context("reading metadata ".repeat(1024))) }),
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                recovery.cause().unwrap().len(),
+                if determinate == 0 { 8192 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn publication_retries_only_the_nested_read() {
+        crate::runtime().unwrap().block_on(async {
+            let policy = NarRecoverySettings {
+                attempts: 2,
+                ..Default::default()
+            };
+            let recovery = Recovery::new(policy, true);
+            let mut reads = 0;
+            let mut writes = 0;
+            let result: Result<()> = recovery
+                .scope(async {
+                    read(|| {
+                        reads += 1;
+                        std::future::ready(if reads == 1 { Err(status(503)) } else { Ok(()) })
+                    })
+                    .await?;
+                    writes += 1;
+                    Err(status(503))
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!((reads, writes), (2, 1));
+            assert!(recovery.cause().is_none());
+        });
     }
 
     #[test]

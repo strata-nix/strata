@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oci_client::manifest::{OciDescriptor, OciImageManifest};
+#[cfg(test)]
 use oci_spec::image::Descriptor;
 pub use oci_transport::{MANIFEST, digest};
 pub(crate) use oci_transport::{config_descriptor, validate_descriptor};
@@ -18,16 +19,52 @@ pub const NAR: &str = "application/vnd.nix.nar";
 // remains unchanged. A larger config is still published as an ordinary blob.
 const MAX_EMBEDDED_CONFIG_BYTES: usize = 32 * 1024;
 
-#[derive(Deserialize)]
+// Embedded manifest bytes historically used lexicographic object keys.
+// Field order is part of the published digest, including nested descriptors.
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WireManifest {
-    schema_version: u8,
-    media_type: Option<String>,
-    artifact_type: Option<String>,
-    config: ConfigData,
-    layers: Vec<OciDescriptor>,
-    subject: Option<OciDescriptor>,
+struct WireManifest<C = ConfigData, D = OciDescriptor> {
+    #[serde(skip_serializing_if = "Option::is_none")]
     annotations: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_type: Option<String>,
+    config: C,
+    layers: Vec<D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_type: Option<String>,
+    schema_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<D>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedDescriptor<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<&'a std::collections::BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<String>,
+    digest: &'a str,
+    media_type: &'a str,
+    size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urls: Option<&'a [String]>,
+}
+
+impl<'a> From<&'a OciDescriptor> for EmbeddedDescriptor<'a> {
+    fn from(d: &'a OciDescriptor) -> Self {
+        Self {
+            annotations: d.annotations.as_ref(),
+            artifact_type: d.artifact_type.as_deref(),
+            data: None,
+            digest: &d.digest,
+            media_type: &d.media_type,
+            size: d.size,
+            urls: d.urls.as_deref(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -139,13 +176,17 @@ pub(crate) fn serialize_manifest(
     config: &[u8],
 ) -> Result<(Vec<u8>, OciDescriptor)> {
     let bytes = if config.len() <= MAX_EMBEDDED_CONFIG_BYTES {
-        // Use the standard OCI descriptor type only at the wire boundary.
-        // The original descriptors and all blob transport APIs stay intact.
-        let mut manifest = serde_json::to_value(&m)?;
-        let mut descriptor: Descriptor = serde_json::from_value(manifest["config"].take())?;
-        descriptor.set_data(Some(STANDARD.encode(config)));
-        manifest["config"] = serde_json::to_value(descriptor)?;
-        serde_json::to_vec(&manifest)?
+        let mut descriptor = EmbeddedDescriptor::from(&m.config);
+        descriptor.data = Some(STANDARD.encode(config));
+        serde_json::to_vec(&WireManifest {
+            annotations: m.annotations,
+            artifact_type: m.artifact_type,
+            config: descriptor,
+            layers: m.layers.iter().map(EmbeddedDescriptor::from).collect(),
+            media_type: m.media_type,
+            schema_version: m.schema_version,
+            subject: m.subject.as_ref().map(EmbeddedDescriptor::from),
+        })?
     } else {
         // Preserve the original serialized form (and thus its identity)
         // exactly when embedding is not selected.
@@ -229,6 +270,14 @@ mod tests {
         (bytes, id)
     }
 
+    fn legacy_embedded(m: &OciImageManifest, config: &[u8]) -> Vec<u8> {
+        let mut manifest = serde_json::to_value(m).unwrap();
+        let mut descriptor: Descriptor = serde_json::from_value(manifest["config"].take()).unwrap();
+        descriptor.set_data(Some(STANDARD.encode(config)));
+        manifest["config"] = serde_json::to_value(descriptor).unwrap();
+        serde_json::to_vec(&manifest).unwrap()
+    }
+
     #[test]
     fn signing_serialization_keeps_the_subject_and_annotations() {
         let layer = config_descriptor(NAR, b"nar").unwrap();
@@ -242,7 +291,12 @@ mod tests {
         m.annotations = Some(annotations.clone());
         m.config = config_descriptor(NARINFO, b"signed").unwrap();
         m.config.annotations = Some(annotations.clone());
+        m.layers[0].urls = Some(vec!["https://example.test/layer".into()]);
+        m.layers[0].annotations = Some(annotations.clone());
+        m.config.artifact_type = Some(CACHE.into());
+        let expected = legacy_embedded(&m, b"signed");
         let (bytes, _) = serialize_manifest(m, b"signed").unwrap();
+        assert_eq!(bytes, expected);
         let (m, _, data) =
             decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
                 .unwrap();
@@ -312,6 +366,7 @@ mod tests {
             assert_eq!(manifest.config.digest, c.digest);
             assert_eq!(manifest.config.size, c.size);
             if size <= MAX_EMBEDDED_CONFIG_BYTES {
+                assert_eq!(bytes, legacy_embedded(&manifest, &config));
                 let spec: oci_spec::image::ImageManifest = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(spec.config().data().as_deref(), data.as_deref());
                 assert_eq!(

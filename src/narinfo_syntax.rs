@@ -119,6 +119,20 @@ fn base64_size(value: &str) -> Result<usize> {
     Ok(encoded.len() * 6 / 8)
 }
 
+pub(crate) fn native_base64(value: &str) -> Result<Vec<u8>> {
+    use base64::{
+        Engine, alphabet,
+        engine::{GeneralPurpose, general_purpose::NO_PAD},
+    };
+    let size = base64_size(value)?;
+    // Both SDKs emit only complete bytes and stop at the first padding byte.
+    let engine = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    Ok(engine.decode(&value[..(size * 8).div_ceil(6)])?)
+}
+
 fn content_address(value: &str) -> Result<()> {
     if value.is_empty() {
         return Ok(());
@@ -176,7 +190,6 @@ fn content_address(value: &str) -> Result<()> {
 // Both SDKs serialize a content address with the same method and
 // algorithm, but canonicalize the hash component to Nix32.
 pub(crate) fn same_content_address(left: &str, right: &str) -> bool {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     fn canonical(value: &str) -> Option<(&str, String)> {
         content_address(value).ok()?;
         let (prefix, hash) = value.rsplit_once(':')?;
@@ -195,7 +208,7 @@ pub(crate) fn same_content_address(left: &str, right: &str) -> bool {
                 .map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).ok())
                 .collect::<Option<Vec<_>>>()?
         } else {
-            STANDARD.decode(hash).ok()?
+            native_base64(hash).ok()?
         };
         Some((prefix, crate::nix_base32(&decoded)))
     }

@@ -214,6 +214,7 @@ impl Registry {
                 let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
                 (transport::new(plaintext, settings)?, auth)
             };
+        transport.bind(&reference, &auth)?;
         Ok(Self {
             transport,
             reference,
@@ -250,7 +251,17 @@ impl Registry {
         kind: &str,
         configs: &[&str],
     ) -> Result<(OciImageManifest, String, Option<String>)> {
+        self.manifest_at(&self.reference, kind, configs).await
+    }
+
+    async fn manifest_at(
+        &self,
+        reference: &Reference,
+        kind: &str,
+        configs: &[&str],
+    ) -> Result<(OciImageManifest, String, Option<String>)> {
         self.manifest_with_layer_types(
+            reference,
             kind,
             configs,
             &[
@@ -263,19 +274,17 @@ impl Registry {
     }
     async fn manifest_with_layer_types(
         &self,
+        reference: &Reference,
         kind: &str,
         configs: &[&str],
         layers: &[&str],
     ) -> Result<(OciImageManifest, String, Option<String>)> {
-        let (bytes, claimed) = recovery::read(|| {
-            self.transport
-                .pull_manifest_raw(&self.reference, &self.auth, &[MANIFEST])
-        })
-        .await?;
+        let (bytes, claimed) =
+            recovery::read(|| self.transport.pull_bound_manifest(reference, &[MANIFEST])).await?;
         artifact::decode_verified_manifest(
             bytes.as_ref(),
             claimed,
-            self.reference.digest(),
+            reference.digest(),
             kind,
             configs,
             layers,
@@ -298,17 +307,23 @@ impl Registry {
         self.blob_optional_size(d).await
     }
     async fn blob_optional_size(&self, d: &OciDescriptor) -> Result<File> {
-        ensure!(
-            d.digest.starts_with("sha256:") && d.size >= -1,
-            "unsupported blob descriptor"
-        );
         recovery::read(|| self.transport.pull_blob(&self.reference, d)).await
+    }
+    async fn available(&self, descriptor: &OciDescriptor) -> Result<bool> {
+        recovery::read(|| {
+            self.transport
+                .descriptor_exists(&self.reference, descriptor)
+        })
+        .await
     }
     async fn upload_blob(&self, file: File, descriptor: &OciDescriptor) -> Result<()> {
         interrupt::check()?;
-        self.transport
-            .upload_blob(&self.reference, file, descriptor)
-            .await
+        if !self.available(descriptor).await? {
+            self.transport
+                .push_blob_file(&self.reference, file, descriptor)
+                .await?;
+        }
+        Ok(())
     }
     async fn publish_metadata(
         &self,
@@ -328,11 +343,7 @@ impl Registry {
         c: OciDescriptor,
     ) -> Result<String> {
         ensure_metadata_length(bytes.len() as u64)?;
-        if !self
-            .transport
-            .blob_exists(&self.reference, &c.digest)
-            .await?
-        {
+        if !self.available(&c).await? {
             self.transport
                 .push_blob(&self.reference, config, &c.digest)
                 .await?;

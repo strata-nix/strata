@@ -100,6 +100,7 @@ pub(crate) async fn put(
     kind: Kind,
     mut file: File,
     encoded: Option<crate::FileIdentity>,
+    pool: Option<&ReadPool>,
 ) -> Result<()> {
     let identity = match encoded {
         Some(identity) => identity,
@@ -109,10 +110,7 @@ pub(crate) async fn put(
         crate::ensure_metadata_length(identity.size)?;
     }
     let descriptor = identity.descriptor(kind.media_type())?;
-    let r = Registry::open(&reference(repository, key), settings, None).await?;
-    r.transport
-        .store_auth_if_needed(&r.reference, &r.auth)
-        .await;
+    let r = Registry::open(&reference(repository, key), settings, pool).await?;
     r.upload_blob(file, &descriptor).await?;
     r.publish_metadata(
         ARTIFACT,
@@ -130,19 +128,13 @@ pub(crate) async fn put_bytes(
     key: &str,
     kind: Kind,
     bytes: Vec<u8>,
+    pool: Option<&ReadPool>,
 ) -> Result<()> {
     ensure!(kind.is_metadata(), "build logs require streaming upload");
     crate::ensure_metadata_length(bytes.len() as u64)?;
     let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
-    let r = Registry::open(&reference(repository, key), settings, None).await?;
-    r.transport
-        .store_auth_if_needed(&r.reference, &r.auth)
-        .await;
-    if !r
-        .transport
-        .blob_exists(&r.reference, &descriptor.digest)
-        .await?
-    {
+    let r = Registry::open(&reference(repository, key), settings, pool).await?;
+    if !r.available(&descriptor).await? {
         r.transport
             .push_blob(&r.reference, bytes, &descriptor.digest)
             .await?;
@@ -166,7 +158,7 @@ async fn checked_object(
 ) -> Result<(Registry, oci_client::manifest::OciDescriptor)> {
     let r = Registry::open(&reference(repository, key), settings, pool).await?;
     let (manifest, _, data) = r
-        .manifest_with_layer_types(ARTIFACT, &[CONFIG], &[kind.media_type()])
+        .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;
     let payload = &manifest.layers[0];
     if kind.is_metadata() {
@@ -213,9 +205,7 @@ pub(crate) async fn exists_verified(
     let (r, payload) = checked_object(repository, settings, key, kind, pool).await?;
     // Existence is a fresh availability observation. A consuming read
     // separately authenticates the complete payload.
-    let present = crate::recovery::read(|| r.transport.blob_exists(&r.reference, &payload.digest))
-        .await
-        .context(ExistingCacheArtifact)?;
+    let present = r.available(&payload).await.context(ExistingCacheArtifact)?;
     ensure!(present, ExistingCacheArtifact);
     Ok(())
 }
@@ -248,7 +238,7 @@ mod tests {
         let (manifest, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
         let (repo, server) = crate::tests::registry_responses(vec![
             ("GET", 200, manifest.clone()),
-            ("HEAD", 200, vec![]),
+            ("HEAD", 200, b"{}".to_vec()),
             ("GET", 200, manifest),
             ("HEAD", 404, vec![]),
         ]);

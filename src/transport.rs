@@ -142,13 +142,8 @@ impl ReadPool {
                     flight
                 })
         };
-        let (transport, auth) = flight.result.get_or_try_init(load).await?;
-        Ok((
-            transport
-                .try_clone_for_read(reference, auth)
-                .context("bind shared OCI reader")?,
-            auth.clone(),
-        ))
+        // Every resolution is bound privately before publication.
+        Ok(flight.result.get_or_try_init(load).await?.clone())
     }
 
     pub(crate) fn reader(
@@ -186,21 +181,25 @@ impl ReadPool {
                 .context("bind fresh OCI reader")
         };
         let mut config = base_config(plaintext, settings);
-        if plaintext || settings.ca_file.is_empty() {
+        if !plaintext && settings.ca_file.is_empty() {
             state.bundle = Vec::new();
             return Ok((bound_reader(&new_transport(config)?)?, auth));
         }
 
         let mut bundle = std::mem::take(&mut state.bundle);
         bundle.clear();
-        std::fs::File::open(&settings.ca_file)
-            .and_then(|mut file| file.read_to_end(&mut bundle))
-            .context("read Nix ssl-cert-file")?;
+        if !plaintext {
+            std::fs::File::open(&settings.ca_file)
+                .and_then(|mut file| file.read_to_end(&mut bundle))
+                .context("read Nix ssl-cert-file")?;
+        }
         // Compare the complete input to the PEM splitter. A match is valid
         // only against a previously parsed, successfully constructed client.
         let scope = format!("{}/{}", reference.registry(), reference.repository());
         let Some(transport) = PoolPolicy::with_separate_roots(&config, &scope) else {
-            config.tls_certs_only = bundle_certificates(&bundle)?;
+            if !plaintext {
+                config.tls_certs_only = bundle_certificates(&bundle)?;
+            }
             return Ok((bound_reader(&new_transport(config)?)?, auth));
         };
         let key = ReadPolicy {
@@ -220,7 +219,9 @@ impl ReadPool {
             state.entry = Some((policy, client));
             return Ok((reader, auth));
         }
-        config.tls_certs_only = bundle_certificates(&key.bundle)?;
+        if !plaintext {
+            config.tls_certs_only = bundle_certificates(&key.bundle)?;
+        }
         let client = new_transport(config)?;
         let reader = bound_reader(&client)?;
         state.entry = Some((key, client));

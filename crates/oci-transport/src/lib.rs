@@ -27,6 +27,7 @@ use tokio_util::io::ReaderStream;
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+#[derive(Clone)]
 pub struct Transport {
     client: Client,
 }
@@ -61,6 +62,27 @@ impl Transport {
             .then(|| Self {
                 client: self.client.clone(),
             })
+    }
+
+    /// Bind a fresh private client before it is shared.
+    pub fn bind(&self, reference: &Reference, auth: &RegistryAuth) -> Result<()> {
+        ensure!(
+            self.client
+                .try_bind_auth(reference.resolve_registry(), auth),
+            "cannot bind OCI client"
+        );
+        Ok(())
+    }
+
+    pub async fn pull_bound_manifest(
+        &self,
+        reference: &Reference,
+        accepted: &[&str],
+    ) -> Result<(impl AsRef<[u8]>, String)> {
+        Ok(self
+            .client
+            .pull_manifest_raw_with_stored_auth(reference, accepted)
+            .await?)
     }
 
     pub async fn auth(
@@ -137,12 +159,8 @@ impl Transport {
             .await?;
         // Pinned oci-client pull_blob verifies the descriptor digest and flushes the file.
         // Only the encoded size and returned file position remain to be checked here.
+        ensure!(output.matches_declared_size(), "blob identity mismatch");
         let mut file = output.into_inner().into_std().await;
-        let size = file.metadata()?.len();
-        ensure!(
-            d.size == -1 || size == d.size as u64,
-            "blob identity mismatch"
-        );
         file.seek(SeekFrom::Start(0))?;
         Ok(file)
     }
@@ -210,11 +228,7 @@ impl Transport {
         file: File,
         descriptor: &OciDescriptor,
     ) -> Result<()> {
-        if self
-            .client
-            .blob_exists(reference, &descriptor.digest)
-            .await?
-        {
+        if self.descriptor_exists(reference, descriptor).await? {
             return Ok(());
         }
         self.push_blob_file(reference, file, descriptor).await
@@ -239,6 +253,17 @@ impl Transport {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn descriptor_exists(
+        &self,
+        reference: &Reference,
+        d: &OciDescriptor,
+    ) -> Result<bool> {
+        Ok(self
+            .client
+            .blob_exists_with_size(reference, &d.digest, d.size.try_into().ok())
+            .await?)
     }
 
     pub async fn blob_exists(&self, reference: &Reference, digest: &str) -> Result<bool> {

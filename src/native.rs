@@ -234,9 +234,7 @@ pub(super) fn read_upload(
 ) -> Result<(File, FileIdentity)> {
     let mut writer = oci_transport::IdentityWriter::new(tempfile::tempfile()?);
     read_upload_to(&mut source, size_hint, metadata, &mut writer)?;
-    let (mut file, identity) = writer.finish();
-    file.seek(SeekFrom::Start(0))?;
-    Ok((file, identity))
+    Ok(writer.finish())
 }
 
 pub(super) fn read_metadata_upload(
@@ -310,11 +308,11 @@ pub unsafe extern "C" fn strata_cache_put(
 ) -> c_int {
     ffi(error, || {
         let key = unsafe { input(key)? };
-        let metadata = is_metadata(key)?;
+        let key = WriteKey::parse(key)?;
         let repository = unsafe { input(repository)? };
         validate_registry_reference(repository)?;
         let source = source.context("null source")?;
-        if metadata {
+        if key.metadata() {
             let bytes = read_metadata_upload(
                 |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
                 size_hint,
@@ -339,36 +337,16 @@ pub unsafe extern "C" fn strata_cache_put(
         let session = CacheReadSession::default();
         session.run_sync(
             None,
-            session.recovery.options.scope(cache_put_with_identity(
+            session.recovery.scope(cache_put_file(
                 repository,
                 &unsafe { transport_settings(settings)? },
                 key,
                 bytes,
-                size_hint,
                 Some(encoded),
+                None,
             )),
         )
     })
-}
-
-pub(super) fn is_metadata(key: &str) -> Result<bool> {
-    let metadata = if let Some(kind) = cache_objects::kind(key) {
-        kind.is_metadata()
-    } else if key.starts_with("nar/") {
-        let descriptor = native_nar_descriptor(key)?;
-        ensure!(
-            Compression::from_media_type(&descriptor.media_type)? == Compression::Zstd,
-            "package OCI writes require zstd; use native nix copy to transcode the input cache"
-        );
-        false
-    } else {
-        let hash = key
-            .strip_suffix(".narinfo")
-            .context("unsupported native cache write key")?;
-        store_hash(hash)?;
-        true
-    };
-    Ok(metadata)
 }
 
 /// # Safety

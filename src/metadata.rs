@@ -47,10 +47,15 @@ impl Drop for Completion {
     }
 }
 
+pub(super) enum Key {
+    NarInfo(String),
+    Realisation(String),
+}
+
 struct Request {
     repository: String,
     settings: TransportSettings,
-    key: String,
+    key: Key,
     interrupt: tokio::sync::watch::Receiver<()>,
     limit: usize,
     recovery: Arc<recovery::Recovery>,
@@ -71,26 +76,22 @@ impl Request {
 async fn callback_text(
     repository: &str,
     settings: &TransportSettings,
-    key: &str,
+    key: &Key,
     pool: &ReadPool,
 ) -> Result<String> {
-    let Some(hash) = key.strip_suffix(".narinfo") else {
-        // Realisations are separate cache-file artifacts.
-        ensure!(
-            cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
-            "unsupported cache key"
-        );
-        let bytes = cache_objects::get_bytes(
-            repository,
-            settings,
-            key,
-            cache_objects::Kind::Realisation,
-            Some(pool),
-        )
-        .await?;
-        return Ok(String::from_utf8(bytes)?);
-    };
-    narinfo_text(repository, settings, hash, Some(pool)).await
+    match key {
+        Key::NarInfo(hash) => narinfo_text(repository, settings, hash, Some(pool)).await,
+        Key::Realisation(key) => Ok(String::from_utf8(
+            cache_objects::get_bytes(
+                repository,
+                settings,
+                key,
+                cache_objects::Kind::Realisation,
+                Some(pool),
+            )
+            .await?,
+        )?),
+    }
 }
 
 type Job = (Request, Completion);
@@ -190,20 +191,20 @@ fn run(
     }
 }
 
-pub(super) fn narinfo_key(key: &str) -> Result<()> {
-    store_hash(
+pub(super) fn narinfo_key(key: &str) -> Result<Key> {
+    let hash = store_hash(
         key.strip_suffix(".narinfo")
             .context("expected narinfo key")?,
     )?;
-    Ok(())
+    Ok(Key::NarInfo(hash.to_owned()))
 }
 
-pub(super) fn realisation_key(key: &str) -> Result<()> {
+pub(super) fn realisation_key(key: &str) -> Result<Key> {
     ensure!(
         cache_objects::kind(key) == Some(cache_objects::Kind::Realisation),
         "expected native realisation key"
     );
-    Ok(())
+    Ok(Key::Realisation(key.to_owned()))
 }
 
 pub(super) fn submit(
@@ -213,16 +214,16 @@ pub(super) fn submit(
     key: &[u8],
     connections: usize,
     completion: Completion,
-    validate_key: impl FnOnce(&str) -> Result<()>,
+    validate_key: impl FnOnce(&str) -> Result<Key>,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let prepare = || -> Result<_> {
             let key = bridge::text(key)?;
-            validate_key(key)?;
+            let key = validate_key(key)?;
             let request = Request {
                 repository: bridge::text(repository)?.to_owned(),
                 settings: settings.owned(session)?,
-                key: key.to_owned(),
+                key,
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
                 limit: active_limit(connections),
@@ -333,7 +334,7 @@ mod tests {
                         stalled_download_timeout: 1,
                         ..Default::default()
                     },
-                    &format!("{hash}.narinfo"),
+                    &Key::NarInfo(hash.into()),
                     &pool,
                 )))
                 .unwrap();
@@ -471,7 +472,9 @@ mod tests {
         });
         submit(accepted);
         let (request, completion) = receiver.try_recv().unwrap();
-        assert_eq!(request.key.as_bytes(), accepted.to_bytes());
+        assert!(
+            matches!(&request.key,Key::Realisation(key) if key.as_bytes()==accepted.to_bytes())
+        );
         assert!(receiver.try_recv().is_err());
         completion.finish(Ok(String::new()));
 
@@ -497,7 +500,7 @@ mod tests {
             let request = Request {
                 repository: String::new(),
                 settings: TransportSettings::default(),
-                key: "invalid".into(),
+                key: narinfo_key("00000000000000000000000000000000.narinfo").unwrap(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
                 limit: 1,
@@ -513,7 +516,7 @@ mod tests {
             [
                 (-1, "metadata read interrupted".into()),
                 (-1, "metadata read interrupted".into()),
-                (-1, "unsupported cache key".into()),
+                (-1, "registry reference requires a protocol".into()),
             ]
         );
     }

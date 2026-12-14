@@ -211,7 +211,7 @@ pub(super) fn interrupt(session: &CacheReadSession) {
 
 fn disabled(session: &CacheReadSession, cause: &mut String) -> bool {
     if let Some(message) = session.recovery.cause() {
-        *cause = message.replace('\0', " ");
+        *cause = message;
         true
     } else {
         false
@@ -353,12 +353,17 @@ unsafe fn cache_put_nar(
             file.metadata()?.len() == size,
             "native NAR spool size mismatch"
         );
+        let key = crate::cache::WriteKey::parse(text(key)?)?;
+        ensure!(
+            matches!(key, crate::cache::WriteKey::Nar(_)),
+            "expected native NAR key"
+        );
         session.run_sync(
             Some(probe),
-            session.recovery.options.scope(crate::cache::put_nar(
+            session.recovery.scope(crate::cache::cache_put_file(
                 text(repository)?,
                 &settings.owned(session)?,
-                text(key)?,
+                key,
                 file,
                 None,
                 Some(&session.uploads),
@@ -382,37 +387,36 @@ fn cache_put(
         let key = text(key)?;
         let repository = text(repository)?;
         crate::validate_registry_reference(repository)?;
-        if native::is_metadata(key)? {
+        let key = crate::cache::WriteKey::parse(key)?;
+        if key.metadata() {
             let bytes = native::read_metadata_upload(
                 |data, count| source.as_mut().read(data, count),
                 size_hint,
             )?;
             if signing {
+                let crate::cache::WriteKey::NarInfo(hash) = key else {
+                    bail!("expected narinfo key")
+                };
                 return session.run_sync(
                     Some(probe),
-                    session
-                        .recovery
-                        .options
-                        .scope(crate::cache::update_signatures(
-                            repository,
-                            &settings.owned(session)?,
-                            key,
-                            bytes,
-                        )),
+                    session.recovery.scope(crate::cache::update_signatures(
+                        repository,
+                        &settings.owned(session)?,
+                        hash,
+                        bytes,
+                        Some(&session.uploads.pool),
+                    )),
                 );
             }
             return session.run_sync(
                 Some(probe),
-                session
-                    .recovery
-                    .options
-                    .scope(crate::cache::cache_put_bytes(
-                        repository,
-                        &settings.owned(session)?,
-                        key,
-                        bytes,
-                        Some(&session.uploads),
-                    )),
+                session.recovery.scope(crate::cache::cache_put_bytes(
+                    repository,
+                    &settings.owned(session)?,
+                    key,
+                    bytes,
+                    Some(&session.uploads),
+                )),
             );
         }
         let (bytes, encoded) = native::read_upload(
@@ -422,32 +426,16 @@ fn cache_put(
         )?;
         // The SDK already chose to upload even if it supplied a stream
         // rather than a seekable spool. Keep that decision on both paths.
-        if key.starts_with("nar/") {
-            return session.run_sync(
-                Some(probe),
-                session.recovery.options.scope(crate::cache::put_nar(
-                    repository,
-                    &settings.owned(session)?,
-                    key,
-                    bytes,
-                    Some(encoded),
-                    Some(&session.uploads),
-                )),
-            );
-        }
         session.run_sync(
             Some(probe),
-            session
-                .recovery
-                .options
-                .scope(crate::cache::cache_put_with_identity(
-                    repository,
-                    &settings.owned(session)?,
-                    key,
-                    bytes,
-                    size_hint,
-                    Some(encoded),
-                )),
+            session.recovery.scope(crate::cache::cache_put_file(
+                repository,
+                &settings.owned(session)?,
+                key,
+                bytes,
+                Some(encoded),
+                Some(&session.uploads),
+            )),
         )
     })
 }
@@ -519,7 +507,6 @@ pub(super) fn nar_open(
                 Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
                 result = crate::interrupt::scoped(signal, failures.run(async {
                     let r = Registry::open(&repository, &settings, Some(&pool)).await?;
-                    r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
                     // Nix may start a read on its 512 KiB copy coroutine.
                     // Keep the transfer state off that stack across polls.
                     Box::pin(r.transport.stage_blob(

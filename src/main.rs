@@ -139,7 +139,12 @@ fn nix_setting(name: &str) -> Result<String> {
     );
     nix_setting_output(&output.stdout)
 }
-fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySettings, bool)> {
+fn transport_settings() -> Result<(
+    TransportSettings,
+    strata::NarRecoverySettings,
+    bool,
+    Option<bool>,
+)> {
     let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
@@ -158,7 +163,20 @@ fn transport_settings() -> Result<(TransportSettings, strata::NarRecoverySetting
     // The full configuration can contain unrelated secrets. Never print it.
     let config = serde_json::from_slice(&output.stdout)?;
     let (settings, policy) = parse_transport_settings(&config)?;
-    Ok((settings, policy, config.get(HELPER_SETTING).is_some()))
+    let compat = config
+        .get("nix-219-compat")
+        .map(|setting| {
+            setting["value"]
+                .as_bool()
+                .context("invalid nix-219-compat setting")
+        })
+        .transpose()?;
+    Ok((
+        settings,
+        policy,
+        config.get(HELPER_SETTING).is_some(),
+        compat,
+    ))
 }
 
 fn parse_transport_settings(
@@ -238,9 +256,11 @@ fn dump_nar(command: &mut Command, compression: Compression) -> Result<PreparedS
         // Stop an exporter blocked on a full pipe after preparation failed.
         let _ = child.kill();
     }
-    let status = child.wait().context("wait for native source NAR export")?;
+    let status = child.wait();
+    let source = result?;
+    let status = status.context("wait for native source NAR export")?;
     ensure!(status.success(), "native source NAR export failed");
-    result
+    Ok(source)
 }
 fn dump_tree(path: &Path, compression: Compression) -> Result<PreparedSource> {
     dump_nar(
@@ -260,12 +280,6 @@ fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSour
             .arg(path),
         compression,
     )
-}
-fn file_cache_url(path: &Path) -> Result<url::Url> {
-    let mut url = url::Url::from_file_path(std::path::absolute(path)?)
-        .map_err(|_| anyhow::anyhow!("invalid native file-cache path"))?;
-    url.query_pairs_mut().append_pair("compression", "zstd");
-    Ok(url)
 }
 fn publish_tree(
     reference: &str,
@@ -454,39 +468,6 @@ fn verify_selector_replay(metadata: &serde_json::Value, replay: &serde_json::Val
             }
         }
     }
-    Ok(())
-}
-fn check_subdirectory_mode(dir: Option<&str>) -> Result<()> {
-    if dir.is_none() {
-        return Ok(());
-    }
-    // Any selected subdirectory will eventually be carried by an OCI URL.
-    // Query only the setting that changes the native parser's behavior.
-    let output = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "config",
-            "show",
-            "nix-219-compat",
-        ])
-        .output()
-        .context("resolve native subdirectory compatibility mode")?;
-    if !output.status.success()
-        && String::from_utf8_lossy(&output.stderr)
-            .contains("could not find setting 'nix-219-compat'")
-    {
-        return Ok(());
-    }
-    std::io::stderr().write_all(&output.stderr)?;
-    ensure!(
-        output.status.success(),
-        "unable to resolve native subdirectory compatibility mode"
-    );
-    ensure!(
-        nix_setting_output(&output.stdout)? == "false",
-        "native subdirectory publication requires nix-219-compat disabled"
-    );
     Ok(())
 }
 fn snapshot_path(value: &serde_json::Value) -> Result<&Path> {
@@ -706,7 +687,7 @@ fn main() -> Result<()> {
     {
         strata::validate_cache_destination(to)?;
     }
-    let (settings, policy, plugin) = match &cli.command {
+    let (settings, policy, plugin, compat) = match &cli.command {
         // Credential management resolves only the native credential path.
         Commands::Registry { .. } => (
             TransportSettings {
@@ -715,6 +696,7 @@ fn main() -> Result<()> {
             },
             Default::default(),
             false,
+            None,
         ),
         _ => transport_settings()?,
     };
@@ -749,7 +731,10 @@ fn main() -> Result<()> {
             let metadata = flake_json("metadata", &flake)?;
             let locked_url = locked_flake_url(&metadata)?;
             let dir = flake_dir(&metadata["locked"])?;
-            check_subdirectory_mode(dir)?;
+            ensure!(
+                dir.is_none() || compat != Some(true),
+                "native subdirectory publication requires nix-219-compat disabled"
+            );
             let replay = native_flake_ref(locked_url)?;
             verify_selector_replay(&metadata, &replay)?;
             // Native prefetch materializes only the root with the same native
@@ -778,21 +763,6 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Publish { to, paths },
         } => {
-            let copy = |destination: &str, paths: &[String]| -> Result<()> {
-                let status = Command::new("nix")
-                    .args([
-                        "--extra-experimental-features",
-                        "nix-command",
-                        "copy",
-                        "--to",
-                        destination,
-                        "--",
-                    ])
-                    .args(paths)
-                    .status()?;
-                ensure!(status.success(), "native closure copy failed");
-                Ok(())
-            };
             let references =
                 if plugin && (to.starts_with("oci://") || to.starts_with("oci+http://")) {
                     // Resolve mutable installables only once. Both the closure
@@ -817,13 +787,26 @@ fn main() -> Result<()> {
                         &path_info(&["--recursive", "--json", "--json-format", "1"], &roots)?,
                         &roots,
                     )?;
-                    copy(&to, &roots)?;
+                    let mut copy = Command::new("nix")
+                        .args([
+                            "--extra-experimental-features",
+                            "nix-command",
+                            "copy",
+                            "--to",
+                            &to,
+                            "--no-recursive",
+                            "--stdin",
+                        ])
+                        .stdin(Stdio::piped())
+                        .spawn()?;
+                    let sent = closure.write_paths(copy.stdin.take().unwrap());
+                    let status = copy.wait()?;
+                    ensure!(status.success(), "native closure copy failed");
+                    sent?;
                     let registry = Registry::new(&to, &settings)?;
                     runtime()?.block_on(policy.read(registry.cache_references(closure)))?
                 } else {
-                    let directory = tempfile::tempdir()?;
-                    copy(file_cache_url(directory.path())?.as_str(), &paths)?;
-                    runtime()?.block_on(publish_cache(&to, &settings, directory.path()))?
+                    runtime()?.block_on(strata::publish_native_export(&to, &settings, &paths))?
                 };
             for reference in references {
                 println!("{reference}");
@@ -935,18 +918,6 @@ mod tests {
             assert_eq!(source.nar_hash(), expected.sri());
         }
     }
-    #[test]
-    fn file_cache_url_encodes_path_separately_from_query() {
-        let path = Path::new("/tmp/ordinary?#%/cache");
-        let url = file_cache_url(path).unwrap();
-        assert_eq!(
-            url.as_str(),
-            "file:///tmp/ordinary%3F%23%25/cache?compression=zstd"
-        );
-        assert_eq!(url.to_file_path().unwrap(), path);
-        assert_eq!(url.query(), Some("compression=zstd"));
-    }
-
     #[test]
     fn batched_nix_settings_keep_paths_and_read_policy() {
         let mut cfg = serde_json::json!({
