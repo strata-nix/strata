@@ -311,7 +311,7 @@ pub(crate) async fn cache_put_with_identity(
             Compression::from_media_type(&expected.media_type)? == Compression::Zstd,
             "package OCI writes require zstd; use native nix copy to transcode the input cache"
         );
-        let r = Registry::new(repository, settings)?;
+        let r = Registry::open(repository, settings, None).await?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
             .await?;
@@ -354,7 +354,7 @@ async fn put_narinfo_text(
         compression == Compression::Zstd,
         "package OCI writes require zstd; use native nix copy to transcode the input cache"
     );
-    let mut r = Registry::new(repository, settings)?;
+    let mut r = Registry::open(repository, settings, None).await?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
@@ -455,7 +455,7 @@ pub(super) async fn cache_has_read(
 ) -> Result<bool> {
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new_read(repository, settings, pool)?;
+        let r = Registry::open(repository, settings, pool).await?;
         r.transport
             .store_auth_if_needed(&r.reference, &r.auth)
             .await;
@@ -527,7 +527,7 @@ pub(super) async fn cache_get_read(
     }
     if key.starts_with("nar/") {
         let d = any_nar_descriptor(key)?;
-        let r = Registry::new_read(repository, settings, pool)?;
+        let r = Registry::open(repository, settings, pool).await?;
         r.transport
             .store_auth_if_needed(&r.reference, &r.auth)
             .await;
@@ -568,7 +568,7 @@ pub(super) async fn narinfo_manifest(
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, OciImageManifest, Option<String>)> {
     store_hash(hash)?;
-    let r = Registry::new_read(&format!("{repository}:{hash}"), settings, pool)?;
+    let r = Registry::open(&format!("{repository}:{hash}"), settings, pool).await?;
     let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
     ensure_metadata_size(&m.config)?;
     Ok((r, m, data))
@@ -766,7 +766,7 @@ pub async fn publish_cache(
         let f = fields(&text)?;
         check_narinfo(&f, hash)?;
         validate_cache_fields_map(&f, &proof)?;
-        let r = Registry::new(&format!("{repository}:{hash}"), settings)?;
+        let r = Registry::open(&format!("{repository}:{hash}"), settings, None).await?;
         r.transport
             .auth(&r.reference, &r.auth, RegistryOperation::Push)
             .await?;

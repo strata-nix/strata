@@ -181,27 +181,18 @@ pub(crate) fn validate_registry_reference(value: &str) -> Result<()> {
 }
 impl Registry {
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
-        Self::new_read(value, settings, None)
-    }
-
-    fn new_read(
-        value: &str,
-        settings: &TransportSettings,
-        pool: Option<&ReadPool>,
-    ) -> Result<Self> {
         let (protocol, rest) = value.split_once("://").context(
             "registry reference requires oci:// (or explicit oci+http:// for plaintext)",
         )?;
         let plaintext = protocol_is_plaintext(protocol)?;
-        let (authority, reference) = parse_explicit_reference(rest, pool.is_some())?;
-        let (transport, auth) = if let Some(pool) = pool {
-            pool.reader(plaintext, settings, &reference)?
-        } else if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
-            (transport::for_helper(authority, settings)?, auth)
-        } else {
-            let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-            (transport::new(plaintext, settings)?, auth)
-        };
+        let (authority, reference) = parse_explicit_reference(rest, false)?;
+        let (transport, auth) =
+            if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
+                (transport::for_helper(authority, settings)?, auth)
+            } else {
+                let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
+                (transport::new(plaintext, settings)?, auth)
+            };
         Ok(Self {
             transport,
             reference,
@@ -209,6 +200,30 @@ impl Registry {
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
+    async fn open(
+        value: &str,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<Self> {
+        let Some(pool) = pool else {
+            let value = value.to_owned();
+            let settings = settings.clone();
+            return interrupt::blocking(move || Self::new(&value, &settings)).await;
+        };
+        let (protocol, rest) = value
+            .split_once("://")
+            .context("registry reference requires a protocol")?;
+        let plaintext = protocol_is_plaintext(protocol)?;
+        let (_, reference) = parse_explicit_reference(rest, true)?;
+        let (transport, auth) = pool.resolve(plaintext, settings, &reference).await?;
+        Ok(Self {
+            transport,
+            reference,
+            auth,
+            protocol: if plaintext { "oci+http" } else { "oci" }.into(),
+        })
+    }
+
     async fn manifest_with_config(
         &self,
         kind: &str,

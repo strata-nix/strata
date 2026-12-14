@@ -34,6 +34,10 @@ tokio::task_local! {
 }
 
 impl RequestOptions {
+    pub fn current() -> Self {
+        OPTIONS.try_with(Clone::clone).unwrap_or_default()
+    }
+
     pub fn sync_scope<T>(&self, create: impl FnOnce() -> T) -> T {
         OPTIONS.sync_scope(self.clone(), create)
     }
@@ -169,7 +173,7 @@ fn with_http(
                     "credential helper requires a same-origin registry token service".into(),
                 );
             }
-            let options = OPTIONS.try_with(Clone::clone).unwrap_or_default();
+            let options = RequestOptions::current();
             if !options.agent_suffix.is_empty() {
                 let mut value = agent.as_bytes().to_vec();
                 value.push(b' ');

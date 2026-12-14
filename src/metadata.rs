@@ -58,13 +58,13 @@ struct Request {
 
 impl Request {
     async fn read(mut self, pool: Arc<ReadPool>) -> Result<String> {
-        tokio::select! {
+        interrupt::scoped(self.interrupt.clone(), async { tokio::select! {
             biased;
             // A signal also reaches requests still queued at the time.
             // Closing the sender without a signal drains normally.
             Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
             result = self.recovery.run(callback_text(&self.repository, &self.settings, &self.key, &pool)) => result,
-        }
+        }}).await
     }
 }
 

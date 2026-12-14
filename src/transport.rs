@@ -5,7 +5,11 @@ use oci_client::client::{
     BlobRecovery, BlobRetry, Certificate, CertificateEncoding, ClientConfig, ClientProtocol,
 };
 use oci_transport::{PoolPolicy, Reference, RegistryAuth, Transport};
-use std::{io::Read, sync::Mutex, time::Duration};
+use std::{
+    io::Read,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 pub use crate::bridge::ffi::NarRecoverySettings;
 
@@ -60,9 +64,19 @@ pub(crate) fn for_helper(authority: &str, settings: &TransportSettings) -> Resul
 
 // Only the native cache read session owns this entry. Writers and standalone
 // reads always use new(). Credentials live in the OCI client itself.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReadPool {
-    state: Mutex<ReadState>,
+    state: Arc<Mutex<ReadState>>,
+    resolving: Arc<Mutex<Weak<Resolution>>>,
+}
+
+// Only concurrent readers may share a resolution. The weak slot never
+// extends the lifetime of resolved credentials or CA bytes.
+struct Resolution {
+    key: PoolPolicy,
+    settings: TransportSettings,
+    uid: (rustix::process::Uid, rustix::process::Uid),
+    result: tokio::sync::OnceCell<(Transport, RegistryAuth)>,
 }
 
 #[derive(Default)]
@@ -84,14 +98,67 @@ struct ReadPolicy {
 }
 
 impl ReadPool {
+    pub(crate) async fn resolve(
+        &self,
+        plaintext: bool,
+        settings: &TransportSettings,
+        reference: &Reference,
+    ) -> Result<(Transport, RegistryAuth)> {
+        let pool = self.clone();
+        let args = (settings.clone(), reference.clone());
+        let load =
+            move || crate::interrupt::blocking(move || pool.reader(plaintext, &args.0, &args.1));
+        let scope = format!("{}/{}", reference.registry(), reference.repository());
+        let Some(key) = PoolPolicy::with_separate_roots(&base_config(plaintext, settings), &scope)
+            .filter(|_| !settings.ca_file.is_empty())
+        else {
+            return load().await;
+        };
+        let uid = (rustix::process::getuid(), rustix::process::geteuid());
+        let flight = {
+            let mut slot = self
+                .resolving
+                .lock()
+                .map_err(|_| anyhow::anyhow!("OCI resolution unavailable"))?;
+            slot.upgrade()
+                .filter(|f| {
+                    !f.result.initialized()
+                        && f.key == key
+                        && f.uid == uid
+                        && f.settings.netrc_file == settings.netrc_file
+                        && f.settings.ca_file == settings.ca_file
+                        && f.settings
+                            .credential_helpers
+                            .same_session(&settings.credential_helpers)
+                })
+                .unwrap_or_else(|| {
+                    let flight = Arc::new(Resolution {
+                        key,
+                        settings: settings.clone(),
+                        uid,
+                        result: Default::default(),
+                    });
+                    *slot = Arc::downgrade(&flight);
+                    flight
+                })
+        };
+        let (transport, auth) = flight.result.get_or_try_init(load).await?;
+        Ok((
+            transport
+                .try_clone_for_read(reference, auth)
+                .context("bind shared OCI reader")?,
+            auth.clone(),
+        ))
+    }
+
     pub(crate) fn reader(
         &self,
         plaintext: bool,
         settings: &TransportSettings,
         reference: &Reference,
     ) -> Result<(Transport, RegistryAuth)> {
-        let resolved = settings.credential_helpers.resolve(reference, plaintext)?;
-        let helper = resolved.is_some();
+        let resolved = settings.credential_helpers.resolve(reference, plaintext);
+        let helper = matches!(resolved, Ok(Some(_)));
         let new_transport = |config| {
             if helper {
                 Transport::for_credential_origin(config, reference.registry())
@@ -106,7 +173,8 @@ impl ReadPool {
         // Dropping the entry on resolution errors prevents a later call
         // from silently reviving the old policy. No request holds this lock.
         let previous = state.entry.take();
-        let auth = match resolved {
+        crate::interrupt::check()?;
+        let auth = match resolved? {
             Some(auth) => auth,
             None => crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?,
         };

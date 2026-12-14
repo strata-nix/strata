@@ -89,6 +89,14 @@ impl CredentialHelpers {
         }))))
     }
 
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn resolve(
         &self,
         reference: &Reference,
@@ -115,6 +123,7 @@ impl CredentialHelpers {
             .resolved
             .lock()
             .map_err(|_| anyhow::anyhow!("credential lookup unavailable"))?;
+        crate::interrupt::check()?;
         if let Some((host, auth, when)) = cached.as_ref()
             && host == authority
             && when.elapsed() < REFRESH
@@ -334,7 +343,9 @@ mod tests {
         };
         let pool = Default::default();
         assert_eq!(
-            Registry::new_read(url, &fallback, Some(&pool))
+            crate::runtime()
+                .unwrap()
+                .block_on(Registry::open(url, &fallback, Some(&pool)))
                 .unwrap()
                 .auth,
             local
@@ -347,7 +358,9 @@ mod tests {
             RegistryAuth::Basic("AWS".into(), "first".into())
         );
         assert_eq!(
-            Registry::new_read(url, &settings, Some(&pool))
+            crate::runtime()
+                .unwrap()
+                .block_on(Registry::open(url, &settings, Some(&pool)))
                 .unwrap()
                 .auth,
             initial.auth
@@ -370,12 +383,61 @@ mod tests {
             .unwrap()
             .2 -= REFRESH;
         assert_eq!(
-            Registry::new_read(url, &settings, Some(&pool))
+            crate::runtime()
+                .unwrap()
+                .block_on(Registry::open(url, &settings, Some(&pool)))
                 .unwrap()
                 .auth,
             RegistryAuth::Basic("AWS".into(), "second".into())
         );
         assert!(!format!("{settings:?}").contains("first"));
+    }
+
+    #[test]
+    fn nar_open_interrupt_stops_a_running_helper_before_its_deadline() {
+        use crate::{CacheReadSession, bridge};
+        if process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let program = script(
+            dir.path(),
+            r#"echo started > "$HOME/started"; while :; do :; done"#,
+        );
+        let session = CacheReadSession {
+            helpers: CredentialHelpers::new(
+                &format!("{HOST}={}", program.display()),
+                dir.path().into(),
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let mut status = bridge::ffi::Status::default();
+        let key = format!("nar/{}-4.nar", "a".repeat(64));
+        let mut stream = bridge::nar_open(
+            &session,
+            format!("oci://{HOST}/cache").as_bytes(),
+            &Default::default(),
+            Default::default(),
+            key.as_bytes(),
+            4,
+            &mut status,
+        );
+        assert_eq!(status.code, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        bridge::interrupt(&session);
+        let mut count = 0;
+        let result = bridge::nar_read(&mut stream, &mut [0; 4], &mut count);
+        assert!(result.message.contains("interrupted"), "{}", result.message);
+        drop(stream);
+        drop(session);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

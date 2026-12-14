@@ -110,7 +110,7 @@ pub(crate) async fn put(
         crate::ensure_metadata_length(identity.size)?;
     }
     let descriptor = identity.descriptor(kind.media_type())?;
-    let r = Registry::new(&reference(repository, key), settings)?;
+    let r = Registry::open(&reference(repository, key), settings, None).await?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
@@ -140,7 +140,7 @@ pub(crate) async fn put_bytes(
         "cache payload size mismatch"
     );
     let descriptor = identity.descriptor(kind.media_type())?;
-    let r = Registry::new(&reference(repository, key), settings)?;
+    let r = Registry::open(&reference(repository, key), settings, None).await?;
     r.transport
         .auth(&r.reference, &r.auth, RegistryOperation::Push)
         .await?;
@@ -170,7 +170,7 @@ async fn checked_object(
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, oci_client::manifest::OciDescriptor)> {
-    let r = Registry::new_read(&reference(repository, key), settings, pool)?;
+    let r = Registry::open(&reference(repository, key), settings, pool).await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(ARTIFACT, &[CONFIG], &[kind.media_type()])
         .await?;

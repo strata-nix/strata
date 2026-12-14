@@ -122,7 +122,7 @@ pub(super) async fn resolve(
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<ResolvedSource> {
-    let r = Registry::new(reference, settings)?;
+    let r = Registry::open(reference, settings, None).await?;
     let (m, id, data) = r
         .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
         .await?;

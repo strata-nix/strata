@@ -431,27 +431,25 @@ pub(super) fn nar_open(
     *status = call(|| {
         let mut interrupt = session.interrupt.subscribe();
         let d = stream_descriptor(text(key)?, file_size)?;
-        let r = session.recovery.options.sync_scope(|| {
-            Registry::new_read(
-                text(repository)?,
-                &settings.owned(session)?,
-                Some(&session.pool),
-            )
-        })?;
+        let repository = text(repository)?.to_owned();
+        let settings = settings.owned(session)?;
+        let pool = session.pool.clone();
         // Leave four native reader chunks of room for download/restore overlap.
         let (reader, writer) = tokio::io::duplex(256 * 1024);
         let failures = session.recovery.clone();
+        let signal = interrupt.clone();
         let stream = NarStream::spawn(session, reader, async move {
             tokio::select! {
                 biased;
                 Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
-                result = failures.run(async {
+                result = crate::interrupt::scoped(signal, failures.run(async {
+                    let r = Registry::open(&repository, &settings, Some(&pool)).await?;
                     r.transport.store_auth_if_needed(&r.reference, &r.auth).await;
                     r.transport.stage_blob(
                         &r.reference, &d, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
                     ).await.map(|_| ())
-                }) => result,
+                })) => result,
             }
         })?;
         out.0 = Some(stream);
