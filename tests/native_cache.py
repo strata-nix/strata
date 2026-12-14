@@ -33,16 +33,18 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     # Generate native reference objects independently, using the same SDK and options.
     reference = root / "auxiliary-cache"
     run("nix", "copy", "--to", reference.as_uri() + options, installable)
-    # Seed only the opaque output. An unsupported write codec then fails
-    # specifically at build-trace publication, after native path copying.
+    # Seed only the opaque output, including its native disk-cache entry.
+    # Make credential resolution fail during the subsequent mapping upload.
     trace_repo = cache_uri + "-trace-order"
     trace_home = root / "trace-cache"
     trace_home.mkdir()
     env = os.environ | {"NIX_CACHE_HOME": str(trace_home)}
     run("nix", "copy", "--to", trace_repo, out, env=env)
-    failed = subprocess.run(["nix", "copy", "--to", trace_repo + "?compression=xz", installable],
+    failed = subprocess.run(["nix", "--option", "netrc-file", str(trace_home),
+                             "copy", "--to", trace_repo + "?compression=xz", installable],
                             env=env, text=True, capture_output=True)
-    assert failed.returncode > 0 and "requires compression=zstd" in failed.stderr, failed.stderr
+    assert failed.returncode > 0 and "Strata OCI upload failed" in failed.stderr, failed.stderr
+    assert "unable to read configured Nix netrc file" in failed.stderr, failed.stderr
     database, = trace_home.glob("binary-cache-*.sqlite")
     def trace_rows():
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
@@ -52,7 +54,7 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     trace_key = "build-trace-v2/" + Path(drv).name + "/out.doi"
     cold = subprocess.run(["strata", "cache", "get", trace_repo, trace_key], capture_output=True)
     assert cold.returncode > 0 and not cold.stdout
-    run("nix", "copy", "--to", trace_repo + "?secret-key=" + str(secret), installable, env=env)
+    run("nix", "copy", "--to", trace_repo + "?compression=xz&secret-key=" + str(secret), installable, env=env)
     assert trace_rows() == [(Path(out).name,)]
     assert json.loads(run("strata", "cache", "get", trace_repo, trace_key))["outPath"] == Path(out).name
     run("nix", "copy", "--to", cache_uri + options, installable)

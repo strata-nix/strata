@@ -180,7 +180,8 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
-        if (config->compression != CompressionAlgo::zstd)
+        if ((path.starts_with("nar/") || (path.ends_with(".narinfo") && path.find('/') == std::string::npos))
+            && config->compression != CompressionAlgo::zstd)
             throw Error("Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches");
         // Rust validates the native key and binds it to the OCI artifact.
         // BinaryCacheStore owns the optional metadata formats and their writers.
