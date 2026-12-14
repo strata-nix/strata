@@ -769,7 +769,8 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 assert_eq!(proof.encoded, original.encoded);
             }
             let normalized = package_metadata(&text, compression, &proof).unwrap();
-            check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
+            check_narinfo(&fields(&normalized).unwrap(), h, false).unwrap();
+            parse_nar_key(fields(&normalized).unwrap()["URL"]).unwrap();
             validate_cache_fields(&normalized, &proof).unwrap();
             let fields = fields(&normalized).unwrap();
             assert_eq!(fields["Compression"], "zstd");
@@ -820,7 +821,8 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
         let rewritten = rewritten_metadata(&original, &descriptor);
-        check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
+        check_narinfo(&fields(&rewritten).unwrap(), h, false).unwrap();
+        parse_nar_key(fields(&rewritten).unwrap()["URL"]).unwrap();
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
         assert_eq!(
             original
@@ -883,7 +885,8 @@ fn native_metadata() {
     let text = format!(
         "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
     );
-    check_narinfo(&fields(&text).unwrap(), h).unwrap();
+    check_narinfo(&fields(&text).unwrap(), h, false).unwrap();
+    parse_nar_key(fields(&text).unwrap()["URL"]).unwrap();
     assert_eq!(store_hash(h).unwrap(), h);
 }
 #[test]

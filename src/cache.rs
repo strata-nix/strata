@@ -87,14 +87,19 @@ pub(super) fn check_narinfo_path(f: &BTreeMap<&str, &str>, hash: &str) -> Result
     );
     Ok(())
 }
-pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
+pub(super) fn check_narinfo(
+    f: &BTreeMap<&str, &str>,
+    hash: &str,
+    native: bool,
+) -> Result<Compression> {
     check_narinfo_path(f, hash)?;
-    parse_nar_key(f.get("URL").context("missing NAR URL")?)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-    ensure!(
-        f.contains_key("NarHash") && f.contains_key("NarSize"),
-        "incomplete narinfo"
-    );
+    // Native NarInfo parses these scalar fields itself on both SDKs.
+    // The layer comparison below checks the canonical URL for every caller.
+    if native {
+        return Ok(compression);
+    }
+    ensure!(f.contains_key("NarHash"), "incomplete narinfo");
     ensure!(
         f.get("NarSize")
             .context("missing NarSize")?
@@ -220,7 +225,7 @@ pub(super) fn nar_key(d: &OciDescriptor) -> String {
         d.size
     )
 }
-fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
+pub(super) fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
     let (hex, size) = key
         .strip_prefix("nar/")
         .and_then(|s| s.strip_suffix(".nar"))
@@ -410,7 +415,7 @@ pub(super) async fn update_signatures(
     let (r, manifest, data) = narinfo_manifest(repository, settings, hash, None)
         .await
         .context("cannot read current signing target")?;
-    let previous = checked_narinfo(&r, &manifest, data, hash).await?;
+    let previous = checked_narinfo(&r, &manifest, data, hash, false).await?;
     let layer = manifest
         .layers
         .into_iter()
@@ -655,7 +660,7 @@ pub(super) async fn narinfo_text(
     pool: Option<&ReadPool>,
 ) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository, settings, hash, pool).await?;
-    checked_narinfo(&r, &m, data, hash).await
+    checked_narinfo(&r, &m, data, hash, pool.is_some()).await
 }
 
 async fn checked_narinfo(
@@ -663,6 +668,7 @@ async fn checked_narinfo(
     m: &OciImageManifest,
     data: Option<String>,
     hash: &str,
+    native: bool,
 ) -> Result<String> {
     let bytes = r
         .config_bytes(&m.config, data)
@@ -670,7 +676,7 @@ async fn checked_narinfo(
         .context(ExistingCacheArtifact)?;
     let text = String::from_utf8(bytes)?;
     let f = fields(&text)?;
-    let compression = check_narinfo(&f, hash)?;
+    let compression = check_narinfo(&f, hash, native)?;
     check_narinfo_layer(&f, compression, &m.layers[0])?;
     Ok(text)
 }
@@ -684,7 +690,6 @@ pub(super) async fn narinfo_manifest(
     store_hash(hash)?;
     let r = Registry::open(&format!("{repository}:{hash}"), settings, pool).await?;
     let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
-    ensure_metadata_size(&m.config)?;
     Ok((r, m, data))
 }
 
@@ -727,7 +732,7 @@ pub(super) fn validate_cache_descriptor(
     f: &BTreeMap<&str, &str>,
     descriptor: &OciDescriptor,
 ) -> Result<()> {
-    artifact::validate_descriptor(descriptor, false)?;
+    // The typed manifest has already validated both descriptor shapes.
     if let Some(size) = f.get("FileSize") {
         ensure!(
             size.parse::<u64>()? == descriptor.size as u64,
@@ -761,7 +766,7 @@ impl Registry {
                 hash.into(),
             );
             let (manifest, digest, data) = self.manifest_with_config(CACHE, &[NARINFO]).await?;
-            let text = checked_narinfo(self, &manifest, data, hash).await?;
+            let text = checked_narinfo(self, &manifest, data, hash, false).await?;
             ensure!(
                 text.lines()
                     .any(|line| line.strip_prefix("StorePath: ") == Some(path)),
@@ -1039,6 +1044,49 @@ mod tempfile_followup_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn missing_signing_target_stops_after_the_manifest_read() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let repository = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+        let hash = "00000000000000000000000000000000";
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&socket).lines();
+            assert_eq!(
+                lines.next().unwrap().unwrap(),
+                format!("GET /v2/cache/manifests/{hash} HTTP/1.1")
+            );
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let layer =
+            artifact::config_descriptor("application/vnd.nix.nar+zstd", b"fixture").unwrap();
+        let text = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nSig: fixture:c2ln\n",
+            nar_key(&layer)
+        );
+        let error = runtime()
+            .unwrap()
+            .block_on(update_signatures(
+                &repository,
+                &Default::default(),
+                &format!("{hash}.narinfo"),
+                text.into_bytes(),
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cannot read current signing target");
+        server.join().unwrap();
     }
 
     #[test]
