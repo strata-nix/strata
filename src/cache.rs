@@ -100,10 +100,11 @@ fn sha256(value: &str) -> Result<[u8; 32]> {
             .ok()
             .context("invalid SHA-256 length")
     };
-    if let Some(sri) = value.strip_prefix("sha256-") {
-        return decode(sri);
-    }
-    let value = value.strip_prefix("sha256:").context("expected SHA-256")?;
+    // Both native parseAnyHelper implementations try ':' before SRI.
+    let Some((algorithm, value)) = value.split_once(':') else {
+        return decode(value.strip_prefix("sha256-").context("expected SHA-256")?);
+    };
+    ensure!(algorithm == "sha256", "expected SHA-256");
     if value.len() == 44 {
         return decode(value);
     }
@@ -157,7 +158,23 @@ pub(super) fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> 
     )
 }
 
-pub(super) fn validate_cache_fields_map(
+fn validate_cache_fields_map(
+    f: &BTreeMap<&str, &str>,
+    compression: Compression,
+    proof: &NarProof,
+) -> Result<()> {
+    if let Some(value) = f.get("FileSize") {
+        ensure!(
+            value.parse::<u64>()? == proof.encoded.size,
+            "native FileSize does not match encoded NAR"
+        );
+    }
+    validate_proof_fields(f, compression, proof)
+}
+
+// Directory imports check FileSize above. Native publication binds it to
+// the URL size before looking up a proof, then checks the proof descriptor.
+fn validate_proof_fields(
     f: &BTreeMap<&str, &str>,
     compression: Compression,
     proof: &NarProof,
@@ -181,12 +198,6 @@ pub(super) fn validate_cache_fields_map(
         ensure!(
             hash_matches(value, &proof.encoded),
             "native FileHash does not match encoded NAR"
-        );
-    }
-    if let Some(value) = f.get("FileSize") {
-        ensure!(
-            value.parse::<u64>()? == proof.encoded.size,
-            "native FileSize does not match encoded NAR"
         );
     }
     Ok(())
@@ -630,6 +641,7 @@ type SignatureLines<'a> = BTreeMap<(&'a str, Vec<u8>), &'a str>;
 type SigningFields<'a> = (BTreeMap<&'a str, &'a str>, SignatureLines<'a>);
 
 fn signing_fields(text: &str) -> Result<SigningFields<'_>> {
+    narinfo_syntax::check_framing(text)?;
     let mut lines = BTreeMap::new();
     let fields = fields_with_signatures(text, |line, sig| {
         let (name, value) = sig.split_once(':').context("invalid native signature")?;
@@ -662,7 +674,6 @@ fn signature_update<'a>(
             && existing.keys().all(|sig| proposed.contains_key(sig)),
         "signing conflict: current narinfo fields or signatures differ"
     );
-    ensure!(previous.ends_with('\n'), "invalid signing target framing");
     let mut result = previous.to_owned();
     for (sig, line) in proposed {
         if existing.contains_key(&sig) {
@@ -730,6 +741,15 @@ pub(super) async fn update_signatures(
     Ok(())
 }
 
+fn publication_size(url_size: i64, file_size: Option<&str>) -> Result<i64> {
+    let Some(value) = file_size else {
+        return Ok(url_size);
+    };
+    let size = i64::try_from(value.parse::<u64>()?)?;
+    ensure!(url_size == -1 || url_size == size, "invalid FileSize");
+    Ok(size)
+}
+
 async fn put_narinfo_text(
     repository: RegistryTarget<'_>,
     settings: &TransportSettings,
@@ -755,16 +775,9 @@ async fn put_narinfo_text(
     } else {
         n.media_type = compression.media_type().into();
     }
-    if let Some(size) = f.get("FileSize") {
-        let size = size.parse::<i64>()?;
-        ensure!(
-            size >= 0 && (n.size == -1 || n.size == size),
-            "invalid FileSize"
-        );
-        n.size = size;
-    }
+    n.size = publication_size(n.size, f.get("FileSize").copied())?;
     let (proof, descriptor) = publication_proof(&r, scope, &n, compression, uploads).await?;
-    validate_cache_fields_map(&f, compression, &proof)?;
+    validate_proof_fields(&f, compression, &proof)?;
     ensure!(
         descriptor.digest == n.digest && (n.size == -1 || descriptor.size == n.size),
         "metadata encoded descriptor mismatch"
@@ -828,14 +841,14 @@ async fn inspect_remote_proof(
     })
     .await?;
     Ok(NarProof {
-        encoded: verified_identity(descriptor, size)?,
+        encoded: descriptor_identity(descriptor, size)?,
         raw,
         compression,
     })
 }
 
-// Only use after the client has authenticated the entire encoded stream.
-pub(super) fn verified_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
+// This binds a size to the descriptor. It does not authenticate a transfer.
+pub(super) fn descriptor_identity(descriptor: &OciDescriptor, size: u64) -> Result<FileIdentity> {
     ensure!(
         descriptor.size == -1 || descriptor.size as u64 == size,
         "encoded size mismatch"
@@ -988,6 +1001,7 @@ async fn checked_narinfo(
 // Native NarInfo owns scalar interpretation. Borrow only the five fields
 // needed for OCI binding, while retaining duplicate detection for extensions.
 fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Result<()> {
+    narinfo_syntax::check_framing(text)?;
     let (mut path, mut compression, mut url, mut file_size, mut file_hash) =
         (None, None, None, None, None);
     let mut others = std::collections::BTreeSet::new();
@@ -1350,6 +1364,8 @@ fn stage_entries(
     metadata: &mut File,
     budget: &mut StagingBudget,
 ) -> Result<BTreeMap<String, ImportEntry>> {
+    // This fresh metadata file is append-only until preflight completes.
+    let mut offset = 0u64;
     let mut snapshots = BTreeMap::new();
     let mut entries = BTreeMap::new();
     for e in files.entries()? {
@@ -1431,7 +1447,9 @@ fn stage_entries(
             (compression != Compression::Zstd).then_some(&snapshot.normalized.encoded),
         )?;
         ensure_metadata_length(rewritten.len() as u64)?;
-        let start = metadata.stream_position()?;
+        let end = offset
+            .checked_add(rewritten.len() as u64)
+            .context("metadata staging offset overflow")?;
         StagingWriter {
             file: metadata,
             budget,
@@ -1441,7 +1459,7 @@ fn stage_entries(
         entries.insert(
             basename.to_owned(),
             ImportEntry {
-                metadata: start..start + rewritten.len() as u64,
+                metadata: offset..end,
                 metadata_stamp,
                 path,
                 stamp,
@@ -1449,6 +1467,7 @@ fn stage_entries(
                 references,
             },
         );
+        offset = end;
     }
     // Each file now lives only until its last dependent publication.
     drop(snapshots);
@@ -2124,9 +2143,9 @@ mod tempfile_followup_tests {
             let mut descriptor =
                 artifact::config_descriptor(compression.media_type(), &encoded).unwrap();
             let size = encoded.len() as u64;
-            assert!(verified_identity(&descriptor, size + 1).is_err());
+            assert!(descriptor_identity(&descriptor, size + 1).is_err());
             descriptor.size = -1;
-            let identity = verified_identity(&descriptor, size).unwrap();
+            let identity = descriptor_identity(&descriptor, size).unwrap();
             assert_eq!(identity.digest(), artifact::digest(&encoded));
             assert_eq!(identity.size, size);
         }
@@ -2181,6 +2200,32 @@ mod publication_tests {
     }
 
     #[test]
+    fn native_hash_separator_precedes_sri_decoding() {
+        let file = FileIdentity {
+            hash: [42; 32],
+            size: 7,
+        };
+        let sri = file.sri();
+        assert_eq!(sha256(&sri).unwrap(), file.hash);
+        assert_eq!(sha256(&sri.replace('-', ":")).unwrap(), file.hash);
+        assert_eq!(sha256(&file.digest()).unwrap(), file.hash);
+        assert!(sha256(&format!("{sri}:")).is_err());
+        // Signature decoding has no hash algorithm prefix.
+        assert_eq!(narinfo_syntax::native_base64("YQ==").unwrap(), b"a");
+    }
+
+    #[test]
+    fn publication_binds_optional_file_size_to_the_nar_key() {
+        assert_eq!(publication_size(-1, None).unwrap(), -1);
+        assert_eq!(publication_size(7, None).unwrap(), 7);
+        assert_eq!(publication_size(-1, Some("007")).unwrap(), 7);
+        assert_eq!(publication_size(7, Some("7")).unwrap(), 7);
+        assert!(publication_size(7, Some("8")).is_err());
+        assert!(publication_size(-1, Some("-1")).is_err());
+        assert!(publication_size(-1, Some("9223372036854775808")).is_err());
+    }
+
+    #[test]
     fn native_binding_keeps_duplicate_checks_and_multiple_signatures() {
         let hash = "a".repeat(32);
         let layer = artifact::config_descriptor(NAR, b"payload").unwrap();
@@ -2190,6 +2235,11 @@ mod publication_tests {
             layer.digest
         );
         check_transport_fields(&text, &hash, &layer).unwrap();
+        signing_fields(&text).unwrap();
+        for invalid in [text.replace("\n", "\r\n"), text.trim_end().to_owned()] {
+            assert!(check_transport_fields(&invalid, &hash, &layer).is_err());
+            assert!(signing_fields(&invalid).is_err());
+        }
         for line in text.lines().filter(|line| !line.starts_with("Sig: ")) {
             assert!(check_transport_fields(&format!("{text}{line}\n"), &hash, &layer).is_err());
         }
@@ -2303,6 +2353,17 @@ mod staging_tests {
         let mut budget = StagingBudget::new(&metadata).unwrap();
         let mut entries =
             stage_entries(&files, Some(stage.path()), &mut metadata, &mut budget).unwrap();
+        for (name, entry) in entries.iter().rev() {
+            let range = &entry.metadata;
+            let mut bytes = vec![0; (range.end - range.start) as usize];
+            metadata.seek(SeekFrom::Start(range.start)).unwrap();
+            metadata.read_exact(&mut bytes).unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(
+                fields(text).unwrap()["StorePath"],
+                format!("/nix/store/{name}")
+            );
+        }
         let first = entries.pop_first().unwrap().1;
         let last = entries.pop_first().unwrap().1;
         assert!(Arc::ptr_eq(&first.snapshot, &last.snapshot));

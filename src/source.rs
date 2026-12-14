@@ -186,7 +186,7 @@ impl ResolvedSource {
                     Ok(file)
                 })
                 .await?;
-                return Ok((file, verified_identity(layer, size)?));
+                return Ok((file, size));
             }
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
             let size = r
@@ -197,15 +197,15 @@ impl ResolvedSource {
                 .await?;
             let mut file = file.into_std().await;
             file.rewind()?;
-            Ok::<_, anyhow::Error>((file, verified_identity(layer, size)?))
+            Ok::<_, anyhow::Error>((file, size))
         };
         if m.config.media_type == SOURCE_CONFIG {
             ensure!(
                 compression == Compression::None && config == serde_json::json!({"version":1}),
                 "unsupported legacy source config"
             );
-            let (file, identity) = raw_layer.await?;
-            return Ok((file, id, identity));
+            let (file, size) = raw_layer.await?;
+            return Ok((file, id, descriptor_identity(layer, size)?));
         }
         ensure!(
             config.get("version").and_then(|v| v.as_u64()) == Some(2),
@@ -221,13 +221,14 @@ impl ResolvedSource {
             .and_then(|v| v.as_str())
             .context("missing source narHash")?;
         if compression == Compression::None {
-            let declared = verified_identity(layer, expected_size)?;
+            let declared = descriptor_identity(layer, expected_size)?;
             ensure!(
                 expected_hash == declared.sri(),
                 "decoded source NAR identity mismatch"
             );
-            let (file, identity) = raw_layer.await?;
-            return Ok((file, id, identity));
+            let (file, size) = raw_layer.await?;
+            ensure!(size == declared.size, "encoded size mismatch");
+            return Ok((file, id, declared));
         }
         let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
             crate::streaming::decode_source_reader(reader, compression, expected_size, standalone)
@@ -407,7 +408,15 @@ fn source_layer_resumes_in_one_decoder_with_one_budget() {
                 match step {
                     0 => write!(socket,"HTTP/1.1 503 Busy\r\nRetry-After: invalid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
                     1 => {
-                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",manifest.len()).unwrap();
+                        // An alternate digest may be advertised before the verified SHA-256.
+                        let headers = if compression == Compression::None {
+                            use sha2::Digest as _;
+                            format!("Docker-Content-Digest: sha384:{:x}\r\nDocker-Content-Digest: {}\r\n",
+                                sha2::Sha384::digest(&manifest), artifact::digest(&manifest))
+                        } else {
+                            String::new()
+                        };
+                        write!(socket,"HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",manifest.len()).unwrap();
                         socket.write_all(&manifest).unwrap();
                     }
                     2 => {

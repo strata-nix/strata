@@ -2,7 +2,7 @@
 //! Signature trust and experimental feature availability remain native decisions.
 use anyhow::{Context, Result, bail, ensure};
 
-pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
+pub(crate) fn check_framing(text: &str) -> Result<()> {
     ensure!(
         text.ends_with('\n'),
         "native narinfo requires a final newline"
@@ -11,6 +11,11 @@ pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&s
         !text.contains(['\0', '\r']),
         "invalid native narinfo framing"
     );
+    Ok(())
+}
+
+pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
+    check_framing(text)?;
     let fields = crate::fields_with_signatures(text, |_, signature| {
         let (name, bytes) = signature
             .split_once(':')

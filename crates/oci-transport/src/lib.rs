@@ -81,7 +81,7 @@ impl Transport {
     ) -> Result<(impl AsRef<[u8]>, String)> {
         Ok(self
             .client
-            .pull_manifest_raw_with_stored_auth(reference, accepted)
+            .pull_manifest_raw_preferring_sha256(reference, accepted)
             .await?)
     }
 
