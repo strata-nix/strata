@@ -242,6 +242,17 @@ impl Transport {
         descriptor: &OciDescriptor,
     ) -> Result<()> {
         file.seek(SeekFrom::Start(0))?;
+        self.push_positioned_blob_file(reference, file, descriptor)
+            .await
+    }
+
+    /// Upload from a newly opened or rewound file after the caller's availability check.
+    pub async fn push_positioned_blob_file(
+        &self,
+        reference: &Reference,
+        file: File,
+        descriptor: &OciDescriptor,
+    ) -> Result<()> {
         let stream = ReaderStream::new(tokio::fs::File::from_std(file))
             .map_err(oci_client::errors::OciDistributionError::IoError);
         self.client

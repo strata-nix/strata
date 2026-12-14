@@ -54,13 +54,16 @@ pub struct FileIdentity {
 }
 impl FileIdentity {
     pub fn digest(&self) -> String {
-        format!(
-            "sha256:{}",
-            self.hash
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        )
+        Self::format_digest(&self.hash)
+    }
+    pub fn format_digest(hash: &[u8; 32]) -> String {
+        use std::fmt::Write;
+        let mut digest = String::with_capacity(71);
+        digest.push_str("sha256:");
+        for byte in hash {
+            write!(digest, "{byte:02x}").unwrap();
+        }
+        digest
     }
     pub fn sri(&self) -> String {
         format!(

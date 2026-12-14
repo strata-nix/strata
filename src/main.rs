@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use strata::{Compression, PreparedSource, Registry, TransportSettings, publish_cache, runtime};
+use strata::{Compression, PreparedSource, Registry, TransportSettings, runtime};
 
 #[derive(Parser)]
 #[command(
@@ -681,12 +681,12 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
-    if let Commands::Cache {
-        command: CacheCommand::Publish { to, .. } | CacheCommand::Import { to, .. },
-    } = &cli.command
-    {
-        strata::validate_cache_destination(to)?;
-    }
+    let destination = match &cli.command {
+        Commands::Cache {
+            command: CacheCommand::Publish { to, .. } | CacheCommand::Import { to, .. },
+        } => Some(strata::CacheDestination::parse(to)?),
+        _ => None,
+    };
     let (settings, policy, plugin, compat) = match &cli.command {
         // Credential management resolves only the native credential path.
         Commands::Registry { .. } => (
@@ -754,15 +754,18 @@ fn main() -> Result<()> {
             println!("{published}?{query}");
         }
         Commands::Cache {
-            command: CacheCommand::Import { to, directory },
+            command: CacheCommand::Import { ref directory, .. },
         } => {
-            for reference in runtime()?.block_on(publish_cache(&to, &settings, &directory))? {
+            for reference in
+                runtime()?.block_on(destination.unwrap().import(&settings, directory))?
+            {
                 println!("{reference}");
             }
         }
         Commands::Cache {
-            command: CacheCommand::Publish { to, paths },
+            command: CacheCommand::Publish { ref to, ref paths },
         } => {
+            let destination = destination.unwrap();
             let references =
                 if plugin && (to.starts_with("oci://") || to.starts_with("oci+http://")) {
                     // Resolve mutable installables only once. Both the closure
@@ -778,7 +781,7 @@ fn main() -> Result<()> {
                         ensure!(output.status.success(), "cannot resolve native store paths");
                         Ok(output.stdout)
                     };
-                    let roots = String::from_utf8(path_info(&[], &paths)?)?
+                    let roots = String::from_utf8(path_info(&[], paths)?)?
                         .lines()
                         .map(str::to_owned)
                         .collect::<Vec<_>>();
@@ -793,7 +796,7 @@ fn main() -> Result<()> {
                             "nix-command",
                             "copy",
                             "--to",
-                            &to,
+                            to,
                             "--no-recursive",
                             "--stdin",
                         ])
@@ -803,10 +806,10 @@ fn main() -> Result<()> {
                     let status = copy.wait()?;
                     ensure!(status.success(), "native closure copy failed");
                     sent?;
-                    let registry = Registry::new(&to, &settings)?;
+                    let registry = destination.connect(&settings)?;
                     runtime()?.block_on(policy.read(registry.cache_references(closure)))?
                 } else {
-                    runtime()?.block_on(strata::publish_native_export(&to, &settings, &paths))?
+                    runtime()?.block_on(destination.publish_native_export(&settings, paths))?
                 };
             for reference in references {
                 println!("{reference}");

@@ -179,10 +179,23 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
     Ok((authority, reference))
 }
 
+/// A checked repository with credentials resolved only when publication starts.
+pub struct CacheDestination<'a>(RegistryTarget<'a>);
+
+impl<'a> CacheDestination<'a> {
+    pub fn parse(value: &'a str) -> Result<Self> {
+        RegistryTarget::cache(value).map(Self)
+    }
+
+    pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
+        Registry::connect(self.0.plaintext, self.0.reference, settings)
+    }
+}
+
 /// A package destination supplies the repository only. Check the original
 /// spelling because OCI parsers also synthesize a default "latest" tag.
 pub fn validate_cache_destination(value: &str) -> Result<()> {
-    RegistryTarget::cache(value).map(|_| ())
+    CacheDestination::parse(value).map(|_| ())
 }
 
 // Parse before consuming a native source, resolve current credentials only

@@ -746,7 +746,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
             if with_file_size {
                 text.push_str(&format!("FileSize: {}\n", original.encoded.size));
             }
-            narinfo_syntax::validate(&text).unwrap();
+            narinfo_syntax::import_fields(&text).unwrap();
             assert_eq!(
                 oci_transport::inspect_identity(
                     &mut streaming::decoded_reader(&mut input, compression).unwrap(),
@@ -772,7 +772,8 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 &text,
                 &proof.descriptor().unwrap(),
                 (compression != Compression::Zstd).then_some(&proof.encoded),
-            );
+            )
+            .unwrap();
             check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
             parse_nar_key(fields(&normalized).unwrap()["URL"]).unwrap();
             validate_cache_fields(&normalized, &proof).unwrap();
@@ -821,10 +822,10 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         ),
     ] {
         let original = format!("{text}{optional}");
-        narinfo_syntax::validate(&original).unwrap();
+        narinfo_syntax::import_fields(&original).unwrap();
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
-        let rewritten = rewritten_metadata(&original, &descriptor, None);
+        let rewritten = rewritten_metadata(&original, &descriptor, None).unwrap();
         check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
         parse_nar_key(fields(&rewritten).unwrap()["URL"]).unwrap();
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
@@ -1006,6 +1007,7 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
         (true, 7, "\r\n", None),
         (true, 7, "\n", Some(404)),
         (true, 7, "\n", Some(200)),
+        (true, 7, "\nProvenance: vendor: value\n", Some(200)),
     ] {
         let hash = "00000000000000000000000000000000";
         let path = format!("/nix/store/{hash}-fixture");

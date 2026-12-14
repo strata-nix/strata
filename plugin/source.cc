@@ -120,7 +120,11 @@ struct OCIInputScheme final : InputScheme {
                 *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root);
             auto cache = settings.getCache();
             auto mapping = cached ? cache->lookup(key) : std::nullopt;
-            if (!mapping || maybeGetStrAttr(*mapping, "hash") != narHash)
+            const std::string * mappedHash = nullptr;
+            if (mapping)
+                if (auto i = mapping->find("hash"); i != mapping->end())
+                    mappedHash = std::get_if<std::string>(&i->second);
+            if (!mappedHash || *mappedHash != narHash)
                 cache->upsert(key, {{"hash", narHash}});
             // A final input must preserve every shared lock attribute.
             // Keep the digest fingerprint computed above for the accessor.

@@ -2,7 +2,7 @@
 //! Signature trust and experimental feature availability remain native decisions.
 use anyhow::{Context, Result, bail, ensure};
 
-pub(crate) fn validate(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
+pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
     ensure!(
         text.ends_with('\n'),
         "native narinfo requires a final newline"
@@ -11,23 +11,20 @@ pub(crate) fn validate(text: &str) -> Result<std::collections::BTreeMap<&str, &s
         !text.contains(['\0', '\r']),
         "invalid native narinfo framing"
     );
-    let fields = crate::fields(text)?;
+    let fields = crate::fields_with_signatures(text, |_, signature| {
+        let (name, bytes) = signature
+            .split_once(':')
+            .context("invalid native signature")?;
+        ensure!(
+            !name.is_empty() && base64_size(bytes)? > 0,
+            "invalid native signature"
+        );
+        Ok(())
+    })?;
     if let Some(deriver) = fields.get("Deriver")
         && *deriver != "unknown-deriver"
     {
         crate::native_store_path_hash(deriver).context("invalid native Deriver")?;
-    }
-    // fields() deliberately omits signatures because native metadata permits several.
-    for line in text.lines() {
-        if let Some(signature) = line.strip_prefix("Sig: ") {
-            let (name, bytes) = signature
-                .split_once(':')
-                .context("invalid native signature")?;
-            ensure!(
-                !name.is_empty() && base64_size(bytes)? > 0,
-                "invalid native signature"
-            );
-        }
     }
     for field in ["NarSize", "FileSize"] {
         if let Some(size) = fields.get(field) {
@@ -37,11 +34,17 @@ pub(crate) fn validate(text: &str) -> Result<std::collections::BTreeMap<&str, &s
             );
         }
     }
-    if let Some(value) = fields.get("Provenance") {
-        provenance(&serde_json::from_str(value)?).context("invalid native Provenance")?;
-    }
     if let Some(ca) = fields.get("CA") {
         content_address(ca)?;
+    }
+    Ok(fields)
+}
+
+// Only checked directory import promises unconditional vendor syntax checks.
+pub(crate) fn import_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
+    let fields = receipt_fields(text)?;
+    if let Some(value) = fields.get("Provenance") {
+        provenance(&serde_json::from_str(value)?).context("invalid native Provenance")?;
     }
     Ok(fields)
 }
@@ -220,14 +223,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receipt_keeps_extension_values_opaque_and_uses_the_first_colon() {
+        let fields =
+            receipt_fields("Provenance: vendor: value\nSig: a:b25l\nSig: b:dHdv\n").unwrap();
+        assert_eq!(fields["Provenance"], "vendor: value");
+        assert!(!fields.contains_key("Sig"));
+        assert!(import_fields("Provenance: vendor: value\n").is_err());
+        assert!(receipt_fields("Extension:value: detail\n").is_err());
+    }
+
+    #[test]
     fn native_optional_metadata_syntax() {
         let path = "00000000000000000000000000000000-source.drv";
         let hash = "0".repeat(52);
         let text = format!(
             "Deriver: {path}\nSig: first:b25l\nSig: second:dHdv\nCA: fixed:r:sha256:{hash}\n"
         );
-        validate(&text).unwrap();
-        validate("Deriver: unknown-deriver\nCA: \n").unwrap();
+        import_fields(&text).unwrap();
+        import_fields("Deriver: unknown-deriver\nCA: \n").unwrap();
         for invalid in [
             "Provenance: {}\n",
             "Deriver: missing\n",
@@ -237,7 +250,7 @@ mod tests {
             "CA: fixed:r:sha256:missing\n",
             "Deriver: unknown-deriver",
         ] {
-            assert!(validate(invalid).is_err(), "{invalid}");
+            assert!(import_fields(invalid).is_err(), "{invalid}");
         }
     }
 

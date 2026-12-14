@@ -128,15 +128,13 @@ impl NarProof {
 
     // The caller supplies a newly opened or rewound compressed file.
     pub(crate) fn inspect_compressed(file: &mut File, compression: Compression) -> Result<Self> {
-        let mut raw = None;
-        let encoded = oci_transport::inspect_identity(&mut Reader(&mut *file), |input| {
-            raw = Some(reader_identity(&mut decoder(input, compression)?)?);
-            std::io::copy(input, &mut std::io::sink())?;
-            Ok(())
-        })?;
+        let mut writer = IdentityWriter::new(std::io::sink());
+        let mut encoded = crate::nar::Tee(Reader(file), &mut writer);
+        let raw = reader_identity(&mut decoder(&mut encoded, compression)?)?;
+        std::io::copy(&mut encoded, &mut std::io::sink())?;
         Ok(Self {
-            encoded,
-            raw: raw.expect("inspection completed"),
+            encoded: writer.finish().1,
+            raw,
             compression,
         })
     }
