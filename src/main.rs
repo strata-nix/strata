@@ -5,9 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use strata::{
-    Compression, PreparedSource, Registry, TransportSettings, file_identity, publish_cache, runtime,
-};
+use strata::{Compression, PreparedSource, Registry, TransportSettings, publish_cache, runtime};
 
 #[derive(Parser)]
 #[command(
@@ -267,29 +265,22 @@ fn file_cache_url(path: &Path) -> Result<url::Url> {
     url.query_pairs_mut().append_pair("compression", "zstd");
     Ok(url)
 }
-fn publish_nar(
-    reference: &str,
-    source: PreparedSource,
-    settings: &TransportSettings,
-) -> Result<String> {
-    runtime()?.block_on(Registry::new(reference, settings)?.publish_source(source))
-}
 fn publish_tree(
     reference: &str,
     path: &Path,
     compression: Compression,
     settings: &TransportSettings,
 ) -> Result<String> {
-    validate_source_destination(reference, settings)?;
-    publish_nar(reference, dump_tree(path, compression)?, settings)
+    let registry = source_destination(reference, settings)?;
+    runtime()?.block_on(registry.publish_source(dump_tree(path, compression)?))
 }
-fn validate_source_destination(reference: &str, settings: &TransportSettings) -> Result<()> {
+fn source_destination(reference: &str, settings: &TransportSettings) -> Result<Registry> {
     let registry = Registry::new(reference, settings)?;
     ensure!(
         registry.reference.tag().is_some() && registry.reference.digest().is_none(),
         "source publication requires a tag destination without a digest"
     );
-    Ok(())
+    Ok(registry)
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
     let output = Command::new("nix")
@@ -627,13 +618,10 @@ fn fetched_source(
     settings: &TransportSettings,
 ) -> Result<(std::fs::File, String)> {
     let (transport, expected) = source_reference(reference)?;
-    let (mut file, digest, verified) =
+    let (file, digest, verified) =
         runtime()?.block_on(policy.read(strata::source_get_with_identity(transport, settings)))?;
     if let Some(expected) = expected {
-        let actual = match verified {
-            Some(identity) => identity.sri(),
-            None => file_identity(&mut file)?.sri(),
-        };
+        let actual = verified.sri();
         ensure!(
             expected == actual,
             "source narHash does not match fetched native NAR"
@@ -745,7 +733,7 @@ fn main() -> Result<()> {
                     compression,
                 },
         } => {
-            validate_source_destination(&to, &settings)?;
+            let registry = source_destination(&to, &settings)?;
             // Let native Nix choose and lock the flake, including its directory.
             // Fetch that exact reference, not a second resolution of a
             // potentially mutable original reference.
@@ -768,7 +756,7 @@ fn main() -> Result<()> {
             );
             let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, &hash)?;
             let query = source_query(&hash, dir, verified_metadata)?;
-            let published = publish_nar(&to, source, &settings)?;
+            let published = runtime()?.block_on(registry.publish_source(source))?;
             println!("{published}?{query}");
         }
         Commands::Cache {

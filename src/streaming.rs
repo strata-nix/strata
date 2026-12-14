@@ -36,13 +36,14 @@ pub(crate) fn decode_source(
     expected_size: u64,
 ) -> Result<(File, FileIdentity)> {
     encoded.rewind()?;
-    decode_source_reader(encoded, compression, expected_size)
+    decode_source_reader(encoded, compression, expected_size, false)
 }
 
 pub(crate) fn decode_source_reader(
     encoded: &mut dyn Read,
     compression: Compression,
     expected_size: u64,
+    standalone: bool,
 ) -> Result<(File, FileIdentity)> {
     let mut raw = tempfile::tempfile()?;
     let mut decoder = decoder(encoded, compression)?;
@@ -51,7 +52,14 @@ pub(crate) fn decode_source_reader(
     let limit = expected_size
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("source narSize is too large"))?;
-    let identity = copy_identity(&mut Reader(decoder.by_ref().take(limit)), &mut raw)?;
+    let mut input = Reader(decoder.by_ref().take(limit));
+    let identity = if standalone {
+        let mut writer = IdentityWriter::new(&mut raw);
+        crate::nar::validate(&mut crate::nar::Tee(input, &mut writer))?;
+        writer.finish().1
+    } else {
+        copy_identity(&mut input, &mut raw)?
+    };
     ensure!(
         identity.size == expected_size,
         "decoded source NAR size mismatch"
@@ -176,6 +184,21 @@ impl NarProof {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn standalone_export_requires_one_complete_nar() {
+        let nar = crate::nar::regular_file();
+        for bytes in [nar.clone(), nar[..nar.len() - 1].to_vec(), nar.repeat(2)] {
+            let encoded = zstd::stream::encode_all(bytes.as_slice(), 3).unwrap();
+            let result = decode_source_reader(
+                &mut encoded.as_slice(),
+                Compression::Zstd,
+                bytes.len() as u64,
+                true,
+            );
+            assert_eq!(result.is_ok(), bytes == nar);
+        }
+    }
 
     #[test]
     fn compressed_source_spool_keeps_identity_and_starts_at_zero() {

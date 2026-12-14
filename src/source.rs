@@ -107,8 +107,8 @@ pub async fn source_get(reference: &str, settings: &TransportSettings) -> Result
 pub async fn source_get_with_identity(
     reference: &str,
     settings: &TransportSettings,
-) -> Result<(File, String, Option<FileIdentity>)> {
-    resolve(reference, settings).await?.fetch().await
+) -> Result<(File, String, FileIdentity)> {
+    resolve(reference, settings).await?.fetch(true).await
 }
 
 pub(super) struct ResolvedSource {
@@ -135,7 +135,7 @@ pub(super) async fn resolve(
 }
 
 impl ResolvedSource {
-    pub(super) async fn fetch(self) -> Result<(File, String, Option<FileIdentity>)> {
+    pub(super) async fn fetch(self, standalone: bool) -> Result<(File, String, FileIdentity)> {
         let Self {
             registry: r,
             manifest: m,
@@ -147,7 +147,26 @@ impl ResolvedSource {
         let compression = Compression::from_media_type(&m.layers[0].media_type)?;
         let policy = recovery::policy();
         let layer = &m.layers[0];
+        // Standalone exports validate framing while producing their spool.
+        // The plugin performs this parse with its own pinned libutil instead.
         let raw_layer = async {
+            if standalone {
+                let (reader, writer) = tokio::io::duplex(256 * 1024);
+                let mut reader = SourceReader::new(reader);
+                let checked = tokio::task::spawn_blocking(move || {
+                    let mut file = tempfile::tempfile()?;
+                    nar::validate(&mut nar::Tee(&mut reader, &mut file))?;
+                    file.rewind()?;
+                    Ok::<_, anyhow::Error>(file)
+                });
+                let pull =
+                    r.transport
+                        .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
+                            tokio::time::sleep(policy.delay(retry))
+                        });
+                let (size, checked) = tokio::join!(pull, checked);
+                return Ok((checked??, verified_identity(layer, size?)?));
+            }
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
             let size = r
                 .transport
@@ -164,7 +183,8 @@ impl ResolvedSource {
                 compression == Compression::None && config == serde_json::json!({"version":1}),
                 "unsupported legacy source config"
             );
-            return Ok((raw_layer.await?.0, id, None));
+            let (file, identity) = raw_layer.await?;
+            return Ok((file, id, identity));
         }
         ensure!(
             config.get("version").and_then(|v| v.as_u64()) == Some(2),
@@ -185,7 +205,12 @@ impl ResolvedSource {
             let (reader, writer) = tokio::io::duplex(256 * 1024);
             let mut reader = SourceReader::new(reader);
             let decoded = tokio::task::spawn_blocking(move || {
-                crate::streaming::decode_source_reader(&mut reader, compression, expected_size)
+                crate::streaming::decode_source_reader(
+                    &mut reader,
+                    compression,
+                    expected_size,
+                    standalone,
+                )
             });
             let staged =
                 r.transport
@@ -201,7 +226,7 @@ impl ResolvedSource {
                 && expected_size == identity.size,
             "decoded source NAR identity mismatch"
         );
-        Ok((raw, id, Some(identity)))
+        Ok((raw, id, identity))
     }
 }
 
@@ -262,7 +287,12 @@ mod tests {
                     let (reader, mut writer) = tokio::io::duplex(17);
                     let mut reader = SourceReader::new(reader);
                     let decoded = tokio::task::spawn_blocking(move || {
-                        crate::streaming::decode_source_reader(&mut reader, compression, 512 * 1024)
+                        crate::streaming::decode_source_reader(
+                            &mut reader,
+                            compression,
+                            512 * 1024,
+                            false,
+                        )
                     });
                     let produce = async {
                         writer.write_all(bytes).await.unwrap();
@@ -295,7 +325,7 @@ fn source_layer_resumes_in_one_decoder_with_one_budget() {
         thread,
     };
     for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
-        let raw = b"verified source fixture";
+        let raw = nar::regular_file();
         let mut source = PreparedSource::from_reader(&mut raw.as_slice(), compression).unwrap();
         let mut bytes = Vec::new();
         source.file.read_to_end(&mut bytes).unwrap();

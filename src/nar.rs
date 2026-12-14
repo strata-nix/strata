@@ -103,6 +103,17 @@ impl Archive<'_> {
     }
 }
 
+/// Copy exactly the bytes consumed by a streaming reader, including read-ahead.
+pub(crate) struct Tee<R, W>(pub R, pub W);
+
+impl<R: Read, W: io::Write> Read for Tee<R, W> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(bytes)?;
+        self.1.write_all(&bytes[..n])?;
+        Ok(n)
+    }
+}
+
 pub(crate) fn validate(reader: &mut dyn Read) -> Result<()> {
     let mut archive = Archive(BufReader::new(reader));
     archive.expect(b"nix-archive-1")?;
