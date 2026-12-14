@@ -240,22 +240,30 @@ fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
     ensure!(nar_key(&d) == key, "noncanonical NAR key");
     Ok(d)
 }
-const MAX_PENDING_UPLOADS: usize = 1024;
-static UPLOADED_NARS: OnceLock<Mutex<BTreeMap<(String, String), NarProof>>> = OnceLock::new();
-fn uploaded_nars() -> &'static Mutex<BTreeMap<(String, String), NarProof>> {
-    UPLOADED_NARS.get_or_init(Mutex::default)
+// One native store owns proofs for the duration of its copy. A proof
+// authenticates content, never continued availability or registry access.
+#[derive(Default)]
+pub(super) struct UploadProofs(Mutex<BTreeMap<(String, String), NarProof>>);
+
+impl UploadProofs {
+    fn remember(&self, repository: &str, proof: NarProof) -> Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
+            .insert((repository.into(), proof.encoded.digest()), proof);
+        Ok(())
+    }
+
+    fn lookup(&self, repository: &str, digest: &str) -> Result<Option<NarProof>> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
+            .get(&(repository.into(), digest.into()))
+            .cloned())
+    }
 }
-fn upload_identity(r: &Registry, digest: &str) -> (String, String) {
-    (
-        format!(
-            "{}://{}/{}",
-            r.protocol,
-            r.reference.registry(),
-            r.reference.repository()
-        ),
-        digest.to_owned(),
-    )
-}
+
 pub async fn cache_put(
     repository: &str,
     settings: &TransportSettings,
@@ -271,6 +279,7 @@ pub(crate) async fn cache_put_bytes(
     settings: &TransportSettings,
     key: &str,
     bytes: Vec<u8>,
+    uploads: Option<&UploadProofs>,
 ) -> Result<()> {
     ensure_metadata_length(bytes.len() as u64)?;
     if let Some(kind) = cache_objects::kind(key) {
@@ -281,7 +290,14 @@ pub(crate) async fn cache_put_bytes(
         .strip_suffix(".narinfo")
         .context("unsupported native cache write key")?;
     store_hash(hash)?;
-    put_narinfo_text(repository, settings, hash, String::from_utf8(bytes)?).await
+    put_narinfo_text(
+        repository,
+        settings,
+        hash,
+        String::from_utf8(bytes)?,
+        uploads,
+    )
+    .await
 }
 
 pub(crate) async fn cache_put_with_identity(
@@ -302,7 +318,7 @@ pub(crate) async fn cache_put_with_identity(
         return cache_objects::put(repository, settings, key, kind, file, encoded).await;
     }
     if key.starts_with("nar/") {
-        return put_nar(repository, settings, key, file, encoded, false).await;
+        return put_nar(repository, settings, key, file, encoded, None).await;
     }
     let hash = key
         .strip_suffix(".narinfo")
@@ -310,7 +326,7 @@ pub(crate) async fn cache_put_with_identity(
     store_hash(hash)?;
     file.seek(SeekFrom::Start(0))?;
     let text = read_metadata(file)?;
-    put_narinfo_text(repository, settings, hash, text).await
+    put_narinfo_text(repository, settings, hash, text, None).await
 }
 
 pub(super) async fn put_nar(
@@ -319,7 +335,7 @@ pub(super) async fn put_nar(
     key: &str,
     mut file: File,
     encoded: Option<FileIdentity>,
-    native_upload: bool,
+    uploads: Option<&UploadProofs>,
 ) -> Result<()> {
     let expected = native_nar_descriptor(key)?;
     ensure!(
@@ -340,20 +356,14 @@ pub(super) async fn put_nar(
     );
     let descriptor = proof.descriptor()?;
     interrupt::check()?;
-    if native_upload {
+    if let Some(uploads) = uploads {
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
+        uploads.remember(repository, proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
-    let mut pending = uploaded_nars()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
-    if pending.len() >= MAX_PENDING_UPLOADS {
-        pending.pop_first();
-    }
-    pending.insert(upload_identity(&r, &proof.encoded.digest()), proof);
     Ok(())
 }
 
@@ -430,8 +440,10 @@ async fn put_narinfo_text(
     settings: &TransportSettings,
     hash: &str,
     text: String,
+    uploads: Option<&UploadProofs>,
 ) -> Result<()> {
     let f = fields(&text)?;
+    check_narinfo_path(&f, hash)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(
         compression == Compression::Zstd,
@@ -447,10 +459,10 @@ async fn put_narinfo_text(
         n.size = size.parse()?;
         ensure!(n.size >= 0, "invalid FileSize");
     }
-    let known = uploaded_nars()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?
-        .remove(&upload_identity(&r, &n.digest));
+    let known = uploads
+        .map(|p| p.lookup(repository, &n.digest))
+        .transpose()?
+        .flatten();
     let proof = if let Some(proof) = known {
         ensure!(
             r.transport.blob_exists(&r.reference, &n.digest).await?,
@@ -458,7 +470,11 @@ async fn put_narinfo_text(
         );
         proof
     } else {
-        inspect_remote_proof(&r, &n, compression).await?
+        let proof = inspect_remote_proof(&r, &n, compression).await?;
+        if let Some(uploads) = uploads {
+            uploads.remember(repository, proof.clone())?;
+        }
+        proof
     };
     validate_cache_fields_map(&f, &proof)?;
     let descriptor = proof.descriptor()?;
@@ -468,7 +484,7 @@ async fn put_narinfo_text(
     );
     let rewritten = rewritten_metadata(&text, &descriptor);
     ensure_metadata_length(rewritten.len() as u64)?;
-    check_narinfo(&fields(&rewritten)?, hash)?;
+    ensure!(proof.raw.size > 0, "invalid native NarSize");
     r.reference = Reference::with_tag(
         r.reference.registry().to_owned(),
         r.reference.repository().to_owned(),
@@ -923,6 +939,33 @@ fn normalize_import(input: File, expected: NarProof) -> Result<(File, NarProof)>
 #[cfg(test)]
 mod tempfile_followup_tests {
     use super::*;
+
+    #[test]
+    fn upload_proofs_are_reusable_and_local_to_the_repository_and_store() {
+        let uploads = UploadProofs::default();
+        let raw = oci_transport::reader_identity(&mut b"nar".as_slice()).unwrap();
+        let digest = raw.digest();
+        let proof = NarProof {
+            encoded: raw.clone(),
+            raw,
+            compression: Compression::None,
+        };
+        uploads.remember("one", proof.clone()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                uploads.lookup("one", &digest).unwrap().as_ref(),
+                Some(&proof)
+            );
+        }
+        assert!(uploads.lookup("two", &digest).unwrap().is_none());
+        assert!(uploads.lookup("one", "other").unwrap().is_none());
+        assert!(
+            UploadProofs::default()
+                .lookup("one", &digest)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn signature_only_requires_exact_fields_and_retains_existing_signatures() {

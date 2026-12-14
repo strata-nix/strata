@@ -43,7 +43,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::fd::IntoRawFd,
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 mod cache;
@@ -375,6 +375,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
 /// Owns the OCI read client and its I/O runtime for one native store.
 #[derive(Default)]
 pub struct CacheReadSession {
+    uploads: cache::UploadProofs,
     helpers: CredentialHelpers,
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,

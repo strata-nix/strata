@@ -327,6 +327,7 @@ pub unsafe extern "C" fn strata_cache_put(
                     &unsafe { transport_settings(settings)? },
                     key,
                     bytes,
+                    None,
                 )),
             );
         }

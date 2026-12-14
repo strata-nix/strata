@@ -361,7 +361,7 @@ unsafe fn cache_put_nar(
                 text(key)?,
                 file,
                 None,
-                true,
+                Some(&session.uploads),
             )),
         )
     })
@@ -411,6 +411,7 @@ fn cache_put(
                         &settings.owned(session)?,
                         key,
                         bytes,
+                        Some(&session.uploads),
                     )),
             );
         }
@@ -430,7 +431,7 @@ fn cache_put(
                     key,
                     bytes,
                     Some(encoded),
-                    true,
+                    Some(&session.uploads),
                 )),
             );
         }
