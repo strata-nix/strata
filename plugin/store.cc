@@ -1,4 +1,5 @@
 #include "internal.hh"
+#include <sys/stat.h>
 
 namespace {
 // C++ exceptions must never cross the Rust callback boundary.
@@ -170,9 +171,19 @@ struct OCIStore final : virtual BinaryCacheStore {
         NativeTransportSettings transport;
         NativeInterrupt probe;
         checkInterrupt();
-        auto result = strata::cache_put(*readSession, probe,
-            bridgeBytes(config->repositoryURL),
-            transport.value, bridgeBytes(path), upload, sizeHint);
+        // Both SDKs pass a fresh FdSource over their anonymous compressed
+        // spool after deciding to upload (absent or repair). Reuse only the
+        // backing file. Rust verifies both identities from its actual bytes.
+        auto file = dynamic_cast<FdSource *>(&source);
+        struct stat st{};
+        bool spool = path.starts_with("nar/") && file && typeid(source) == typeid(FdSource)
+            && file->isSeekable && file->read == 0 && fstat(file->fd, &st) == 0
+            && S_ISREG(st.st_mode) && st.st_nlink == 0 && lseek(file->fd, 0, SEEK_CUR) == 0;
+        auto result = spool
+            ? strata::cache_put_nar(*readSession, probe, bridgeBytes(config->repositoryURL),
+                transport.value, bridgeBytes(path), file->fd, sizeHint)
+            : strata::cache_put(*readSession, probe, bridgeBytes(config->repositoryURL),
+                transport.value, bridgeBytes(path), upload, sizeHint);
         if (upload.error)
             std::rethrow_exception(upload.error);
         checkInterrupt();

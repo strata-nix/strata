@@ -307,32 +307,7 @@ pub(crate) async fn cache_put_with_identity(
         return cache_objects::put(repository, settings, key, kind, file, encoded).await;
     }
     if key.starts_with("nar/") {
-        let expected = native_nar_descriptor(key)?;
-        ensure!(
-            Compression::from_media_type(&expected.media_type)? == Compression::Zstd,
-            "package OCI writes require zstd; use native nix copy to transcode the input cache"
-        );
-        let r = Registry::open(repository, settings, None).await?;
-        r.transport
-            .auth(&r.reference, &r.auth, RegistryOperation::Push)
-            .await?;
-        let proof = match encoded {
-            Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
-            None => NarProof::inspect(&mut file, Compression::Zstd)?,
-        };
-        ensure!(
-            proof.encoded.digest() == expected.digest,
-            "native NAR key does not match encoded bytes"
-        );
-        r.upload_blob(file, &proof.descriptor()?).await?;
-        let mut pending = uploaded_nars()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
-        if pending.len() >= MAX_PENDING_UPLOADS {
-            pending.pop_first();
-        }
-        pending.insert(upload_identity(&r, &proof.encoded.digest()), proof);
-        return Ok(());
+        return put_nar(repository, settings, key, file, encoded, false).await;
     }
     let hash = key
         .strip_suffix(".narinfo")
@@ -341,6 +316,50 @@ pub(crate) async fn cache_put_with_identity(
     file.seek(SeekFrom::Start(0))?;
     let text = read_metadata(file)?;
     put_narinfo_text(repository, settings, hash, text).await
+}
+
+pub(super) async fn put_nar(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+    mut file: File,
+    encoded: Option<FileIdentity>,
+    native_upload: bool,
+) -> Result<()> {
+    let expected = native_nar_descriptor(key)?;
+    ensure!(
+        Compression::from_media_type(&expected.media_type)? == Compression::Zstd,
+        "package OCI writes require zstd; use native nix copy to transcode the input cache"
+    );
+    let r = Registry::open(repository, settings, None).await?;
+    r.transport
+        .auth(&r.reference, &r.auth, RegistryOperation::Push)
+        .await?;
+    let proof = match encoded {
+        Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
+        None => NarProof::inspect(&mut file, Compression::Zstd)?,
+    };
+    ensure!(
+        proof.encoded.digest() == expected.digest,
+        "native NAR key does not match encoded bytes"
+    );
+    let descriptor = proof.descriptor()?;
+    interrupt::check()?;
+    if native_upload {
+        r.transport
+            .push_blob_file(&r.reference, file, &descriptor)
+            .await?;
+    } else {
+        r.upload_blob(file, &descriptor).await?;
+    }
+    let mut pending = uploaded_nars()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("upload state unavailable"))?;
+    if pending.len() >= MAX_PENDING_UPLOADS {
+        pending.pop_first();
+    }
+    pending.insert(upload_identity(&r, &proof.encoded.digest()), proof);
+    Ok(())
 }
 
 async fn put_narinfo_text(

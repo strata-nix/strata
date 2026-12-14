@@ -131,8 +131,23 @@ pub(crate) struct NarProof {
 }
 impl NarProof {
     pub(crate) fn inspect(file: &mut File, compression: Compression) -> Result<Self> {
-        let encoded = identity(file)?;
-        Self::inspect_with_encoded(file, compression, encoded)
+        if compression == Compression::None {
+            let encoded = identity(file)?;
+            return Self::inspect_with_encoded(file, compression, encoded);
+        }
+        file.rewind()?;
+        let mut raw = None;
+        let encoded = oci_transport::inspect_identity(&mut Reader(&mut *file), |input| {
+            raw = Some(reader_identity(&mut decoder(input, compression)?)?);
+            std::io::copy(input, &mut std::io::sink())?;
+            Ok(())
+        })?;
+        file.rewind()?;
+        Ok(Self {
+            encoded,
+            raw: raw.expect("inspection completed"),
+            compression,
+        })
     }
 
     pub(crate) fn inspect_with_encoded(

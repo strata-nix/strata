@@ -94,6 +94,15 @@ pub(crate) mod ffi {
             key: &[u8],
             sink: Pin<&mut Output>,
         ) -> Status;
+        unsafe fn cache_put_nar(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            repository: &[u8],
+            settings: &Settings<'_>,
+            key: &[u8],
+            fd: i32,
+            size: u64,
+        ) -> Status;
         fn cache_put(
             session: &CacheReadSession,
             probe: &Interrupt,
@@ -320,6 +329,38 @@ fn cache_get(
             )),
         )?;
         native::transfer(file, |data| sink.as_mut().write(data))
+    })
+}
+
+// SAFETY: Nix owns this rewound anonymous spool throughout the synchronous
+// call. Duplicate the descriptor before polling any asynchronous operation.
+unsafe fn cache_put_nar(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    repository: &[u8],
+    settings: &Settings<'_>,
+    key: &[u8],
+    fd: i32,
+    size: u64,
+) -> Status {
+    call(|| {
+        use std::os::fd::BorrowedFd;
+        let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+        ensure!(
+            file.metadata()?.len() == size,
+            "native NAR spool size mismatch"
+        );
+        session.run_sync(
+            Some(probe),
+            session.recovery.options.scope(crate::cache::put_nar(
+                text(repository)?,
+                &settings.owned(session)?,
+                text(key)?,
+                file,
+                None,
+                true,
+            )),
+        )
     })
 }
 

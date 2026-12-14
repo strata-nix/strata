@@ -208,7 +208,7 @@ impl Transport {
     pub async fn upload_blob(
         &self,
         reference: &Reference,
-        mut file: File,
+        file: File,
         descriptor: &OciDescriptor,
     ) -> Result<()> {
         if self
@@ -218,6 +218,16 @@ impl Transport {
         {
             return Ok(());
         }
+        self.push_blob_file(reference, file, descriptor).await
+    }
+
+    /// The caller already decided to upload, including explicit repair.
+    pub async fn push_blob_file(
+        &self,
+        reference: &Reference,
+        mut file: File,
+        descriptor: &OciDescriptor,
+    ) -> Result<()> {
         file.seek(SeekFrom::Start(0))?;
         let stream = ReaderStream::new(tokio::fs::File::from_std(file))
             .map_err(oci_client::errors::OciDistributionError::IoError);
