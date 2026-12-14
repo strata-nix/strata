@@ -103,6 +103,7 @@ pub(crate) mod ffi {
             fd: i32,
             size: u64,
         ) -> Status;
+        #[allow(clippy::too_many_arguments)]
         fn cache_put(
             session: &CacheReadSession,
             probe: &Interrupt,
@@ -418,6 +419,21 @@ fn cache_put(
             size_hint,
             false,
         )?;
+        // The SDK already chose to upload even if it supplied a stream
+        // rather than a seekable spool. Keep that decision on both paths.
+        if key.starts_with("nar/") {
+            return session.run_sync(
+                Some(probe),
+                session.recovery.options.scope(crate::cache::put_nar(
+                    repository,
+                    &settings.owned(session)?,
+                    key,
+                    bytes,
+                    Some(encoded),
+                    true,
+                )),
+            );
+        }
         session.run_sync(
             Some(probe),
             session
