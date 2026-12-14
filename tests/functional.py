@@ -342,6 +342,18 @@ try:
         assert rejected.returncode == (1 if os.environ["STRATA_VARIANT"] == "determinate" else 102), rejected.stderr
         assert wrong in rejected.stderr and ordinary_hash in rejected.stderr, rejected.stderr
         source_fetch_matches(ordinary_ref, ordinary)
+        # A final tag must retain its URL even on the first native import.
+        cold = root / "final-tag"
+        cold.mkdir()
+        (cold / "message").write_text("distinct final input")
+        final_tag = source_repo + ":final-tag"
+        run("strata", "source", "publish", "--to", final_tag, str(cold))
+        final_hash = run("nix", "hash", "path", "--sri", str(cold))
+        locked = mutable.replace(tag, final_tag).replace("; }", '; narHash = "' + final_hash + '"; }')
+        offset = (root / "registry.log").stat().st_size
+        assert run("nix", "eval", "--impure", "--raw", "--expr", locked) == final_hash
+        assert b"/blobs/" in (root / "registry.log").read_bytes()[offset:]
+        assert run("nix", "eval", "--impure", "--raw", "--expr", locked) == final_hash
         # Distinct roots force native admission on both sides of the buffer threshold.
         for limit, codec in [(65536, "none"), (1, "zstd")]:
             tree = root / ("admission-" + codec)
@@ -753,6 +765,20 @@ try:
         after_sign, signed_info = metadata_config(sign_ref)
         assert before_sign["layers"] == after_sign["layers"]
         assert b"Sig: metadata-sign:" in signed_info and set(original_info.splitlines()) <= set(signed_info.splitlines())
+        # A second client signs while this process's disk cache still has
+        # the previous metadata. A stale update must leave that signature intact.
+        newer = root / "newer-key"
+        run("nix-store", "--generate-binary-cache-key", "newer", str(newer), str(root / "newer-public"))
+        run("nix", "store", "sign", "--store", sign_repo, "--key-file", str(newer), output,
+            env=os.environ | {"XDG_CACHE_HOME": str(root / "newer-cache")})
+        _, current = metadata_config(sign_ref)
+        assert b"Sig: newer:" in current
+        stale = root / "stale-key"
+        run("nix-store", "--generate-binary-cache-key", "stale", str(stale), str(root / "stale-public"))
+        rejected = subprocess.run(["nix", "store", "sign", "--store", sign_repo, "--key-file", str(stale), output],
+                                  capture_output=True, text=True)
+        assert rejected.returncode and "signing conflict" in rejected.stderr, rejected.stderr
+        assert metadata_config(sign_ref)[1] == current
         # Ordinary directory names may contain URL-reserved characters. Export
         # through the companion CLI, then admit the entire signed closure into
         # a fresh native store from the resulting OCI repository.

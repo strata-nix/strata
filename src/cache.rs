@@ -398,12 +398,9 @@ pub(super) async fn update_signatures(
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, manifest, data) = match narinfo_manifest(repository, settings, hash, None).await {
-        Err(error) if is_missing(&error) => {
-            return put_narinfo_text(repository, settings, hash, text).await;
-        }
-        result => result?,
-    };
+    let (r, manifest, data) = narinfo_manifest(repository, settings, hash, None)
+        .await
+        .context("cannot read current signing target")?;
     let previous = checked_narinfo(&r, &manifest, data, hash).await?;
     let layer = manifest
         .layers
@@ -418,7 +415,7 @@ pub(super) async fn update_signatures(
         || (named.size >= 0 && named.size != layer.size)
         || !signature_only(&previous, &rewritten)?
     {
-        return put_narinfo_text(repository, settings, hash, text).await;
+        bail!("signing conflict: current narinfo fields or signatures differ");
     }
     ensure_metadata_length(rewritten.len() as u64)?;
     r.transport
@@ -929,6 +926,8 @@ mod tempfile_followup_tests {
         let original = "StorePath: /nix/store/example\nURL: nar/a\nNarHash: raw\nNarSize: 12\nFileHash: encoded\nFileSize: 8\nCompression: zstd\nReferences: ref\nExtension: value\nSig: original\n";
         let signed = format!("{original}Sig: new\n");
         assert!(signature_only(original, &signed).unwrap());
+        assert!(!signature_only(&format!("{original}Sig: concurrent\n"), &signed).unwrap());
+        assert!(!signature_only(&format!("{original}Provenance: vendor\n"), &signed).unwrap());
         for field in original.lines() {
             assert!(
                 !signature_only(original, &signed.replace(field, &format!("{field}changed")))

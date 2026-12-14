@@ -105,14 +105,14 @@ struct OCIInputScheme final : InputScheme {
         auto cacheKey = [](const std::string & ref) {
             return Cache::Key{"strata-oci-source-v2", {{"url", ref}}};
         };
-        auto finish = [&](const StorePath & path, bool alreadyRooted = false) {
-            if (!alreadyRooted)
-                store.addTempRoot(path);
+        // lookupStorePath and addToStoreFromDump both root their results.
+        const auto expected = original.getNarHash();
+        auto finish = [&](const StorePath & path) {
             auto accessor = store.requireStoreObjectAccessor(path);
             auto hash = store.queryPathInfo(path)->narHash;
             auto narHash = hash.to_string(HashFormat::SRI, true);
             input.attrs["narHash"] = narHash;
-            if (auto expected = original.getNarHash(); expected && *expected != hash)
+            if (expected && *expected != hash)
                 Input::checkLocks(original, input);
             input.cachedFingerprint.reset();
             accessor->fingerprint = input.getFingerprint(store);
@@ -120,11 +120,15 @@ struct OCIInputScheme final : InputScheme {
                 makeSourcePathToHashCacheKey(
                     *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
                 {{"hash", narHash}});
+            // A final input must preserve every shared lock attribute.
+            // Keep the digest fingerprint computed above for the accessor.
+            if (original.isFinal())
+                input.attrs["url"] = getStrAttr(original.attrs, "url");
             return std::make_pair(accessor, input);
         };
         if (pinned(reference))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath, true);
+                return finish(cached->storePath);
 
         // Take ownership of the transport's fully verified, private NAR spool.
         // Native Nix owns decoding, content addressing and the store object lifetime.
@@ -163,7 +167,7 @@ struct OCIInputScheme final : InputScheme {
         // a miss the same verified manifest drives the body transfer.
         if (reference != getStrAttr(original.attrs, "url"))
             if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
-                return finish(cached->storePath, true);
+                return finish(cached->storePath);
         int32_t rawFd = -1;
         auto status = strata::fetch_source(**session, probe, std::move(result.source), rawFd);
         AutoCloseFD fd(rawFd);
@@ -196,7 +200,9 @@ struct OCIInputScheme final : InputScheme {
         FdSource source(fd.get());
         auto storePath = store.addToStoreFromDump(source, "source");
         auto output = finish(storePath);
-        settings.getCache()->upsert(cacheKey(reference), store, output.second.attrs, storePath);
+        auto attrs = output.second.attrs;
+        attrs["url"] = reference;
+        settings.getCache()->upsert(cacheKey(reference), store, std::move(attrs), storePath);
         return output;
     }
 };
