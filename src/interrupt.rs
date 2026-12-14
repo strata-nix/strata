@@ -115,7 +115,7 @@ mod tests {
         let result = crate::bridge::source_result(&session, None, reference.as_bytes(), &settings);
         drop(session);
         server.join().unwrap();
-        assert_eq!((result.status.code, result.fd), (-1, -1));
+        assert_eq!(result.status.code, -1);
         assert!(result.digest.is_empty());
         let message = result.status.message;
         assert!(message.contains("interrupted"), "{message}");

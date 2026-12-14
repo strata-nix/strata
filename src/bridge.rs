@@ -35,7 +35,7 @@ pub(crate) mod ffi {
 
     struct SourceResult {
         status: Status,
-        fd: i32,
+        source: Box<SourceSlot>,
         digest: String,
     }
 
@@ -66,12 +66,19 @@ pub(crate) mod ffi {
         fn configure_helpers(self: &mut CacheReadSession, mappings: &[u8]) -> Result<()>;
         fn interrupt(session: &CacheReadSession);
         fn disabled(session: &CacheReadSession, cause: &mut String) -> bool;
-        fn fetch_source(
+        type SourceSlot;
+        fn resolve_source(
             session: &CacheReadSession,
             probe: &Interrupt,
             reference: &[u8],
             settings: &Settings<'_>,
         ) -> SourceResult;
+        fn fetch_source(
+            session: &CacheReadSession,
+            probe: &Interrupt,
+            source: Box<SourceSlot>,
+            fd: &mut i32,
+        ) -> Status;
         fn cache_has(
             session: &CacheReadSession,
             probe: &Interrupt,
@@ -200,7 +207,9 @@ fn disabled(session: &CacheReadSession, cause: &mut String) -> bool {
     }
 }
 
-fn fetch_source(
+pub(crate) struct SourceSlot(Option<crate::source::ResolvedSource>);
+
+fn resolve_source(
     session: &CacheReadSession,
     probe: &Interrupt,
     reference: &[u8],
@@ -215,21 +224,39 @@ pub(super) fn source_result(
     reference: &[u8],
     settings: &Settings<'_>,
 ) -> SourceResult {
-    let mut fd = -1;
+    let mut source = Box::new(SourceSlot(None));
     let mut digest = String::new();
     let status = call(|| {
         let settings = settings.owned(session)?;
-        let (file, id) = session.run_sync(
+        let resolved = session.run_sync(
             probe,
             session
                 .recovery
-                .run(crate::source_get(text(reference)?, &settings)),
+                .run(crate::source::resolve(text(reference)?, &settings)),
         )?;
-        digest = id;
-        fd = file.into_raw_fd();
+        digest = resolved.digest.clone();
+        source.0 = Some(resolved);
         Ok(())
     });
-    SourceResult { status, fd, digest }
+    SourceResult {
+        status,
+        source,
+        digest,
+    }
+}
+
+fn fetch_source(
+    session: &CacheReadSession,
+    probe: &Interrupt,
+    source: Box<SourceSlot>,
+    fd: &mut i32,
+) -> Status {
+    call(|| {
+        let source = source.0.context("missing resolved source")?;
+        let (file, _, _) = session.run_sync(Some(probe), session.recovery.run(source.fetch()))?;
+        *fd = file.into_raw_fd();
+        Ok(())
+    })
 }
 
 fn cache_has(

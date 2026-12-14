@@ -108,70 +108,101 @@ pub async fn source_get_with_identity(
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<(File, String, Option<FileIdentity>)> {
+    resolve(reference, settings).await?.fetch().await
+}
+
+pub(super) struct ResolvedSource {
+    registry: Registry,
+    manifest: OciImageManifest,
+    pub(super) digest: String,
+    data: Option<String>,
+}
+
+pub(super) async fn resolve(
+    reference: &str,
+    settings: &TransportSettings,
+) -> Result<ResolvedSource> {
     let r = Registry::new(reference, settings)?;
     let (m, id, data) = r
         .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
         .await?;
-    let config: serde_json::Value =
-        serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
-    let compression = Compression::from_media_type(&m.layers[0].media_type)?;
-    let policy = recovery::policy();
-    let layer = &m.layers[0];
-    let raw_layer = async {
-        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-        let size = r
-            .transport
-            .pull_verified(&r.reference, layer, &mut file, policy.policy(), |retry| {
-                tokio::time::sleep(policy.delay(retry))
-            })
-            .await?;
-        let mut file = file.into_std().await;
-        file.rewind()?;
-        Ok::<_, anyhow::Error>((file, verified_identity(layer, size)?))
-    };
-    if m.config.media_type == SOURCE_CONFIG {
-        ensure!(
-            compression == Compression::None && config == serde_json::json!({"version":1}),
-            "unsupported legacy source config"
-        );
-        return Ok((raw_layer.await?.0, id, None));
-    }
-    ensure!(
-        config.get("version").and_then(|v| v.as_u64()) == Some(2),
-        "unsupported source config version"
-    );
-    let expected_size = config
-        .get("narSize")
-        .and_then(|v| v.as_u64())
-        .context("missing source narSize")?;
-    ensure!(expected_size < u64::MAX, "source narSize is too large");
-    ensure!(
-        config.get("narHash").and_then(|v| v.as_str()).is_some(),
-        "missing source narHash"
-    );
-    let (raw, identity) = if compression == Compression::None {
-        raw_layer.await?
-    } else {
-        let (reader, writer) = tokio::io::duplex(256 * 1024);
-        let mut reader = SourceReader::new(reader);
-        let decoded = tokio::task::spawn_blocking(move || {
-            crate::streaming::decode_source_reader(&mut reader, compression, expected_size)
-        });
-        let staged =
-            r.transport
-                .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
+    Ok(ResolvedSource {
+        registry: r,
+        manifest: m,
+        digest: id,
+        data,
+    })
+}
+
+impl ResolvedSource {
+    pub(super) async fn fetch(self) -> Result<(File, String, Option<FileIdentity>)> {
+        let Self {
+            registry: r,
+            manifest: m,
+            digest: id,
+            data,
+        } = self;
+        let config: serde_json::Value =
+            serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
+        let compression = Compression::from_media_type(&m.layers[0].media_type)?;
+        let policy = recovery::policy();
+        let layer = &m.layers[0];
+        let raw_layer = async {
+            let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+            let size = r
+                .transport
+                .pull_verified(&r.reference, layer, &mut file, policy.policy(), |retry| {
                     tokio::time::sleep(policy.delay(retry))
-                });
-        let (staged, decoded) = tokio::join!(staged, decoded);
-        staged?;
-        decoded.context("source decoder worker failed")??
-    };
-    ensure!(
-        config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
-            && expected_size == identity.size,
-        "decoded source NAR identity mismatch"
-    );
-    Ok((raw, id, Some(identity)))
+                })
+                .await?;
+            let mut file = file.into_std().await;
+            file.rewind()?;
+            Ok::<_, anyhow::Error>((file, verified_identity(layer, size)?))
+        };
+        if m.config.media_type == SOURCE_CONFIG {
+            ensure!(
+                compression == Compression::None && config == serde_json::json!({"version":1}),
+                "unsupported legacy source config"
+            );
+            return Ok((raw_layer.await?.0, id, None));
+        }
+        ensure!(
+            config.get("version").and_then(|v| v.as_u64()) == Some(2),
+            "unsupported source config version"
+        );
+        let expected_size = config
+            .get("narSize")
+            .and_then(|v| v.as_u64())
+            .context("missing source narSize")?;
+        ensure!(expected_size < u64::MAX, "source narSize is too large");
+        ensure!(
+            config.get("narHash").and_then(|v| v.as_str()).is_some(),
+            "missing source narHash"
+        );
+        let (raw, identity) = if compression == Compression::None {
+            raw_layer.await?
+        } else {
+            let (reader, writer) = tokio::io::duplex(256 * 1024);
+            let mut reader = SourceReader::new(reader);
+            let decoded = tokio::task::spawn_blocking(move || {
+                crate::streaming::decode_source_reader(&mut reader, compression, expected_size)
+            });
+            let staged =
+                r.transport
+                    .stage_blob(&r.reference, layer, writer, policy.policy(), |retry| {
+                        tokio::time::sleep(policy.delay(retry))
+                    });
+            let (staged, decoded) = tokio::join!(staged, decoded);
+            staged?;
+            decoded.context("source decoder worker failed")??
+        };
+        ensure!(
+            config.get("narHash").and_then(|v| v.as_str()) == Some(identity.sri().as_str())
+                && expected_size == identity.size,
+            "decoded source NAR identity mismatch"
+        );
+        Ok((raw, id, Some(identity)))
+    }
 }
 
 #[cfg(test)]

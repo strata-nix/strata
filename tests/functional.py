@@ -326,6 +326,21 @@ try:
         assert source_layer["raw_nar_hash"] == ordinary_hash
         expression = "(builtins.fetchTree { type = \"oci\"; url = " + json.dumps(uncompressed_ref) + "; }).narHash"
         assert run("nix", "eval", "--raw", "--expr", expression) == ordinary_hash
+        # The tag must resolve on each evaluation, but the verified digest
+        # already has a rooted native object from the pinned fetch above.
+        tag = source_repo + ":ordinary-none"
+        mutable = expression.replace(uncompressed_ref, tag)
+        offset = (root / "registry.log").stat().st_size
+        assert run("nix", "eval", "--impure", "--raw", "--expr", mutable) == ordinary_hash
+        requests = (root / "registry.log").read_bytes()[offset:]
+        assert b"/manifests/ordinary-none" in requests and b"/blobs/" not in requests
+        wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        mismatch = mutable.replace("; }", '; narHash = "' + wrong + '"; }')
+        rejected = subprocess.run(["nix", "eval", "--impure", "--raw", "--expr", mismatch],
+                                  text=True, capture_output=True)
+        # Determinate marks this fetchTree input final. Upstream checks a non-final input.
+        assert rejected.returncode == (1 if os.environ["STRATA_VARIANT"] == "determinate" else 102), rejected.stderr
+        assert wrong in rejected.stderr and ordinary_hash in rejected.stderr, rejected.stderr
         source_fetch_matches(ordinary_ref, ordinary)
         # Distinct roots force native admission on both sides of the buffer threshold.
         for limit, codec in [(65536, "none"), (1, "zstd")]:

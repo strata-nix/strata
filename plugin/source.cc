@@ -110,10 +110,10 @@ struct OCIInputScheme final : InputScheme {
                 store.addTempRoot(path);
             auto accessor = store.requireStoreObjectAccessor(path);
             auto hash = store.queryPathInfo(path)->narHash;
-            if (auto expected = original.getNarHash(); expected && *expected != hash)
-                throw Error("OCI source NAR hash does not match the locked narHash");
             auto narHash = hash.to_string(HashFormat::SRI, true);
             input.attrs["narHash"] = narHash;
+            if (auto expected = original.getNarHash(); expected && *expected != hash)
+                Input::checkLocks(original, input);
             input.cachedFingerprint.reset();
             accessor->fingerprint = input.getFingerprint(store);
             settings.getCache()->upsert(
@@ -137,16 +137,13 @@ struct OCIInputScheme final : InputScheme {
         auto session = std::make_shared<rust::Box<strata::CacheReadSession>>(nativeSession(globalRecovery(), false));
         auto cancel = createInterruptCallback([session] { strata::interrupt(**session); });
         checkInterrupt();
-        auto result = strata::fetch_source(**session, probe,
+        auto result = strata::resolve_source(**session, probe,
             bridgeBytes(transportURL(validateURL(reference))), transport.value);
-        AutoCloseFD fd(result.fd);
         checkInterrupt();
         if (result.status.code != 0)
             throw Error("Strata OCI transfer failed: %s", result.status.message.empty() ? "object unavailable" : result.status.message.c_str());
         if (result.digest.empty())
             throw Error("OCI source transport did not return a manifest digest");
-        if (!fd)
-            throw Error("OCI source transport did not return a file descriptor");
         auto url = validateURL(reference);
         auto path = url.renderPath();
         auto at = path.rfind('@');
@@ -162,6 +159,19 @@ struct OCIInputScheme final : InputScheme {
         if (!pinned(reference))
             throw Error("OCI transport returned an invalid manifest SHA-256");
         input.attrs["url"] = reference;
+        // Resolve tags afresh, then reuse the immutable native object. On
+        // a miss the same verified manifest drives the body transfer.
+        if (reference != getStrAttr(original.attrs, "url"))
+            if (auto cached = settings.getCache()->lookupStorePath(cacheKey(reference), store))
+                return finish(cached->storePath, true);
+        int32_t rawFd = -1;
+        auto status = strata::fetch_source(**session, probe, std::move(result.source), rawFd);
+        AutoCloseFD fd(rawFd);
+        checkInterrupt();
+        if (status.code != 0)
+            throw Error("Strata OCI transfer failed: %s", status.message.empty() ? "object unavailable" : status.message.c_str());
+        if (!fd)
+            throw Error("OCI source transport did not return a file descriptor");
         // addToStoreFromDump may hash a buffered suffix that restorePath
         // doesn't consume. Prove framing before either store or cache writes.
         {
