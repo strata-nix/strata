@@ -212,6 +212,7 @@ pub unsafe extern "C" fn strata_cache_get(
     })
 }
 type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
+#[cfg(test)]
 pub(super) fn read_source(
     source: Option<ReadSource>,
     ctx: *mut c_void,

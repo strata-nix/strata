@@ -104,6 +104,7 @@ pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Comp
     );
     Ok(compression)
 }
+#[cfg(test)]
 pub(super) fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> {
     let f = fields(text)?;
     validate_cache_fields_map(&f, proof)
