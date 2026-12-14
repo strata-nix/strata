@@ -163,19 +163,18 @@ impl Transport {
         // Only a native Nix32 key without FileSize can carry the -1 sentinel.
         crate::validate_descriptor(d, true)?;
         let size = u64::try_from(d.size).ok();
-        let mut output = streaming::ExpectedSizeWriter::new(writer, size);
-        self.client
+        let written = self
+            .client
             .pull_blob_with_recovery(
                 reference,
                 &d.digest,
                 size,
-                &mut output,
+                writer,
                 recovery,
                 wait_before_retry,
             )
             .await?;
-        ensure!(output.matches_declared_size(), "blob identity mismatch");
-        Ok(output.written)
+        Ok(written)
     }
 
     /// The native reader must keep the NAR incomplete until this returns Ok.

@@ -28,7 +28,7 @@ fn suppresses(error: &anyhow::Error) -> bool {
                 Distribution::ServerError { .. }
                     | Distribution::RegistryError { .. }
                     | Distribution::UnauthorizedError { .. }
-                    | Distribution::AuthenticationFailure(_)
+                    | Distribution::AuthenticationFailure { .. }
                     | Distribution::RegistryTokenDecodeError(_)
                     | Distribution::RequestError(_)
                     | Distribution::TransportError(_)
@@ -194,7 +194,11 @@ mod tests {
                 .into()
             ));
             assert!(suppresses(
-                &Distribution::AuthenticationFailure("fixture".into()).into()
+                &Distribution::AuthenticationFailure {
+                    status: 401,
+                    reason: "fixture".into()
+                }
+                .into()
             ));
             for code in [404, 410] {
                 assert!(!suppresses(&status(code)));
