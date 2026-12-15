@@ -1163,3 +1163,86 @@ fn native_metadata_unknown_size_stops_at_first_excess_byte() {
         }
     }
 }
+
+#[test]
+fn public_metadata_files_stop_at_the_first_excess_byte() {
+    let rt = runtime().unwrap();
+    let settings = TransportSettings::default();
+    let repo = "oci+http://127.0.0.1:1/cache";
+    let hash = "0".repeat(32);
+    for key in [
+        format!("{hash}.ls"),
+        format!("debuginfo/{}.debug", "0".repeat(40)),
+        format!("build-trace-v2/{hash}-test.drv/out.doi"),
+        format!("{hash}.narinfo"),
+    ] {
+        let size = MAX_METADATA_BYTES + 4096;
+        for hint in [size as usize, 0] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(size).unwrap();
+            let mut cursor = file.try_clone().unwrap();
+            cursor.seek(SeekFrom::Start(7)).unwrap();
+            let error = rt
+                .block_on(cache_put(repo, &settings, &key, file, hint))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
+            // Duplicated file handles share the offset of the last read.
+            assert_eq!(
+                cursor.stream_position().unwrap(),
+                if hint == 0 { MAX_METADATA_BYTES + 1 } else { 7 },
+                "{key}, hint {hint}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narinfo_publication_rejects_decidable_errors_before_proof_lookup() {
+    let rt = runtime().unwrap();
+    let h = "0".repeat(32);
+    let url = format!("nar/{}.nar.zst", "0".repeat(52));
+    let base = format!("StorePath: /nix/store/{h}-test\nURL: {url}\nCompression: zstd\n");
+    let raw = format!("NarHash: sha256:{}\nNarSize: 1\n", "0".repeat(52));
+    let mut large = format!("{raw}FileSize: 1\nExtra: ");
+    large.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - base.len() - large.len() - 1));
+    large.push('\n');
+    for (suffix, expected) in [
+        (large, "Strata metadata exceeds 16 MiB limit"),
+        (format!("{raw}FileSize: 0\n"), "empty zstd NAR"),
+        (
+            format!("{raw}FileHash: sha256:{}\n", "1".repeat(64)),
+            "native FileHash",
+        ),
+        (
+            raw.replace("NarSize: 1", "NarSize: 0"),
+            "invalid native NarSize",
+        ),
+        ("NarSize: 1\n".into(), "missing NarHash"),
+        ("NarHash: invalid\nNarSize: 1\n".into(), "NarHash"),
+    ] {
+        let error = rt
+            .block_on(cache_put_bytes(
+                RegistryTarget::cache("oci+http://127.0.0.1:1/cache").unwrap(),
+                &Default::default(),
+                WriteKey::NarInfo(&h),
+                format!("{base}{suffix}").into_bytes(),
+                None,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+}
+
+#[test]
+fn rewrite_only_replaces_exact_fields_in_validated_records() {
+    let original = "URLHint: URL: original\nURL: original\nSig: first:a\nExtension: FileSize: 7\nFileSizeHint: 77\nSig: second:b\n";
+    fields(original).unwrap();
+    let descriptor = artifact::config_descriptor(NAR, b"nar").unwrap();
+    assert_eq!(
+        rewritten_metadata(original, &descriptor, None).unwrap(),
+        original.replace(
+            "\nURL: original\n",
+            &format!("\nURL: {}\n", nar_key(&descriptor))
+        )
+    );
+}

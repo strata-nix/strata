@@ -339,8 +339,6 @@ struct OCIStore final : virtual BinaryCacheStore {
         // Rust validates the derivation basename and output name before I/O.
         const bool realisation = path.starts_with("build-trace-v2/") && path.ends_with(".doi");
         try {
-            if (realisation && path.find('\0') != std::string::npos)
-                throw Error("Invalid Strata OCI realisation key");
             // A synchronous query from inside delivery cannot wait on its own runner.
             if ((!narinfo && !realisation) || MetadataRead::delivering)
                 return BinaryCacheStore::getFile(path, std::move(callback));

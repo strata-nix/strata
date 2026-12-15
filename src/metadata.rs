@@ -449,19 +449,24 @@ mod tests {
             c"build-trace-v2/00000000000000000000000000000000-test.drv/...doi",
         ];
         let accepted = c"build-trace-v2/00000000000000000000000000000000-test.drv/out.doi";
-        let submit = |key: &CStr| {
+        let submit = |key: &[u8]| {
             submit(
                 &session,
                 b"oci://example.invalid/cache",
                 &settings,
-                key.to_bytes(),
+                key,
                 1,
                 record(&tx),
                 realisation_key,
             );
         };
+        submit(b"build-trace-v2/00000000000000000000000000000000-test.drv/out\0put.doi");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (-1, "unexpected NUL in native input".into())
+        );
         for key in rejected {
-            submit(key);
+            submit(key.to_bytes());
         }
         assert!(session.metadata.lock().unwrap().is_none());
 
@@ -470,7 +475,7 @@ mod tests {
             sender: Some(sender),
             thread: None,
         });
-        submit(accepted);
+        submit(accepted.to_bytes());
         let (request, completion) = receiver.try_recv().unwrap();
         assert!(
             matches!(&request.key,Key::Realisation(key) if key.as_bytes()==accepted.to_bytes())

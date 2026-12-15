@@ -386,6 +386,17 @@ impl Registry {
         n: OciDescriptor,
     ) -> Result<String> {
         ensure_metadata_length(config.len() as u64)?;
+        self.publish_admitted_metadata(kind, config_type, config, n)
+            .await
+    }
+    // Rewritten narinfo is already admitted before proof lookup or staging.
+    async fn publish_admitted_metadata(
+        &self,
+        kind: &str,
+        config_type: &str,
+        config: Vec<u8>,
+        n: OciDescriptor,
+    ) -> Result<String> {
         let (bytes, c) = artifact::encode_manifest(kind, config_type, n, &config)?;
         self.publish_manifest(config, bytes, c).await
     }

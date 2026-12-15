@@ -3,7 +3,10 @@ use crate::transport::ReadPool;
 use crate::{ExistingCacheArtifact, Registry, TransportSettings, artifact, store_hash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::{
+    fs::File,
+    io::{Read, Seek},
+};
 
 const METADATA: &str = "application/json";
 const LOG: &str = "text/plain";
@@ -88,8 +91,13 @@ fn tag(key: &str) -> String {
     format!("cache-file-{}", &hash[7..])
 }
 
-fn reference(repository: &str, key: &str) -> String {
-    format!("{repository}:{}", tag(key))
+fn metadata_identity(file: &mut File) -> Result<crate::FileIdentity> {
+    file.rewind()?;
+    let mut input = crate::interrupt::Reader(&mut *file).take(crate::MAX_METADATA_BYTES + 1);
+    let identity = oci_transport::reader_identity(&mut input)?;
+    crate::ensure_metadata_length(identity.size)?;
+    file.rewind()?;
+    Ok(identity)
 }
 
 pub(crate) async fn put(
@@ -104,16 +112,8 @@ pub(crate) async fn put(
     let descriptor = match encoded {
         // Of the auxiliary keys, only build logs reach the native spool.
         Some(identity) => identity.descriptor(LOG)?,
-        None => {
-            let identity = crate::interrupt::identity(&mut file)?;
-            let media_type = if kind.is_metadata() {
-                crate::ensure_metadata_length(identity.size)?;
-                METADATA
-            } else {
-                LOG
-            };
-            identity.descriptor(media_type)?
-        }
+        None if kind.is_metadata() => metadata_identity(&mut file)?.descriptor(METADATA)?,
+        None => crate::interrupt::identity(&mut file)?.descriptor(LOG)?,
     };
     let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     r.upload_blob(file, &descriptor).await?;
@@ -160,7 +160,10 @@ async fn object_manifest(
     media_type: &str,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, oci_transport::OciImageManifest, Option<String>)> {
-    let r = Registry::open(&reference(repository, key), settings, pool).await?;
+    let r = crate::RegistryTarget::parse(repository, pool.is_some())?
+        .tagged(tag(key))?
+        .open(settings, pool)
+        .await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[media_type])
         .await?;
@@ -413,15 +416,49 @@ mod tests {
             kind(&format!("log/{hash}-example.ls")),
             Some(Kind::BuildLog)
         );
-        let first = reference("oci://example.test/cache", &format!("{hash}.ls"));
-        assert!(first.starts_with("oci://example.test/cache:cache-file-"));
-        assert_ne!(
-            first,
-            reference("oci://example.test/cache", &format!("log/{drv}"))
-        );
-        assert_eq!(
-            first,
-            reference("oci://example.test/cache", &format!("{hash}.ls"))
-        );
+        let first = tag(&format!("{hash}.ls"));
+        assert!(first.starts_with("cache-file-"));
+        assert_ne!(first, tag(&format!("log/{drv}")));
+        assert_eq!(first, tag(&format!("{hash}.ls")));
+    }
+
+    #[test]
+    fn metadata_identity_hashes_the_last_allowed_byte_and_rewinds() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.set_len(crate::MAX_METADATA_BYTES - 1).unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(b"x").unwrap();
+        let expected = crate::file_identity(&mut file).unwrap();
+        assert_eq!(metadata_identity(&mut file).unwrap(), expected);
+        assert_eq!(file.stream_position().unwrap(), 0);
+    }
+
+    #[test]
+    fn generated_tags_preserve_explicit_authority_and_require_a_repository() {
+        for repository in [
+            "oci://registry/team/cache",
+            "oci+http://localhost:5000/cache",
+            "oci://reg.example/a__b",
+        ] {
+            for native in [false, true] {
+                let target = || crate::RegistryTarget::parse(repository, native).unwrap();
+                for tag in ["0".repeat(32), tag(&format!("{}.ls", "0".repeat(32)))] {
+                    let expected =
+                        crate::RegistryTarget::parse(&format!("{repository}:{tag}"), false)
+                            .unwrap()
+                            .reference;
+                    assert_eq!(target().tagged(tag).unwrap().reference, expected);
+                }
+                for suffix in [":latest".into(), format!("@sha256:{}", "0".repeat(64))] {
+                    assert!(
+                        crate::RegistryTarget::parse(&format!("{repository}{suffix}"), native)
+                            .unwrap()
+                            .tagged("0".repeat(32))
+                            .is_err()
+                    );
+                }
+            }
+        }
     }
 }
