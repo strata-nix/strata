@@ -281,14 +281,10 @@ fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSour
         compression,
     )
 }
-fn publish_tree(
-    reference: &str,
-    path: &Path,
-    compression: Compression,
-    settings: &TransportSettings,
-) -> Result<String> {
-    let registry = Registry::source_destination(reference, settings)?;
-    runtime()?.block_on(registry.publish_source(dump_tree(path, compression)?))
+fn source_destination(reference: &str) -> Result<(Registry, Option<bool>)> {
+    let target = strata::RegistryTarget::source_destination(reference)?;
+    let (settings, _, _, compat) = transport_settings()?;
+    Ok((target.connect(&settings)?, compat))
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
     let output = Command::new("nix")
@@ -481,13 +477,13 @@ fn uri_value(value: &str) -> String {
 /// Verify any available native root binding, independently of the selector.
 /// A reported narHash must agree even when the path agrees.
 fn bind_source_metadata<'a>(
-    archive: &serde_json::Value,
+    archive: &Path,
     metadata: &'a serde_json::Value,
     replay: &serde_json::Value,
     nar_hash: &str,
 ) -> Result<Option<&'a serde_json::Value>> {
     let path_matches = if metadata.get("path").is_some() {
-        snapshot_path(archive)? == snapshot_path(metadata)?
+        archive == snapshot_path(metadata)?
     } else {
         false
     };
@@ -532,14 +528,18 @@ fn prepare_flake_source<'a>(
     replay: &serde_json::Value,
     compression: Compression,
 ) -> Result<(PreparedSource, Option<&'a serde_json::Value>)> {
-    let archive = serde_json::json!({"path": prefetched.get("storePath")
-        .context("native flake prefetch omitted root path")?});
+    let path = Path::new(
+        prefetched
+            .get("storePath")
+            .and_then(|value| value.as_str())
+            .context("native flake prefetch omitted root path")?,
+    );
     let expected_hash = prefetched
         .get("hash")
         .and_then(|value| value.as_str())
         .context("native flake prefetch omitted NAR hash")?;
-    let verified_metadata = bind_source_metadata(&archive, metadata, replay, expected_hash)?;
-    let source = dump_store_path(snapshot_path(&archive)?, compression)?;
+    let verified_metadata = bind_source_metadata(path, metadata, replay, expected_hash)?;
+    let source = dump_store_path(path, compression)?;
     ensure!(
         expected_hash == source.nar_hash(),
         "native flake prefetch NAR hash does not match root snapshot"
@@ -688,25 +688,6 @@ fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
     validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
-    let destination = match &cli.command {
-        Commands::Cache {
-            command: CacheCommand::Publish { to, .. } | CacheCommand::Import { to, .. },
-        } => Some(strata::CacheDestination::parse(to)?),
-        _ => None,
-    };
-    let (settings, policy, plugin, compat) = match &cli.command {
-        // Credential management resolves only the native credential path.
-        Commands::Registry { .. } => (
-            TransportSettings {
-                netrc_file: nix_setting("netrc-file")?,
-                ..Default::default()
-            },
-            Default::default(),
-            false,
-            None,
-        ),
-        _ => transport_settings()?,
-    };
     match cli.command {
         Commands::Source {
             command:
@@ -715,10 +696,15 @@ fn main() -> Result<()> {
                     path,
                     compression,
                 },
-        } => println!("{}", publish_tree(&to, &path, compression, &settings)?),
+        } => {
+            let (registry, _) = source_destination(&to)?;
+            let source = dump_tree(&path, compression)?;
+            println!("{}", runtime()?.block_on(registry.publish_source(source))?);
+        }
         Commands::Source {
             command: SourceCommand::Fetch { reference },
         } => {
+            let (settings, policy, _, _) = transport_settings()?;
             let (mut file, digest) = fetched_source(policy, &reference, &settings)?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
             eprintln!("{digest}");
@@ -731,7 +717,7 @@ fn main() -> Result<()> {
                     compression,
                 },
         } => {
-            let registry = Registry::source_destination(&to, &settings)?;
+            let (registry, compat) = source_destination(&to)?;
             // Let native Nix choose and lock the flake, including its directory.
             // Fetch that exact reference, not a second resolution of a
             // potentially mutable original reference.
@@ -755,18 +741,19 @@ fn main() -> Result<()> {
             println!("{published}?{query}");
         }
         Commands::Cache {
-            command: CacheCommand::Import { ref directory, .. },
+            command: CacheCommand::Import { to, directory },
         } => {
-            for reference in
-                runtime()?.block_on(destination.unwrap().import(&settings, directory))?
-            {
+            let destination = strata::CacheDestination::parse(&to)?;
+            let (settings, ..) = transport_settings()?;
+            for reference in runtime()?.block_on(destination.import(&settings, &directory))? {
                 println!("{reference}");
             }
         }
         Commands::Cache {
             command: CacheCommand::Publish { ref to, ref paths },
         } => {
-            let destination = destination.unwrap();
+            let destination = strata::CacheDestination::parse(to)?;
+            let (settings, policy, plugin, _) = transport_settings()?;
             let references =
                 if plugin && (to.starts_with("oci://") || to.starts_with("oci+http://")) {
                     // Resolve mutable installables only once. Both the closure
@@ -807,8 +794,8 @@ fn main() -> Result<()> {
                     let status = copy.wait()?;
                     ensure!(status.success(), "native closure copy failed");
                     sent?;
-                    let registry = destination.connect(&settings)?;
-                    runtime()?.block_on(policy.read(registry.cache_references(closure)))?
+                    runtime()?
+                        .block_on(policy.read(destination.cache_references(&settings, closure)))?
                 } else {
                     runtime()?.block_on(destination.publish_native_export(&settings, paths))?
                 };
@@ -819,6 +806,7 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Get { repository, key },
         } => {
+            let (settings, policy, _, _) = transport_settings()?;
             let content = runtime()?.block_on(policy.read(strata::cache_read(
                 &repository,
                 &settings,
@@ -841,19 +829,14 @@ fn main() -> Result<()> {
                     password_stdin,
                 },
         } => {
+            let netrc = nix_setting("netrc-file")?;
             ensure!(
-                Path::new(&settings.netrc_file) == selected,
+                Path::new(&netrc) == selected,
                 "--netrc-file must match the native Nix netrc-file setting"
             );
             let username = login_username(username)?;
             let password = login_password(password_stdin)?;
-            strata::registry_login(
-                &host,
-                Path::new(&settings.netrc_file),
-                &selected,
-                &username,
-                &password,
-            )?;
+            strata::registry_login(&host, Path::new(&netrc), &selected, &username, &password)?;
             println!("Credentials saved locally; registry access has not been verified.");
         }
         Commands::Registry {
@@ -863,7 +846,7 @@ fn main() -> Result<()> {
                     netrc_file: selected,
                 },
         } => {
-            if strata::registry_logout(&host, Path::new(&settings.netrc_file), &selected)? {
+            if strata::registry_logout(&host, Path::new(&nix_setting("netrc-file")?), &selected)? {
                 println!("Credentials removed locally.");
             } else {
                 println!("No matching local credentials.");
@@ -872,7 +855,7 @@ fn main() -> Result<()> {
         Commands::Registry {
             command: RegistryCommand::Status { host },
         } => {
-            if strata::registry_status(&host, Path::new(&settings.netrc_file))? {
+            if strata::registry_status(&host, Path::new(&nix_setting("netrc-file")?))? {
                 println!("Credentials configured in the native Nix netrc file.");
             } else {
                 println!("Credentials absent from the native Nix netrc file.");
@@ -893,13 +876,12 @@ mod tests {
             netrc_file: netrc.path().to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let error = publish_tree(
-            &format!("oci://registry.example/source@sha256:{}", "a".repeat(64)),
-            Path::new("/nonexistent-source-before-native-dump"),
-            Compression::Zstd,
-            &settings,
-        )
-        .unwrap_err();
+        let error = source_destination(&format!(
+            "oci://registry.example/source@sha256:{}",
+            "a".repeat(64)
+        ))
+        .err()
+        .expect("invalid destination before Nix discovery");
         assert!(
             error.to_string().contains("requires a tag destination"),
             "{error}"
@@ -1068,22 +1050,18 @@ mod tests {
     }
     #[test]
     fn archived_root_and_metadata() {
-        let archive = serde_json::json!({"path":"/nix/store/exact-source"});
+        let archive = Path::new("/nix/store/exact-source");
         let hash = "sha256-a+b=";
         assert_eq!(
             source_query(hash, None, None).unwrap(),
             "narHash=sha256-a%2Bb%3D"
-        );
-        assert_eq!(
-            snapshot_path(&archive).unwrap(),
-            Path::new("/nix/store/exact-source")
         );
         let metadata = serde_json::json!({"path":"/nix/store/exact-source","locked":{
             "type":"path","narHash":hash,"lastModified":0,"revCount":0,"dir":"apps/a b+c%&#"
         }});
         let replay = serde_json::json!({"type":"path","dir":"apps/a b+c%&#"});
         verify_selector_replay(&metadata, &replay).unwrap();
-        let bound = bind_source_metadata(&archive, &metadata, &replay, hash).unwrap();
+        let bound = bind_source_metadata(archive, &metadata, &replay, hash).unwrap();
         assert_eq!(
             source_query(hash, flake_dir(&metadata["locked"]).unwrap(), bound).unwrap(),
             "narHash=sha256-a%2Bb%3D&dir=apps%2Fa%20b%2Bc%25%26%23&revCount=0&lastModified=0"
@@ -1094,25 +1072,25 @@ mod tests {
         );
         let contradictory =
             serde_json::json!({"path":"/nix/store/exact-source","locked":{"narHash":"different"}});
-        assert!(bind_source_metadata(&archive, &contradictory, &replay, hash).is_err());
+        assert!(bind_source_metadata(archive, &contradictory, &replay, hash).is_err());
         let alternative =
             serde_json::json!({"path":"/nix/store/other-source","locked":{"narHash":hash}});
         assert!(
-            bind_source_metadata(&archive, &alternative, &replay, hash)
+            bind_source_metadata(archive, &alternative, &replay, hash)
                 .unwrap()
                 .is_some()
         );
     }
     #[test]
     fn native_replay_and_optional_history_are_separate() {
-        let archive = serde_json::json!({"path":"/nix/store/exact-source"});
+        let archive = Path::new("/nix/store/exact-source");
         let hash = "sha256-a+b=";
         let rev = "1111111111111111111111111111111111111111";
         let replay = serde_json::json!({"type":"git","url":"file:///repo","rev":rev,"dir":"apps"});
         let metadata = serde_json::json!({"locked":{"type":"git","url":"file:///repo","rev":rev,
             "dir":"apps","revCount":0}});
         verify_selector_replay(&metadata, &replay).unwrap();
-        let bound = bind_source_metadata(&archive, &metadata, &replay, hash).unwrap();
+        let bound = bind_source_metadata(archive, &metadata, &replay, hash).unwrap();
         assert_eq!(
             source_query(hash, Some("apps"), bound).unwrap(),
             format!("narHash=sha256-a%2Bb%3D&dir=apps&rev={rev}&revCount=0")
@@ -1121,7 +1099,7 @@ mod tests {
         let unbound = serde_json::json!({"locked":{"type":"path","path":"/mutable","lastModified":7,"dir":"apps"}});
         let path_replay = serde_json::json!({"type":"path","path":"/mutable","dir":"apps"});
         verify_selector_replay(&unbound, &path_replay).unwrap();
-        let optional = bind_source_metadata(&archive, &unbound, &path_replay, hash).unwrap();
+        let optional = bind_source_metadata(archive, &unbound, &path_replay, hash).unwrap();
         assert_eq!(
             source_query(hash, Some("apps"), optional).unwrap(),
             "narHash=sha256-a%2Bb%3D&dir=apps"

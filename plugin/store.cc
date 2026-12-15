@@ -226,6 +226,7 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void addSignatures(const StorePath & path, const std::set<Signature> & sigs) override
     {
+        requirePackageCompression();
         SignatureUpdate update{this, std::string(path.hashPart()) + ".narinfo"};
         auto previous = std::exchange(signing, &update);
         Finally restore([previous] { signing = previous; });

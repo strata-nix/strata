@@ -836,6 +836,16 @@ else:
         before_sign, original_info = metadata_config(sign_ref)
         sign_key = root / "metadata-sign-key"
         run("nix-store", "--generate-binary-cache-key", "metadata-sign", str(sign_key), str(root / "metadata-sign-public"))
+        for codec in ("none", "xz"):
+            offset = (root / "registry.log").stat().st_size
+            rejected = subprocess.run(["nix", "store", "sign", "--store", sign_repo + "?compression=" + codec,
+                                       "--key-file", str(sign_key), output], capture_output=True, text=True)
+            assert rejected.returncode and "requires compression=zstd" in rejected.stderr, rejected.stderr
+            # The CLI can query metadata before calling the store's addSignatures.
+            log = (root / "registry.log").read_bytes()
+            events = log[offset:].decode()
+            assert not any("http.request.method=" + method in events for method in ("PUT", "POST", "PATCH"))
+            receipts.append({"rejected_signing_codec": codec, "log_start_byte": offset, "log_end_byte": len(log)})
         offset = (root / "registry.log").stat().st_size
         run("nix", "store", "sign", "--store", sign_repo, "--key-file", str(sign_key), output)
         events = (root / "registry.log").read_bytes()[offset:].decode().splitlines()

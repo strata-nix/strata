@@ -188,6 +188,54 @@ fn nar_stream_binds_encoded_size_to_the_cached_key() {
 }
 
 #[test]
+fn native_nar_stream_rejects_repository_selectors_before_credentials() {
+    let credentials = tempfile::tempdir().unwrap();
+    let credentials_path = credentials.path().to_string_lossy();
+    let settings = bridge::ffi::Settings {
+        netrc_file: credentials_path.as_bytes(),
+        ca_file: b"",
+        connect_timeout: 2,
+        stalled_download_timeout: 2,
+    };
+    let session = CacheReadSession::default();
+    let key = format!(
+        "nar/{}-4.nar",
+        digest(b"blob").strip_prefix("sha256:").unwrap()
+    );
+    for suffix in [
+        ":release".to_owned(),
+        ":latest".to_owned(),
+        format!("@sha256:{}", "a".repeat(64)),
+    ] {
+        let repository = format!("oci+http://localhost:5000/cache{suffix}");
+        let mut status = bridge::ffi::Status::default();
+        let mut stream = bridge::nar_open(
+            &session,
+            repository.as_bytes(),
+            &settings,
+            transport::NarRecoverySettings::default(),
+            key.as_bytes(),
+            4,
+            &mut status,
+        );
+        assert_eq!(status.code, 0, "{}", status.message);
+        let mut bytes = [0; 4];
+        let mut count = 0;
+        let status = bridge::nar_read(&mut stream, &mut bytes, &mut count);
+        assert_eq!(status.code, -1);
+        assert!(
+            status
+                .message
+                .contains("repository without a tag or digest"),
+            "{}",
+            status.message
+        );
+        assert_eq!(count, 0);
+        assert_eq!(bytes, [0; 4]);
+    }
+}
+
+#[test]
 fn nar_stream_requires_producer_success_before_eof() {
     use tokio::io::AsyncWriteExt;
     for fail in [false, true] {
@@ -1105,8 +1153,10 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
             replies.push(("HEAD", status, b"fixture".to_vec()));
         }
         let (repo, server) = registry_responses(replies);
-        let r = Registry::new(&repo, &Default::default()).unwrap();
-        let result = runtime().unwrap().block_on(r.cache_references(closure));
+        let destination = CacheDestination::parse(&repo).unwrap();
+        let result = runtime()
+            .unwrap()
+            .block_on(destination.cache_references(&Default::default(), closure));
         match status {
             Some(200) => assert_eq!(result.unwrap().len(), 1),
             Some(_) => assert!(result.unwrap_err().to_string().contains("unavailable")),

@@ -175,22 +175,29 @@ fn check_file_hash(declared: Option<[u8; 32]>, hash: [u8; 32]) -> Result<()> {
 pub(super) fn validate_cache_fields(text: &str, proof: &NarProof) -> Result<()> {
     let f = fields(text)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-    ImportFields::parse(&f)?.validate(compression, proof)
+    ImportFields::parse(text, &f, compression)?.validate(compression, proof)
 }
 
 struct ImportFields {
     raw: FileIdentity,
     file_hash: Option<[u8; 32]>,
     file_size: Option<u64>,
+    rewrite: ImportRewriteLength,
 }
 
 impl ImportFields {
-    fn parse(f: &BTreeMap<&str, &str>) -> Result<Self> {
-        Ok(Self {
+    fn parse(text: &str, f: &BTreeMap<&str, &str>, compression: Compression) -> Result<Self> {
+        let declared = Self {
             raw: declared_nar(f)?,
             file_hash: declared_file_hash(f)?,
             file_size: f.get("FileSize").map(|v| v.parse()).transpose()?,
-        })
+            rewrite: ImportRewriteLength::new(text, f, compression),
+        };
+        if compression == Compression::None {
+            check_file_hash(declared.file_hash, declared.raw.hash)?;
+            declared.check_size(declared.raw.size)?;
+        }
+        Ok(declared)
     }
 
     fn check_size(&self, size: u64) -> Result<()> {
@@ -823,9 +830,10 @@ async fn put_narinfo_text(
     n.size = publication_size(n.size, f.get("FileSize").copied())?;
     ensure!(n.size != 0, "empty zstd NAR");
     let encoded_hash = decoded.map_or_else(|| sha256(&n.digest), Ok)?;
-    // A native URL has already validated its 52-byte Nix32 stem.
+    // Only native URLs carry a validated Nix32 stem immediately after "nar/".
+    let native_hash = decoded.map(|_| &url["nar/".len()..][..52]);
     if let Some(file_hash) = f.get("FileHash")
-        && !(decoded.is_some() && file_hash.strip_prefix("sha256:") == Some(&url[4..56]))
+        && !native_hash.is_some_and(|hash| file_hash.strip_prefix("sha256:") == Some(hash))
     {
         check_file_hash(
             Some(sha256(file_hash).context("invalid native FileHash")?),
@@ -841,16 +849,17 @@ async fn put_narinfo_text(
     let repository = repository.0;
     let scope = repository.value;
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let (_, descriptor) =
-        publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
-    // The field map borrows this exact URL span from the admitted record.
-    let start = url.as_ptr().addr() - text.as_ptr().addr();
-    let end = start + url.len();
+    let descriptor = publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
+    // The field map borrows the URL directly from this record.
+    let span = native_hash.map(|_| {
+        let start = url.as_ptr().addr() - text.as_ptr().addr();
+        start..start + url.len()
+    });
     let mut rewritten = text;
-    if decoded.is_some() {
+    if let Some(span) = span {
         let key = nar_key(&descriptor);
-        rewritten.reserve_exact(key.len().saturating_sub(end - start));
-        rewritten.replace_range(start..end, &key);
+        rewritten.reserve_exact(key.len().saturating_sub(span.len()));
+        rewritten.replace_range(span, &key);
     }
     r.reference = Reference::with_tag(
         r.reference.registry().to_owned(),
@@ -870,7 +879,7 @@ async fn publication_proof(
     raw: &FileIdentity,
     deferred: Option<usize>,
     uploads: Option<&UploadProofs>,
-) -> Result<(NarProof, OciDescriptor)> {
+) -> Result<OciDescriptor> {
     let compression = Compression::Zstd;
     let slot = match uploads {
         Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
@@ -903,7 +912,7 @@ async fn publication_proof(
         // A warm blob may have no upload callback for any of its paths.
         uploads.scoped(repository, &r.auth)?.retain_proof(proof);
     }
-    Ok((proof.clone(), descriptor))
+    Ok(descriptor)
 }
 
 // A narinfo update can refer to a previously uploaded NAR. Its decoded
@@ -965,7 +974,7 @@ pub(super) async fn cache_has_read(
 ) -> Result<bool> {
     if let Some(name) = key.strip_prefix("nar/") {
         let (d, _) = parse_nar_name(name)?;
-        let r = Registry::open(repository, settings, pool).await?;
+        let r = CacheDestination::open(repository, settings, pool).await?;
         return match r.available(&d).await {
             Err(error) if is_missing(&error) => Ok(false),
             result => result,
@@ -1060,7 +1069,7 @@ pub(super) async fn cache_get_read(
 ) -> Result<CacheContent> {
     if let Some(name) = key.strip_prefix("nar/") {
         let (d, _) = parse_nar_name(name)?;
-        let r = Registry::open(repository, settings, pool).await?;
+        let r = CacheDestination::open(repository, settings, pool).await?;
         return Ok(CacheContent::File(r.blob_optional_size(&d).await?));
     }
     match cache_objects::kind(key) {
@@ -1361,9 +1370,16 @@ impl Registry {
             self.reference.repository()
         ))
     }
+}
 
+impl CacheDestination<'_> {
     /// Keep native retry settings in scope and emit nothing until every path passes.
-    pub async fn cache_references(&self, closure: NativeClosure) -> Result<Vec<String>> {
+    pub async fn cache_references(
+        self,
+        settings: &TransportSettings,
+        closure: NativeClosure,
+    ) -> Result<Vec<String>> {
+        let registry = self.connect(settings)?;
         let mut refs = vec![String::new(); closure.0.len()];
         // Each worker takes the next path immediately. Disjoint output
         // slots preserve closure order even when reads finish out of order.
@@ -1374,7 +1390,7 @@ impl Registry {
                 let Some(((path, info), out)) = next else {
                     return Ok::<_, anyhow::Error>(());
                 };
-                *out = self.cache_reference(path, info).await?;
+                *out = registry.cache_reference(path, info).await?;
             }
         };
         tokio::try_join!(worker(), worker(), worker(), worker())?;
@@ -1397,7 +1413,6 @@ struct ImportMetadata {
     path: std::path::PathBuf,
     compression: Compression,
     declared: ImportFields,
-    rewrite: ImportRewriteLength,
     references: Vec<String>,
 }
 
@@ -1543,14 +1558,13 @@ fn stage_entries(
                 Ok(r.to_owned())
             })
             .collect::<Result<Vec<_>>>()?;
-        let declared = ImportFields::parse(&f)?;
-        let rewrite = ImportRewriteLength::new(&text, &f, compression);
+        let declared = ImportFields::parse(&text, &f, compression)?;
         // A zstd input keeps its declared size. Otherwise apply the
         // minimum possible width before writing to the metadata spool.
         let known = declared
             .file_size
             .filter(|_| compression == Compression::Zstd);
-        ensure_metadata_length(rewrite.length(known.unwrap_or(1)) as u64)?;
+        declared.rewrite.check(known.unwrap_or(1))?;
         let end = offset
             .checked_add(text.len() as u64)
             .context("metadata staging offset overflow")?;
@@ -1568,7 +1582,6 @@ fn stage_entries(
                 path,
                 compression,
                 declared,
-                rewrite,
                 references,
             },
         );
@@ -1585,7 +1598,6 @@ fn stage_entries(
             path,
             compression,
             declared,
-            rewrite,
             ..
         } = record;
         let (mut input, stat) = files.open(&path)?;
@@ -1595,9 +1607,8 @@ fn stage_entries(
         declared.check_size(stamp.size)?;
         if compression == Compression::Zstd && declared.file_size.is_none() {
             // Without FileSize, the opened file supplies the first exact width.
-            ensure_metadata_length(rewrite.length(stamp.size) as u64)?;
+            declared.rewrite.check(stamp.size)?;
         } else if compression == Compression::None {
-            check_file_hash(declared.file_hash, declared.raw.hash)?;
             ensure!(
                 stamp.size == declared.raw.size,
                 "native NarSize does not match plain NAR"
@@ -1627,17 +1638,18 @@ fn stage_entries(
                 }))
             }
             std::collections::btree_map::Entry::Occupied(slot) => {
-                declared.validate(compression, &slot.get().original)?;
-                slot.into_mut()
+                let snapshot = slot.into_mut();
+                declared.validate(compression, &snapshot.original)?;
+                if compression != Compression::Zstd {
+                    declared.rewrite.check(snapshot.normalized.encoded.size)?;
+                }
+                snapshot
             }
         };
         ensure!(
-            file_stamp(&input)? == stamp,
+            file_stamp(&input)? == stamp && snapshot.original.encoded.size == stamp.size,
             "cache payload changed during preflight"
         );
-        if compression != Compression::Zstd || stamp.size != snapshot.normalized.encoded.size {
-            ensure_metadata_length(rewrite.length(snapshot.normalized.encoded.size) as u64)?;
-        }
         entries.insert(
             basename,
             ImportEntry {
@@ -1676,6 +1688,10 @@ impl ImportRewriteLength {
             }
         }
         Self { fixed, file_size }
+    }
+
+    fn check(&self, size: u64) -> Result<()> {
+        ensure_metadata_length(self.length(size) as u64)
     }
 
     fn length(&self, size: u64) -> usize {
@@ -1985,6 +2001,9 @@ fn snapshot_import_bounded(
         declared.validate(compression, &original)?;
     }
     let (file, encoded) = encoder.finish()?.finish();
+    if let Some(declared) = declared {
+        declared.rewrite.check(encoded.size)?;
+    }
     let normalized = NarProof::inspect_with_encoded(file.file, Compression::Zstd, encoded)?;
     ensure!(
         normalized.raw == original.raw,
@@ -2138,8 +2157,7 @@ mod tempfile_followup_tests {
                     Some(&uploads),
                 )
             };
-            let (first, _) = read().await.unwrap();
-            assert_eq!(first, fresh);
+            assert_eq!(nar_key(&read().await.unwrap()), nar_key(&descriptor));
             for n in 0..MAX_UPLOAD_PROOFS {
                 id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
                 uploads
@@ -2147,8 +2165,7 @@ mod tempfile_followup_tests {
                     .unwrap();
             }
             for _ in 0..2 {
-                let (proof, _) = read().await.unwrap();
-                assert_eq!(proof.raw.digest(), digest(&raw));
+                assert_eq!(nar_key(&read().await.unwrap()), nar_key(&descriptor));
             }
         });
         server.join().unwrap();
@@ -2265,7 +2282,7 @@ mod tempfile_followup_tests {
             let hash = sha256(&descriptor.digest).unwrap();
             let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
             for _ in 0..2 {
-                let (proof, _) = publication_proof(
+                let admitted = publication_proof(
                     &r,
                     &repo,
                     descriptor.clone(),
@@ -2276,7 +2293,7 @@ mod tempfile_followup_tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(proof.raw.digest(), digest(&raw));
+                assert_eq!(nar_key(&admitted), nar_key(&descriptor));
             }
         }));
         server.join().unwrap();
@@ -2311,9 +2328,9 @@ mod tempfile_followup_tests {
                     Some(&uploads),
                 )
             };
-            let ((a, _), (b, _)) = tokio::try_join!(read(), read()).unwrap();
-            assert_eq!(a, b);
-            assert_eq!(a.raw.digest(), digest(&raw));
+            let (a, b) = tokio::try_join!(read(), read()).unwrap();
+            assert_eq!(nar_key(&a), nar_key(&descriptor));
+            assert_eq!(nar_key(&b), nar_key(&descriptor));
             assert!(
                 read()
                     .await
@@ -2472,6 +2489,36 @@ mod publication_tests {
     }
 
     #[test]
+    fn direct_nar_reads_reject_repository_selectors_before_credentials() {
+        let credentials = tempfile::tempdir().unwrap();
+        let settings = TransportSettings {
+            netrc_file: credentials.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let key = nar_key(&artifact::config_descriptor(NAR, b"ordinary").unwrap());
+        let runtime = runtime().unwrap();
+        let pool = ReadPool::default();
+        for pool in [None, Some(&pool)] {
+            for suffix in [
+                ":release".to_owned(),
+                ":latest".to_owned(),
+                format!("@sha256:{}", "a".repeat(64)),
+            ] {
+                let repository = format!("oci+http://localhost:5000/cache{suffix}");
+                let has = runtime.block_on(cache_has_read(&repository, &settings, &key, pool));
+                let get = runtime.block_on(cache_get_read(&repository, &settings, &key, pool));
+                for result in [has.map(drop), get.map(drop)] {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("without a tag or digest"),
+                        "{error:#}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_hash_separator_precedes_sri_decoding() {
         let file = FileIdentity {
             hash: [42; 32],
@@ -2618,6 +2665,31 @@ mod staging_tests {
     }
 
     #[test]
+    fn plain_declarations_must_agree_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let mut metadata = tempfile::tempfile().unwrap();
+        let mut budget = StagingBudget::new(&metadata).unwrap();
+        let hash = "a".repeat(32);
+        let record = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: absent.nar\nCompression: none\nNarHash: {}\nNarSize: 1\nReferences: \n",
+            digest(b"a")
+        );
+        for (field, value) in [("FileHash", digest(b"b")), ("FileSize", "2".into())] {
+            std::fs::write(
+                dir.path().join(format!("{hash}.narinfo")),
+                format!("{record}{field}: {value}\n"),
+            )
+            .unwrap();
+            let error = stage_entries(&files, Some(dir.path()), &mut metadata, &mut budget)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(field), "{error:#}");
+            assert_eq!(budget.used, 0);
+        }
+    }
+
+    #[test]
     fn oversized_directory_record_rejects_before_reading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(format!("{}.narinfo", "a".repeat(32)));
@@ -2672,38 +2744,46 @@ mod staging_tests {
     }
 
     #[test]
-    fn original_identity_rejection_precedes_normalized_output_reads() {
+    fn original_identity_and_final_width_rejections_precede_normalized_reads() {
         let raw = oci_transport::spool(&mut nar::regular_file().as_slice()).unwrap();
         let mut input = encode(raw, Compression::Xz).unwrap();
         let proof = NarProof::inspect(&mut input, Compression::Xz).unwrap();
-        input.rewind().unwrap();
-        let declared = ImportFields {
+        let mut declared = ImportFields {
             raw: FileIdentity {
                 hash: [0; 32],
                 size: proof.raw.size,
             },
             file_hash: Some(proof.encoded.hash),
             file_size: Some(proof.encoded.size),
+            rewrite: ImportRewriteLength {
+                fixed: MAX_METADATA_BYTES as usize - nar_key_len(1),
+                file_size: false,
+            },
         };
         // A write-only output makes any premature normalized read fail
         // independently of the declared identity mismatch.
         let dir = tempfile::tempdir().unwrap();
         let mut output = File::create(dir.path().join("normalized.zst")).unwrap();
         let mut budget = StagingBudget::new(&output).unwrap();
-        let error = snapshot_import_bounded(
-            &mut input,
-            Compression::Xz,
-            StagingWriter {
-                file: &mut output,
-                budget: &mut budget,
-            },
-            Some(&declared),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "native NarHash does not match decoded NAR"
-        );
+        declared.rewrite.check(1).unwrap();
+        for expected in [
+            "native NarHash does not match decoded NAR",
+            "Strata metadata exceeds 16 MiB limit",
+        ] {
+            input.rewind().unwrap();
+            let error = snapshot_import_bounded(
+                &mut input,
+                Compression::Xz,
+                StagingWriter {
+                    file: &mut output,
+                    budget: &mut budget,
+                },
+                Some(&declared),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            declared.raw = proof.raw.clone();
+        }
     }
 
     #[test]

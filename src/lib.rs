@@ -179,7 +179,7 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
     Ok((authority, reference))
 }
 
-/// A checked repository with credentials resolved only when publication starts.
+/// A checked cache repository with credentials resolved only when connecting.
 pub struct CacheDestination<'a>(RegistryTarget<'a>);
 
 impl<'a> CacheDestination<'a> {
@@ -198,7 +198,19 @@ impl<'a> CacheDestination<'a> {
     }
 
     pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
-        Registry::connect(self.0.plaintext, self.0.reference, settings)
+        self.0.connect(settings)
+    }
+
+    async fn open(
+        value: &str,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<Registry> {
+        RegistryTarget::parse(value, pool.is_some())?
+            .repository()?
+            .0
+            .open(settings, pool)
+            .await
     }
 }
 
@@ -208,9 +220,8 @@ pub fn validate_cache_destination(value: &str) -> Result<()> {
     CacheDestination::parse(value).map(|_| ())
 }
 
-// Parse before consuming a native source, resolve current credentials only
-// when opening the registry. Keep the original spelling for proof scope.
-struct RegistryTarget<'a> {
+/// A parsed registry target. Credentials are resolved only on connection.
+pub struct RegistryTarget<'a> {
     value: &'a str,
     plaintext: bool,
     reference: Reference,
@@ -230,12 +241,25 @@ impl<'a> RegistryTarget<'a> {
         })
     }
 
+    pub fn source_destination(value: &'a str) -> Result<Self> {
+        let target = Self::parse(value, false)?;
+        ensure!(
+            target.reference.tag().is_some() && target.reference.digest().is_none(),
+            "source publication requires a tag destination without a digest"
+        );
+        Ok(target)
+    }
+
+    pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
+        Registry::connect(self.plaintext, self.reference, settings)
+    }
+
     fn repository(self) -> Result<CacheDestination<'a>> {
         let (_, rest) = self.value.split_once("://").unwrap();
         let (_, path) = rest.split_once('/').unwrap();
         ensure!(
             !path.contains([':', '@']),
-            "cache publication requires a repository without a tag or digest"
+            "cache access requires a repository without a tag or digest"
         );
         Ok(CacheDestination(self))
     }
@@ -268,17 +292,11 @@ impl<'a> RegistryTarget<'a> {
 impl Registry {
     /// Validate a source publication selector before resolving credentials.
     pub fn source_destination(value: &str, settings: &TransportSettings) -> Result<Self> {
-        let target = RegistryTarget::parse(value, false)?;
-        ensure!(
-            target.reference.tag().is_some() && target.reference.digest().is_none(),
-            "source publication requires a tag destination without a digest"
-        );
-        Self::connect(target.plaintext, target.reference, settings)
+        RegistryTarget::source_destination(value)?.connect(settings)
     }
 
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
-        let target = RegistryTarget::parse(value, false)?;
-        Self::connect(target.plaintext, target.reference, settings)
+        RegistryTarget::parse(value, false)?.connect(settings)
     }
 
     fn connect(
