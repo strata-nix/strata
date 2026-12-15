@@ -112,7 +112,7 @@ impl Compression {
         let possible = match self {
             Self::None => crate::nar::possible_size(size),
             // A standard frame header, block header and at least one data byte.
-            Self::Zstd => size >= 6 + 3 + 1,
+            Self::Zstd => size >= 10,
             // Stream header/footer, index and a nonempty, padded block.
             Self::Xz => size >= 12 + 12 + 8 + 8 + 4 && size.is_multiple_of(4),
         };

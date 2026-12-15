@@ -766,10 +766,9 @@ pub(super) async fn update_signatures(
     let size = publication_size(named.size, f.get("FileSize").copied())?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, manifest, data) =
-        narinfo_manifest(repository.0.tagged(hash.into()), settings, pool)
-            .await
-            .context("cannot read current signing target")?;
+    let (r, manifest, data) = narinfo_manifest(repository.0.tagged(hash.into()), settings, pool)
+        .await
+        .context("cannot read current signing target")?;
     let layer = &manifest.layers[0];
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
