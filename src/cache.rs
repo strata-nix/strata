@@ -201,11 +201,8 @@ impl ImportFields {
         if compression == Compression::None {
             check_file_hash(declared.file_hash, declared.raw.hash)?;
             declared.check_size(declared.raw.size)?;
-        } else {
-            ensure!(
-                declared.file_size != Some(0),
-                "native FileSize does not match encoded NAR"
-            );
+        } else if let Some(size) = declared.file_size {
+            compression.check_package_size(size)?;
         }
         Ok(declared)
     }
@@ -862,7 +859,8 @@ async fn put_narinfo_text(
     let fixed = text.len() - url.len();
     // With no FileSize, admit the shortest possible URL first. Finish
     // admission when the proof supplies the actual decimal width.
-    ensure_metadata_length((fixed + nar_key_len(n.size.max(1) as u64)) as u64)?;
+    let size = u64::try_from(n.size).unwrap_or(artifact::MIN_ZSTD_NAR_SIZE);
+    ensure_metadata_length((fixed + nar_key_len(size)) as u64)?;
     let deferred = (n.size < 0).then_some(fixed);
     let CacheDestination(repository, scope) = repository;
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
@@ -921,6 +919,7 @@ async fn publication_proof(
     );
     validate_proof_fields(raw, compression, proof)?;
     if let Some(fixed) = deferred {
+        compression.check_package_size(proof.encoded.size)?;
         ensure_metadata_length((fixed + nar_key_len(proof.encoded.size)) as u64)?;
     }
     descriptor.size = size;
@@ -1658,7 +1657,9 @@ fn stage_entries(
         if let Some(size) = known {
             i64::try_from(size).context("zstd FileSize exceeds OCI descriptor range")?;
         }
-        declared.rewrite.check(known.unwrap_or(1))?;
+        declared
+            .rewrite
+            .check(known.unwrap_or(artifact::MIN_ZSTD_NAR_SIZE))?;
         let end = offset
             .checked_add(text.len() as u64)
             .context("metadata staging offset overflow")?;
@@ -1698,15 +1699,19 @@ fn stage_entries(
         let stamp = stamp_of(&stat);
         // Reject a conflicting length before staging. The proof still binds
         // the bytes actually read, independently of this filesystem snapshot.
-        declared.check_size(stamp.size)?;
-        if compression == Compression::Zstd && declared.file_size.is_none() {
-            // Without FileSize, the opened file supplies the first exact width.
-            declared.rewrite.check(stamp.size)?;
-        } else if compression == Compression::None {
+        if compression == Compression::None {
             ensure!(
                 stamp.size == declared.raw.size,
                 "native NarSize does not match plain NAR"
             );
+        } else if declared.file_size.is_some() {
+            declared.check_size(stamp.size)?;
+        } else {
+            // Without FileSize, this is the first known encoded length.
+            compression.check_package_size(stamp.size)?;
+            if compression == Compression::Zstd {
+                declared.rewrite.check(stamp.size)?;
+            }
         }
         let snapshot = match snapshots.entry((stamp, compression)) {
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -2557,6 +2562,7 @@ mod tempfile_followup_tests {
         for (raw, encoded, reason) in [
             (97, 42, "invalid native NarSize"),
             (96, 5, "invalid cache NAR layer size"),
+            (96, 10, "invalid cache NAR layer size"),
         ] {
             let text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {raw}\nFileSize: {encoded}\nSig: new:bmV3\n",
@@ -2607,7 +2613,7 @@ mod tempfile_followup_tests {
                 .read_to_end(&mut encoded)
                 .unwrap();
             if case == "short-layer" {
-                encoded.truncate(5);
+                encoded.truncate(10);
             }
             let layer = artifact::config_descriptor(codec.media_type(), &encoded).unwrap();
             let size = if case == "bad-nar-size" {
@@ -2872,10 +2878,46 @@ mod publication_tests {
         assert_eq!(publication_size(-1, Some("0042")).unwrap(), 42);
         assert_eq!(publication_size(42, Some("42")).unwrap(), 42);
         assert!(publication_size(42, Some("43")).is_err());
-        assert!(publication_size(5, None).is_err());
+        assert!(publication_size(10, None).is_err());
         assert!(publication_size(-1, Some("5")).is_err());
         assert!(publication_size(-1, Some("-1")).is_err());
         assert!(publication_size(-1, Some("9223372036854775808")).is_err());
+    }
+
+    #[test]
+    fn native_url_without_file_size_checks_observed_proof_length() {
+        let repo = "oci+http://127.0.0.1:1/cache";
+        let uploads = UploadProofs::default();
+        let _publication = uploads.begin();
+        let hash = "a".repeat(32);
+        let proof = NarProof {
+            encoded: FileIdentity {
+                hash: [0; 32],
+                size: 10,
+            },
+            raw: oci_transport::reader_identity(&mut nar::regular_file().as_slice()).unwrap(),
+            compression: Compression::Zstd,
+        };
+        uploads
+            .remember(repo, &RegistryAuth::Anonymous, &proof)
+            .unwrap();
+        let text = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
+            nix_base32(&proof.encoded.hash),
+            proof.raw.digest(),
+            proof.raw.size
+        );
+        let error = runtime()
+            .unwrap()
+            .block_on(put_narinfo_text(
+                CacheDestination::parse(repo).unwrap(),
+                &Default::default(),
+                &hash,
+                text,
+                Some(&uploads),
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid cache NAR layer size");
     }
 
     #[test]
@@ -3046,8 +3088,8 @@ mod staging_tests {
             ),
             ("zstd", 96, Some(i64::MAX as u64), mismatch),
             ("xz", 96, Some(oversized), mismatch),
-            ("zstd", 96, None, mismatch),
-            ("xz", 96, None, mismatch),
+            ("zstd", 96, None, "invalid cache NAR layer size"),
+            ("xz", 96, None, "invalid cache NAR layer size"),
         ] {
             let mut text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar\nCompression: {codec}\nNarHash: {}\nNarSize: {size}\n",
@@ -3058,7 +3100,7 @@ mod staging_tests {
             }
             std::fs::write(&record, &text).unwrap();
             // Only admitted records should reach the empty file.
-            let admitted = expected == mismatch;
+            let admitted = expected == mismatch || expected == "invalid cache NAR layer size";
             if admitted {
                 File::create(&payload).unwrap();
             }
@@ -3069,6 +3111,68 @@ mod staging_tests {
                 .unwrap();
             assert_eq!(error.to_string(), expected);
             assert_eq!(budget.used, if admitted { text.len() as u64 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn compressed_import_rejects_impossible_lengths_at_first_known_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let hash = "a".repeat(32);
+        let record = dir.path().join(format!("{hash}.narinfo"));
+        let missing_stage = dir.path().join("absent");
+        for (codec, size) in [("zstd", 10), ("xz", 44), ("xz", 48), ("xz", 53)] {
+            std::fs::write(dir.path().join("nar"), vec![0; size]).unwrap();
+            for declared in [true, false] {
+                let mut text = format!(
+                    "StorePath: /nix/store/{hash}-item\nURL: nar\nCompression: {codec}\nNarHash: {}\nNarSize: 96\n",
+                    digest(b"nar")
+                );
+                if declared {
+                    text.push_str(&format!("FileSize: {size}\n"));
+                }
+                std::fs::write(&record, &text).unwrap();
+                let mut metadata = tempfile::tempfile().unwrap();
+                let mut budget = StagingBudget::new(&metadata).unwrap();
+                let error = stage_entries(&files, Some(&missing_stage), &mut metadata, &mut budget)
+                    .err()
+                    .unwrap();
+                assert_eq!(error.to_string(), "invalid cache NAR layer size");
+                assert_eq!(budget.used, if declared { 0 } else { text.len() as u64 });
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_import_accepts_concatenated_frames_with_or_without_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let raw = nar::regular_file();
+        let hash = "a".repeat(32);
+        for (codec, name) in [(Compression::Zstd, "zstd"), (Compression::Xz, "xz")] {
+            let mut encoded = Vec::new();
+            for mut part in raw.chunks(raw.len() / 2) {
+                encode(oci_transport::spool(&mut part).unwrap(), codec)
+                    .unwrap()
+                    .read_to_end(&mut encoded)
+                    .unwrap();
+            }
+            std::fs::write(dir.path().join("nar"), &encoded).unwrap();
+            for optional in [String::new(), format!("FileSize: {}\n", encoded.len())] {
+                let text = format!(
+                    "StorePath: /nix/store/{hash}-item\nURL: nar\nCompression: {name}\nNarHash: {}\nNarSize: {}\n{optional}",
+                    digest(&raw),
+                    raw.len()
+                );
+                std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
+                let mut metadata = tempfile::tempfile().unwrap();
+                let mut budget = StagingBudget::new(&metadata).unwrap();
+                let (entries, _) =
+                    stage_entries(&files, Some(dir.path()), &mut metadata, &mut budget).unwrap();
+                let snapshot = &entries.values().next().unwrap().snapshot;
+                assert_eq!(snapshot.original.encoded.digest(), digest(&encoded));
+                assert_eq!(snapshot.normalized.raw.digest(), digest(&raw));
+            }
         }
     }
 
@@ -3125,17 +3229,14 @@ mod staging_tests {
                 let error = stage_entries(&files, staging, &mut metadata, &mut budget)
                     .err()
                     .unwrap();
-                assert_eq!(
-                    error.to_string(),
-                    "native FileSize does not match encoded NAR"
-                );
+                assert_eq!(error.to_string(), "invalid cache NAR layer size");
                 assert_eq!(budget.used, 0);
             }
         }
         std::fs::write(dir.path().join("nar.zst"), b"short").unwrap();
         std::fs::write(
             path,
-            format!("{base}NarHash: {}\nFileSize: 6\n", digest(b"a")),
+            format!("{base}NarHash: {}\nFileSize: 60\n", digest(b"a")),
         )
         .unwrap();
         let error = stage_entries(&files, None, &mut metadata, &mut budget)
@@ -3237,8 +3338,41 @@ mod staging_tests {
     }
 
     #[test]
+    fn unknown_zstd_width_rejects_before_metadata_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let hash = "a".repeat(32);
+        let record = dir.path().join(format!("{hash}.narinfo"));
+        for (codec, optional) in [("zstd", ""), ("none", ""), ("xz", "FileSize: 128\n")] {
+            let mut text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: absent\nCompression: {codec}\nNarHash: {}\nNarSize: 96\n{optional}Extra: \n",
+                digest(b"nar")
+            );
+            // Leave room for all but one digit of the shortest rewritten record.
+            let fields = fields(&text).unwrap();
+            let rewrite =
+                ImportRewriteLength::new(&text, &fields, Compression::parse(codec).unwrap());
+            let padding = MAX_METADATA_BYTES as usize + 1 - rewrite.length(10);
+            text.pop();
+            text.push_str(&"x".repeat(padding));
+            text.push('\n');
+            std::fs::write(&record, text).unwrap();
+            let mut metadata = tempfile::tempfile().unwrap();
+            let mut budget = StagingBudget::new(&metadata).unwrap();
+            let error = stage_entries(&files, Some(dir.path()), &mut metadata, &mut budget)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
+            assert_eq!(budget.used, 0);
+        }
+    }
+
+    #[test]
     fn original_identity_and_final_width_rejections_precede_normalized_reads() {
-        let raw = oci_transport::spool(&mut nar::regular_file().as_slice()).unwrap();
+        // Two digits fit at intake. The real zstd output needs at least three.
+        let contents = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let raw = oci_transport::spool(&mut nar::regular_file_with_contents(contents).as_slice())
+            .unwrap();
         let mut input = encode(raw, Compression::Xz).unwrap();
         let proof = NarProof::inspect(&mut input, Compression::Xz).unwrap();
         let mut declared = ImportFields {
@@ -3249,7 +3383,7 @@ mod staging_tests {
             file_hash: Some(proof.encoded.hash),
             file_size: Some(proof.encoded.size),
             rewrite: ImportRewriteLength {
-                fixed: MAX_METADATA_BYTES as usize - nar_key_len(1),
+                fixed: MAX_METADATA_BYTES as usize - nar_key_len(10),
                 file_size: false,
             },
         };
@@ -3258,7 +3392,7 @@ mod staging_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut output = File::create(dir.path().join("normalized.zst")).unwrap();
         let mut budget = StagingBudget::new(&output).unwrap();
-        declared.rewrite.check(1).unwrap();
+        declared.rewrite.check(10).unwrap();
         for expected in [
             "native NarHash does not match decoded NAR",
             "Strata metadata exceeds 16 MiB limit",

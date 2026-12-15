@@ -255,12 +255,10 @@ impl ResolvedSource {
             "unsupported legacy source config"
         );
         ensure!(layer.size > 0, "empty source layer");
-        if compression == Compression::None {
-            ensure!(
-                nar::possible_size(layer.size as u64),
-                "invalid source narSize"
-            );
-        }
+        ensure!(
+            compression.possible_nar_size(layer.size as u64),
+            "invalid source NAR layer size"
+        );
         // A declaration may disprove a lock. Only Nix can accept the fetched object.
         if let (Compression::None, Some(hash)) = (compression, uri_hash) {
             let declared = descriptor_identity(layer, None)?;
@@ -470,8 +468,11 @@ mod tests {
                 200,
                 serde_json::to_vec(&external).unwrap(),
             )]);
+            let reference = format!("{repo}:fixture");
+            let request = SourceRequest::parse(&reference, None).unwrap();
+            let (resolved, _) = rt.block_on(request.resolve(&Default::default())).unwrap();
             let error = rt
-                .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                .block_on(resolved.fetch(SourceRead::Standalone(None)))
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);
             server.join().unwrap();
@@ -484,9 +485,22 @@ mod tests {
                 "empty source layer",
             );
         }
+        for (codec, size) in [
+            (Compression::Zstd, 10),
+            (Compression::Xz, 44),
+            (Compression::Xz, 48),
+            (Compression::Xz, 53),
+        ] {
+            check(
+                SOURCE_CONFIG_V2,
+                codec.media_type(),
+                size,
+                "invalid source NAR layer size",
+            );
+        }
         for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
             for size in [88, 97, 104] {
-                check(kind, NAR, size, "invalid source narSize");
+                check(kind, NAR, size, "invalid source NAR layer size");
             }
         }
     }
@@ -495,7 +509,10 @@ mod tests {
     fn impossible_compressed_source_hash_stops_before_body() {
         let rt = runtime().unwrap();
         for compression in [Compression::Xz, Compression::Zstd] {
-            let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
+            let source =
+                PreparedSource::from_reader(&mut nar::regular_file().as_slice(), compression)
+                    .unwrap();
+            let layer = source.proof.descriptor().unwrap();
             let config = serde_json::json!({"version":2,"narSize":144,"narHash":"different"});
             let config = serde_json::to_vec(&config).unwrap();
             let (inline, _) =
@@ -549,7 +566,10 @@ mod tests {
     fn compressed_source_rejects_invalid_size_before_transfer() {
         let rt = runtime().unwrap();
         for compression in [Compression::Xz, Compression::Zstd] {
-            let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
+            let source =
+                PreparedSource::from_reader(&mut nar::regular_file().as_slice(), compression)
+                    .unwrap();
+            let layer = source.proof.descriptor().unwrap();
             for (size, expected) in [
                 (0, "invalid source narSize"),
                 (88, "invalid source narSize"),

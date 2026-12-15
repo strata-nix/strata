@@ -84,6 +84,11 @@ fn present_data<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<S
     String::deserialize(d).map(Some)
 }
 
+// A six-byte zstd frame header and three-byte block header leave only
+// one byte in a ten-byte frame. Raw or repeated bytes cannot supply the
+// NAR magic that way, and a compressed block needs at least two bytes.
+pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 11;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Compression {
     None,
@@ -106,17 +111,18 @@ impl Compression {
             Self::Xz => "application/vnd.nix.nar+xz",
         }
     }
-    // Necessary framing bounds for a nonempty package, independent of the
-    // decoded identity. The decoder still owns actual frame validation.
-    pub(crate) fn check_package_size(self, size: u64) -> Result<()> {
-        let possible = match self {
+    // Necessary bounds only. The decoder still owns frame validation.
+    pub(crate) fn possible_nar_size(self, size: u64) -> bool {
+        match self {
             Self::None => crate::nar::possible_size(size),
-            // A standard frame header, block header and at least one data byte.
-            Self::Zstd => size >= 10,
-            // Stream header/footer, index and a nonempty, padded block.
-            Self::Xz => size >= 12 + 12 + 8 + 8 + 4 && size.is_multiple_of(4),
-        };
-        ensure!(possible, "invalid cache NAR layer size");
+            Self::Zstd => size >= MIN_ZSTD_NAR_SIZE,
+            // xz header/footer (24), index (8), LZMA2 block header (12),
+            // and at least five bytes of chunk data and terminator, padded to 8.
+            Self::Xz => size >= 52 && size.is_multiple_of(4),
+        }
+    }
+    pub(crate) fn check_package_size(self, size: u64) -> Result<()> {
+        ensure!(self.possible_nar_size(size), "invalid cache NAR layer size");
         Ok(())
     }
     pub(crate) fn from_media_type(value: &str) -> Result<Self> {
@@ -362,9 +368,13 @@ mod tests {
             (Compression::None, 97),
             (Compression::Zstd, 5),
             (Compression::Zstd, 9),
+            (Compression::Zstd, 10),
             (Compression::Xz, 11),
             (Compression::Xz, 40),
+            (Compression::Xz, 44),
             (Compression::Xz, 45),
+            (Compression::Xz, 48),
+            (Compression::Xz, 53),
         ] {
             let media = codec.media_type();
             let layer = config_descriptor(media, &vec![0; size]).unwrap();

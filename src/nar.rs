@@ -133,6 +133,11 @@ pub(crate) fn validate(reader: &mut dyn Read) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn regular_file() -> Vec<u8> {
+    regular_file_with_contents("hello")
+}
+
+#[cfg(test)]
+pub(crate) fn regular_file_with_contents(contents: &str) -> Vec<u8> {
     let mut nar = Vec::new();
     for value in [
         "nix-archive-1",
@@ -140,7 +145,7 @@ pub(crate) fn regular_file() -> Vec<u8> {
         "type",
         "regular",
         "contents",
-        "hello",
+        contents,
         ")",
     ] {
         nar.extend_from_slice(&(value.len() as u64).to_le_bytes());

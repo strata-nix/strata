@@ -1360,7 +1360,12 @@ fn compressed_receipts_require_possible_sizes_before_availability() {
             .unwrap()
             .read_to_end(&mut encoded)
             .unwrap();
-        for len in [5, encoded.len()] {
+        let impossible = if codec == Compression::Zstd {
+            &[5, 10][..]
+        } else {
+            &[5, 44, 48, 53][..]
+        };
+        for len in impossible.iter().copied().chain([encoded.len()]) {
             let layer = artifact::config_descriptor(codec.media_type(), &encoded[..len]).unwrap();
             let text = format!(
                 "StorePath: {path}\nNarSize: {}\nNarHash: {}\nURL: {}\nCompression: {name}\n",
@@ -1593,14 +1598,21 @@ fn narinfo_publication_rejects_decidable_errors_before_proof_lookup() {
     let url = format!("nar/{}.nar.zst", "0".repeat(52));
     let base = format!("StorePath: /nix/store/{h}-test\nURL: {url}\nCompression: zstd\n");
     let raw = format!("NarHash: sha256:{}\nNarSize: 96\n", "0".repeat(52));
-    let mut large = format!("{raw}FileSize: 10\nExtra: ");
+    let mut large = format!("{raw}FileSize: 100\nExtra: ");
     large.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - base.len() - large.len() - 1));
     large.push('\n');
+    // An unknown size still needs two digits in the rewritten URL.
+    let mut unknown = format!("{raw}Extra: ");
+    let one_digit = "nar/-.nar".len() + 64 + 1;
+    let fixed = base.len() - url.len() + unknown.len() + 1;
+    unknown.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - fixed - one_digit));
+    unknown.push('\n');
     for (suffix, expected) in [
         (large, "Strata metadata exceeds 16 MiB limit"),
+        (unknown, "Strata metadata exceeds 16 MiB limit"),
         (format!("{raw}FileSize: 0\n"), "empty zstd NAR"),
         (
-            format!("{raw}FileSize: 5\n"),
+            format!("{raw}FileSize: 10\n"),
             "invalid cache NAR layer size",
         ),
         (
