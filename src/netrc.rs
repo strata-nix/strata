@@ -4,8 +4,8 @@ use std::{
     fs::{File, Metadata},
     io::{Read, Write},
     ops::Range,
-    os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
 };
 
 // Nix/curl machine matching uses the hostname, without the registry port.
@@ -308,55 +308,83 @@ struct Editor {
     original: Option<Metadata>,
     text: String,
 }
-impl Editor {
-    fn open(configured: &Path, selected: &Path) -> Result<Self> {
-        use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
-        let uid = rustix::process::geteuid().as_raw();
+
+/// A locally eligible edit matching the exact native Nix setting.
+/// The file is opened and locked only when the edit is performed.
+pub struct NetrcEdit<'a> {
+    host: &'a str,
+    parent: &'a Path,
+    name: &'a std::ffi::OsStr,
+}
+
+fn edit_uid() -> Result<u32> {
+    let uid = rustix::process::geteuid().as_raw();
+    ensure!(
+        uid != 0,
+        "credential edits require a non-root user-managed netrc file"
+    );
+    Ok(uid)
+}
+
+impl RegistryHost {
+    pub fn edit<'a, P: AsRef<Path>>(
+        &'a self,
+        selected: &'a Path,
+        configured: impl FnOnce() -> Result<P>,
+    ) -> Result<NetrcEdit<'a>> {
+        edit_uid()?;
+        ensure!(selected.is_absolute(), "netrc path must be absolute");
+        // Components normalizes repeated separators and dots. Check the spelling first.
+        let bytes = selected.as_os_str().as_bytes();
         ensure!(
-            uid != 0,
-            "credential edits require a non-root user-managed netrc file"
-        );
-        ensure!(
-            selected.is_absolute() && selected.as_os_str() == configured.as_os_str(),
-            "explicit --netrc-file must exactly match the absolute native Nix netrc-file setting"
-        );
-        let normalized: PathBuf = selected.components().collect();
-        ensure!(
-            normalized.as_os_str() == selected.as_os_str(),
+            bytes[1..]
+                .split(|&b| b == b'/')
+                .all(|part| !matches!(part, b"" | b"." | b"..")),
             "netrc path must be normalized"
         );
-        let parent_path = selected
+        let parent = selected
             .parent()
             .context("netrc file requires a private parent directory")?;
         let name = selected
             .file_name()
-            .context("netrc file requires a filename")?
-            .to_os_string();
+            .context("netrc file requires a filename")?;
+        ensure!(
+            selected.as_os_str() == configured()?.as_ref().as_os_str(),
+            "explicit --netrc-file must exactly match the absolute native Nix netrc-file setting"
+        );
+        Ok(NetrcEdit {
+            host: &self.0,
+            parent,
+            name,
+        })
+    }
+}
+
+impl Editor {
+    fn open(edit: &NetrcEdit<'_>) -> Result<Self> {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+        // The caller may have waited for interactive input since selection.
+        let uid = edit_uid()?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut parent =
             File::from(open("/", flags, Mode::empty()).context("unable to open netrc parent")?);
-        for component in parent_path.components() {
-            match component {
-                Component::RootDir => continue,
-                Component::Normal(name) => {
-                    // Ancestor UIDs can be unmapped in user namespaces. The
-                    // no-follow traversal anchors the final private directory;
-                    // that directory and the target still require our UID.
-                    validate_ancestor_mode(parent.metadata()?.mode())?;
-                    parent = File::from(
-                        openat(&parent, name, flags, Mode::empty())
-                            .context("netrc parent must contain no symlinks")?,
-                    );
-                }
-                _ => bail!("netrc path must contain only normal absolute components"),
-            }
+        // The absolute path was checked above. Descend from the open root.
+        for name in edit.parent.iter().skip(1) {
+            // Ancestor UIDs can be unmapped in user namespaces. The
+            // no-follow traversal anchors the final private directory;
+            // that directory and the target still require our UID.
+            validate_ancestor_mode(parent.metadata()?.mode())?;
+            parent = File::from(
+                openat(&parent, name, flags, Mode::empty())
+                    .context("netrc parent must contain no symlinks")?,
+            );
         }
         validate_parent(&parent.metadata()?, uid)?;
         flock(&parent, FlockOperation::LockExclusive).context("unable to lock netrc directory")?;
         validate_parent(&parent.metadata()?, uid)?;
         let mut editor = Self {
             parent,
-            name,
+            name: edit.name.to_owned(),
             uid,
             original: None,
             text: String::new(),
@@ -493,6 +521,17 @@ impl RegistryHost {
         username: &str,
         password: &str,
     ) -> Result<()> {
+        self.edit(selected, || Ok(configured))?
+            .login(username, password)
+    }
+
+    pub fn logout(&self, configured: &Path, selected: &Path) -> Result<bool> {
+        self.edit(selected, || Ok(configured))?.logout()
+    }
+}
+
+impl NetrcEdit<'_> {
+    pub fn login(&self, username: &str, password: &str) -> Result<()> {
         ensure!(
             !username.is_empty()
                 && !password.is_empty()
@@ -500,11 +539,11 @@ impl RegistryHost {
                 && !password.contains('\0'),
             "registry username and password must be nonempty and contain no NUL bytes"
         );
-        let editor = Editor::open(configured, selected)?;
+        let editor = Editor::open(self)?;
         let document = Document::parse(&editor.text)?;
         document.check_editable()?;
         let mut text = editor.text.clone();
-        if let Some(entry) = document.selected(&self.0) {
+        if let Some(entry) = document.selected(self.host) {
             let mut replacements = vec![
                 (document.tokens[entry.login].span.clone(), quoted(username)),
                 (
@@ -519,7 +558,7 @@ impl RegistryHost {
         } else {
             let stanza = format!(
                 "machine {}\nlogin {}\npassword {}\n",
-                quoted(&self.0),
+                quoted(self.host),
                 quoted(username),
                 quoted(password)
             );
@@ -545,11 +584,11 @@ impl RegistryHost {
         Ok(())
     }
 
-    pub fn logout(&self, configured: &Path, selected: &Path) -> Result<bool> {
-        let editor = Editor::open(configured, selected)?;
+    pub fn logout(&self) -> Result<bool> {
+        let editor = Editor::open(self)?;
         let document = Document::parse(&editor.text)?;
         document.check_editable()?;
-        let Some(entry) = document.selected(&self.0) else {
+        let Some(entry) = document.selected(self.host) else {
             return Ok(false);
         };
         let mut text = editor.text.clone();
@@ -565,6 +604,7 @@ impl RegistryHost {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
 
     #[test]
     fn host_selection_quotes_comments_and_no_default() {
@@ -670,6 +710,37 @@ mod tests {
     }
 
     #[test]
+    fn invalid_edit_paths_precede_settings() {
+        let host = RegistryHost::parse("registry.example").unwrap();
+        for path in [
+            "relative",
+            "/",
+            "/private/./netrc",
+            "/private/../netrc",
+            "/private/netrc/",
+        ] {
+            assert!(
+                host.edit(Path::new(path), || -> Result<PathBuf> {
+                    panic!("unexpected settings query for {path}")
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_edits_require_exact_normalized_paths() {
+        let (_dir, file) = fixture();
+        let dotted = file.parent().unwrap().join("./registry.netrc");
+        assert_eq!(file, dotted);
+        for (configured, selected) in [(&dotted, &file), (&dotted, &dotted)] {
+            assert!(login("registry.example", configured, selected, "u", "p").is_err());
+            assert!(logout("registry.example", configured, selected).is_err());
+        }
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn explicit_private_file_checks() {
         if !nonroot() {
             return;
@@ -747,7 +818,9 @@ mod tests {
         assert!(login("registry.example", &file, &file, "user", "password").is_err());
         std::fs::remove_dir(&file).unwrap();
         login("registry.example", &file, &file, "user", "password").unwrap();
-        let editor = Editor::open(&file, &file).unwrap();
+        let host = RegistryHost::parse("registry.example").unwrap();
+        let edit = host.edit(&file, || Ok(&file)).unwrap();
+        let editor = Editor::open(&edit).unwrap();
         let external = "# another ordinary editor changed this file\n";
         std::fs::write(&file, external).unwrap();
         assert!(editor.write("replacement").is_err());

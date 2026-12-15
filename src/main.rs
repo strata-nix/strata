@@ -821,14 +821,11 @@ fn main() -> Result<()> {
                     password_stdin,
                 },
         } => {
-            let (host, netrc) = registry_settings(&host)?;
-            ensure!(
-                netrc == selected,
-                "--netrc-file must match the native Nix netrc-file setting"
-            );
+            let host = strata::RegistryHost::parse(&host)?;
+            let edit = host.edit(&selected, || nix_setting("netrc-file"))?;
             let username = login_username(username)?;
             let password = login_password(password_stdin)?;
-            host.login(&netrc, &selected, &username, &password)?;
+            edit.login(&username, &password)?;
             println!("Credentials saved locally; registry access has not been verified.");
         }
         Commands::Registry {
@@ -838,8 +835,9 @@ fn main() -> Result<()> {
                     netrc_file: selected,
                 },
         } => {
-            let (host, netrc) = registry_settings(&host)?;
-            if host.logout(&netrc, &selected)? {
+            let host = strata::RegistryHost::parse(&host)?;
+            let edit = host.edit(&selected, || nix_setting("netrc-file"))?;
+            if edit.logout()? {
                 println!("Credentials removed locally.");
             } else {
                 println!("No matching local credentials.");

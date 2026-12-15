@@ -1603,7 +1603,10 @@ fn stage_entries(
             narinfo_syntax::receipt_fields(&text)?
         };
         let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-        let url = f.get("URL").context("missing NAR URL")?;
+        let url = f
+            .get("URL")
+            .filter(|url| !url.is_empty())
+            .context("missing NAR URL")?;
         let path = Path::new(url).to_owned();
         let basename = f
             .get("StorePath")
@@ -2810,6 +2813,27 @@ mod staging_tests {
                 assert_eq!(error.to_string(), "narinfo store path mismatch");
                 assert_eq!(budget.used, 0);
             }
+        }
+    }
+
+    #[test]
+    fn empty_import_url_precedes_earlier_payload_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        for (hash, url) in [("a".repeat(32), "absent.nar.zst"), ("b".repeat(32), "")] {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nNarHash: {}\nNarSize: 1\nReferences: \n",
+                digest(b"a")
+            );
+            std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
+        }
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        for staging in [None, Some(dir.path())] {
+            let mut metadata = tempfile::tempfile().unwrap();
+            let mut budget = StagingBudget::new(&metadata).unwrap();
+            let error = stage_entries(&files, staging, &mut metadata, &mut budget)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "missing NAR URL");
         }
     }
 

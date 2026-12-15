@@ -76,9 +76,7 @@ impl<R: Read> Read for Reader<R> {
 
 pub(crate) fn identity(file: &mut std::fs::File) -> Result<crate::FileIdentity> {
     file.rewind()?;
-    let result = oci_transport::reader_identity(&mut Reader(&mut *file))?;
-    file.rewind()?;
-    Ok(result)
+    oci_transport::reader_identity(&mut Reader(file))
 }
 
 #[cfg(test)]

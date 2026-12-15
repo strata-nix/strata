@@ -30,7 +30,8 @@ mod nar;
 mod narinfo_syntax;
 mod netrc;
 pub use netrc::{
-    RegistryHost, login as registry_login, logout as registry_logout, status as registry_status,
+    NetrcEdit, RegistryHost, login as registry_login, logout as registry_logout,
+    status as registry_status,
 };
 #[cfg(test)]
 use oci_client::token_cache::RegistryOperation;

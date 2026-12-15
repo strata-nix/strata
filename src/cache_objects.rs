@@ -93,10 +93,9 @@ fn tag(key: &str) -> String {
 
 fn metadata_identity(file: &mut File) -> Result<crate::FileIdentity> {
     file.rewind()?;
-    let mut input = crate::interrupt::Reader(&mut *file).take(crate::MAX_METADATA_BYTES + 1);
+    let mut input = crate::interrupt::Reader(file).take(crate::MAX_METADATA_BYTES + 1);
     let identity = oci_transport::reader_identity(&mut input)?;
     crate::ensure_metadata_length(identity.size)?;
-    file.rewind()?;
     Ok(identity)
 }
 
@@ -118,10 +117,7 @@ pub(crate) async fn put(
     let r = repository.tagged(tag(key)).open(settings, pool).await?;
     crate::interrupt::check()?;
     if !r.available(&descriptor).await? {
-        // Inspected files were rewound. Callback spools are still at EOF.
-        if encoded.is_some() {
-            file.rewind()?;
-        }
+        file.rewind()?;
         r.transport
             .push_positioned_blob_file(&r.reference, file, &descriptor)
             .await?;
@@ -436,15 +432,18 @@ mod tests {
     }
 
     #[test]
-    fn metadata_identity_hashes_the_last_allowed_byte_and_rewinds() {
+    fn auxiliary_identities_hash_through_the_last_byte_and_leave_eof() {
         use std::io::Write;
         let mut file = tempfile::tempfile().unwrap();
         file.set_len(crate::MAX_METADATA_BYTES - 1).unwrap();
         file.seek(std::io::SeekFrom::End(0)).unwrap();
         file.write_all(b"x").unwrap();
         let expected = crate::file_identity(&mut file).unwrap();
+        file.seek(std::io::SeekFrom::Start(7)).unwrap();
         assert_eq!(metadata_identity(&mut file).unwrap(), expected);
-        assert_eq!(file.stream_position().unwrap(), 0);
+        assert_eq!(file.stream_position().unwrap(), expected.size);
+        assert_eq!(crate::interrupt::identity(&mut file).unwrap(), expected);
+        assert_eq!(file.stream_position().unwrap(), expected.size);
     }
 
     #[test]
