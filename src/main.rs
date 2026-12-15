@@ -92,7 +92,7 @@ enum RegistryCommand {
     Login {
         host: String,
         /// Explicit target; must match Nix's resolved netrc-file setting
-        #[arg(long)]
+        #[arg(long, value_parser = setting_path)]
         netrc_file: PathBuf,
         #[arg(long)]
         username: Option<String>,
@@ -103,25 +103,27 @@ enum RegistryCommand {
     /// Remove this host's credentials from the explicitly selected native file
     Logout {
         host: String,
-        #[arg(long)]
+        #[arg(long, value_parser = setting_path)]
         netrc_file: PathBuf,
     },
     /// Report local credential presence without contacting the registry
     Status { host: String },
 }
-fn nix_setting_output(output: &[u8]) -> Result<String> {
-    let path = std::str::from_utf8(output)
-        .context("Nix setting is not UTF-8")?
-        .trim_end_matches(['\r', '\n']);
+fn setting_path(path: &str) -> Result<PathBuf> {
     ensure!(
         !path.contains(['\r', '\n', '\0']),
-        "unexpected Nix setting output"
+        "unexpected character in Nix setting path"
     );
     Ok(path.into())
 }
+
+fn nix_setting_output(output: &[u8]) -> Result<PathBuf> {
+    let value = std::str::from_utf8(output).context("Nix setting is not UTF-8")?;
+    setting_path(value.trim_end_matches(['\r', '\n']))
+}
 const HELPER_SETTING: &str = "strata-credential-helpers";
 
-fn nix_setting(name: &str) -> Result<String> {
+fn nix_setting(name: &str) -> Result<PathBuf> {
     let output = Command::new("nix")
         .args([
             "--extra-experimental-features",
@@ -609,18 +611,13 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
 }
 fn registry_settings(host: &str) -> Result<(strata::RegistryHost, PathBuf)> {
     let host = strata::RegistryHost::parse(host)?;
-    Ok((host, nix_setting("netrc-file")?.into()))
+    Ok((host, nix_setting("netrc-file")?))
 }
 
 fn login_username(value: Option<String>) -> Result<String> {
     if let Some(value) = value {
-        ensure!(!value.is_empty(), "username is required");
         return Ok(value);
     }
-    ensure!(
-        std::io::stdin().is_terminal(),
-        "--username is required without an interactive terminal"
-    );
     eprint!("Username: ");
     std::io::stderr().flush()?;
     let mut value = String::new();
@@ -643,16 +640,12 @@ fn login_password(from_stdin: bool) -> Result<String> {
         }
         value
     } else {
-        ensure!(
-            std::io::stdin().is_terminal(),
-            "use --password-stdin without an interactive terminal"
-        );
         rpassword::prompt_password("Password or PAT: ").context("read password from terminal")?
     };
     ensure!(!value.is_empty(), "password or PAT is required");
     Ok(value)
 }
-fn validate_login_input(command: &Commands, interactive: bool) -> Result<()> {
+fn validate_login_input(command: &Commands, is_terminal: impl FnOnce() -> bool) -> Result<()> {
     if let Commands::Registry {
         command:
             RegistryCommand::Login {
@@ -666,21 +659,20 @@ fn validate_login_input(command: &Commands, interactive: bool) -> Result<()> {
             username.as_ref().is_none_or(|u| !u.is_empty()),
             "username is required"
         );
-        ensure!(
-            interactive || username.is_some(),
-            "--username is required without an interactive terminal"
-        );
-        ensure!(
-            interactive || *password_stdin,
-            "use --password-stdin without an interactive terminal"
-        );
+        if (username.is_none() || !password_stdin) && !is_terminal() {
+            ensure!(
+                username.is_some(),
+                "--username is required without an interactive terminal"
+            );
+            anyhow::bail!("use --password-stdin without an interactive terminal");
+        }
     }
     Ok(())
 }
 fn main() -> Result<()> {
     // Clap handles help, version and invalid invocations before consulting Nix.
     let cli = Cli::parse();
-    validate_login_input(&cli.command, std::io::stdin().is_terminal())?;
+    validate_login_input(&cli.command, || std::io::stdin().is_terminal())?;
     match cli.command {
         Commands::Source {
             command:
@@ -975,10 +967,34 @@ mod tests {
     fn nix_resolved_netrc_path() {
         assert_eq!(
             nix_setting_output(b"/secure/registry credentials.netrc\n").unwrap(),
-            "/secure/registry credentials.netrc"
+            Path::new("/secure/registry credentials.netrc")
         );
         assert!(nix_setting_output(b"first\nsecond\n").is_err());
     }
+    #[test]
+    fn edit_paths_must_be_representable_by_nix_settings() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        for action in ["login", "logout"] {
+            let parse = |path: &OsStr| {
+                Cli::try_parse_from(
+                    ["strata", "registry", action, "example.com", "--netrc-file"]
+                        .map(OsStr::new)
+                        .into_iter()
+                        .chain([path]),
+                )
+            };
+            for path in [
+                b"/private/\xff".as_slice(),
+                b"/private/a\rb",
+                b"/private/a\nb",
+                b"/private/a\n",
+            ] {
+                assert!(parse(OsStr::from_bytes(path)).is_err(), "{action} {path:?}");
+            }
+            parse(OsStr::new("/private/α b\t ")).unwrap();
+        }
+    }
+
     #[test]
     fn command_parse_and_help() {
         use clap::error::ErrorKind;
@@ -1036,11 +1052,18 @@ mod tests {
             "/private/netrc",
         ];
         let cli = Cli::try_parse_from(login).unwrap();
-        assert!(validate_login_input(&cli.command, false).is_err());
+        assert!(validate_login_input(&cli.command, || false).is_err());
+        validate_login_input(&cli.command, || true).unwrap();
+
+        let cli = Cli::try_parse_from(login.into_iter().chain(["--username", "user"])).unwrap();
+        assert!(validate_login_input(&cli.command, || false).is_err());
 
         let credentials = ["--username", "user", "--password-stdin"];
         let cli = Cli::try_parse_from(login.into_iter().chain(credentials)).unwrap();
-        validate_login_input(&cli.command, false).unwrap();
+        let no_probe = || panic!("unexpected stdin terminal query");
+        validate_login_input(&cli.command, no_probe).unwrap();
+        let cli = Cli::try_parse_from(["strata", "registry", "status", "example.com"]).unwrap();
+        validate_login_input(&cli.command, no_probe).unwrap();
     }
     #[test]
     fn invalid_source_attributes_are_rejected_locally() {

@@ -201,6 +201,11 @@ impl ImportFields {
         if compression == Compression::None {
             check_file_hash(declared.file_hash, declared.raw.hash)?;
             declared.check_size(declared.raw.size)?;
+        } else {
+            ensure!(
+                declared.file_size != Some(0),
+                "native FileSize does not match encoded NAR"
+            );
         }
         Ok(declared)
     }
@@ -1607,7 +1612,12 @@ fn stage_entries(
             .get("URL")
             .filter(|url| !url.is_empty())
             .context("missing NAR URL")?;
-        let path = Path::new(url).to_owned();
+        let path = Path::new(url);
+        ensure!(
+            path.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "cache path must be relative without traversal"
+        );
         let basename = f
             .get("StorePath")
             .context("missing StorePath")?
@@ -1650,7 +1660,7 @@ fn stage_entries(
             ImportMetadata {
                 metadata: offset..end,
                 metadata_stamp,
-                path,
+                path: path.to_owned(),
                 compression,
                 declared,
                 references,
@@ -2817,23 +2827,31 @@ mod staging_tests {
     }
 
     #[test]
-    fn empty_import_url_precedes_earlier_payload_opens() {
-        let dir = tempfile::tempdir().unwrap();
-        for (hash, url) in [("a".repeat(32), "absent.nar.zst"), ("b".repeat(32), "")] {
-            let text = format!(
-                "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nNarHash: {}\nNarSize: 1\nReferences: \n",
-                digest(b"a")
-            );
-            std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
-        }
-        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
-        for staging in [None, Some(dir.path())] {
-            let mut metadata = tempfile::tempfile().unwrap();
-            let mut budget = StagingBudget::new(&metadata).unwrap();
-            let error = stage_entries(&files, staging, &mut metadata, &mut budget)
-                .err()
-                .unwrap();
-            assert_eq!(error.to_string(), "missing NAR URL");
+    fn invalid_import_urls_precede_earlier_payload_opens() {
+        let relative = "cache path must be relative without traversal";
+        for (url, expected) in [
+            ("", "missing NAR URL"),
+            ("/nar/data", relative),
+            ("nar/../data", relative),
+            ("./data", relative),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (hash, url) in [("a".repeat(32), "absent.nar.zst"), ("b".repeat(32), url)] {
+                let text = format!(
+                    "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nNarHash: {}\nNarSize: 1\nReferences: \n",
+                    digest(b"a")
+                );
+                std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
+            }
+            let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+            for staging in [None, Some(dir.path())] {
+                let mut metadata = tempfile::tempfile().unwrap();
+                let mut budget = StagingBudget::new(&metadata).unwrap();
+                let error = stage_entries(&files, staging, &mut metadata, &mut budget)
+                    .err()
+                    .unwrap();
+                assert_eq!(error.to_string(), expected, "{url:?}");
+            }
         }
     }
 
@@ -2853,6 +2871,24 @@ mod staging_tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "invalid native NarHash");
+        for codec in ["zstd", "xz"] {
+            let record = base.replace("Compression: zstd", &format!("Compression: {codec}"));
+            std::fs::write(
+                &path,
+                format!("{record}NarHash: {}\nFileSize: 0\n", digest(b"a")),
+            )
+            .unwrap();
+            for staging in [None, Some(dir.path())] {
+                let error = stage_entries(&files, staging, &mut metadata, &mut budget)
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "native FileSize does not match encoded NAR"
+                );
+                assert_eq!(budget.used, 0);
+            }
+        }
         std::fs::write(dir.path().join("nar.zst"), b"short").unwrap();
         std::fs::write(
             path,

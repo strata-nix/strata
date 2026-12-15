@@ -57,6 +57,13 @@ fn retry(error: &anyhow::Error, determinate: bool) -> Option<Retry> {
         _ => return None,
     };
     loop {
+        // HTTP/1 can close partway through the response headers without an I/O cause.
+        if cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return Some(Retry(None));
+        }
         if let Some(io) = cause.downcast_ref::<io::Error>() {
             match io.kind() {
                 io::ErrorKind::TimedOut if !determinate => return None,
@@ -193,6 +200,58 @@ mod tests {
                 if determinate == 0 { 8192 } else { 0 }
             );
         }
+    }
+
+    #[test]
+    fn interrupted_headers_use_only_the_remaining_read_attempts() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let repo = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+        let digest = crate::digest(b"blob");
+        let key = format!("nar/{}-4.nar", &digest[7..]);
+        let server = std::thread::spawn(move || {
+            for complete in [false, false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!("HEAD /v2/cache/blobs/{digest} HTTP/1.1")
+                );
+                assert!(lines.any(|line| line.is_empty()));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n")
+                    .unwrap();
+                if complete {
+                    stream.write_all(b"Connection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        crate::runtime().unwrap().block_on(async {
+            for attempts in [1, 2] {
+                let recovery = Recovery::new(
+                    NarRecoverySettings {
+                        attempts,
+                        ..Default::default()
+                    },
+                    true,
+                );
+                let result = recovery
+                    .run(crate::cache_has(&repo, &Default::default(), &key))
+                    .await;
+                if attempts == 1 {
+                    assert!(result.is_err());
+                    assert!(recovery.cause().is_some());
+                } else {
+                    assert!(result.unwrap());
+                    assert!(recovery.cause().is_none());
+                }
+            }
+        });
+        server.join().unwrap();
     }
 
     #[test]

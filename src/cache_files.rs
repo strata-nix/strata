@@ -37,14 +37,8 @@ impl CacheFiles {
     pub(crate) fn entries(&self) -> Result<rustix::fs::Dir> {
         Ok(rustix::fs::Dir::read_from(&self.root)?)
     }
+    // Callers supply a narinfo basename or a relative path admitted with its metadata.
     pub(crate) fn open(&self, path: &Path) -> Result<(File, std::fs::Metadata)> {
-        ensure!(
-            !path.as_os_str().is_empty()
-                && path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "cache path must be relative without traversal"
-        );
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
