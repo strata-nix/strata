@@ -1533,11 +1533,16 @@ fn check_plain_receipts(external: bool) {
         }
         let (repo, server) = registry_responses(replies);
         let destination = CacheDestination::parse(&repo).unwrap();
+        cache::HASH_DECODES.set(0);
         let result = runtime()
             .unwrap()
             .block_on(destination.cache_references(&Default::default(), closure));
         match status {
-            Some(200) => assert_eq!(result.unwrap().len(), 1),
+            Some(200) => {
+                assert_eq!(result.unwrap().len(), 1);
+                // Only the external fixture uses SRI alongside the OCI hex digest.
+                assert_eq!(cache::HASH_DECODES.get(), if external { 2 } else { 1 });
+            }
             Some(_) => assert!(result.unwrap_err().to_string().contains("unavailable")),
             None if ending != "\n" => {
                 assert!(result.unwrap_err().to_string().contains("native narinfo"))

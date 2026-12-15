@@ -16,6 +16,22 @@ pub(crate) fn framed_lines(text: &str) -> Result<std::str::Lines<'_>> {
 }
 
 pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
+    Ok(receipt(text)?.fields)
+}
+
+pub(crate) struct Receipt<'a> {
+    pub fields: std::collections::BTreeMap<&'a str, &'a str>,
+    ca: Option<ContentAddress<'a>>,
+}
+
+impl Receipt<'_> {
+    pub fn matches_ca(&self, expected: &str) -> bool {
+        self.fields.get("CA").copied().unwrap_or("") == expected
+            || self.ca.as_ref().is_some_and(|ca| ca.matches(expected))
+    }
+}
+
+pub(crate) fn receipt(text: &str) -> Result<Receipt<'_>> {
     let fields = crate::fields_with_signatures(text, |_, signature| {
         let (name, bytes) = signature
             .split_once(':')
@@ -39,10 +55,12 @@ pub(crate) fn receipt_fields(text: &str) -> Result<std::collections::BTreeMap<&s
             );
         }
     }
-    if let Some(ca) = fields.get("CA") {
-        content_address(ca)?;
-    }
-    Ok(fields)
+    let ca = fields
+        .get("CA")
+        .filter(|s| !s.is_empty())
+        .map(|value| content_address(value))
+        .transpose()?;
+    Ok(Receipt { fields, ca })
 }
 
 // Only checked directory import promises unconditional vendor syntax checks.
@@ -128,11 +146,14 @@ fn base64_size(value: &str) -> Result<usize> {
 }
 
 pub(crate) fn native_base64(value: &str) -> Result<Vec<u8>> {
+    decode_base64(value, base64_size(value)?)
+}
+
+fn decode_base64(value: &str, size: usize) -> Result<Vec<u8>> {
     use base64::{
         Engine, alphabet,
         engine::{GeneralPurpose, general_purpose::NO_PAD},
     };
-    let size = base64_size(value)?;
     // Both SDKs emit only complete bytes and stop at the first padding byte.
     let engine = GeneralPurpose::new(
         &alphabet::STANDARD,
@@ -141,10 +162,13 @@ pub(crate) fn native_base64(value: &str) -> Result<Vec<u8>> {
     Ok(engine.decode(&value[..(size * 8).div_ceil(6)])?)
 }
 
-fn content_address(value: &str) -> Result<()> {
-    if value.is_empty() {
-        return Ok(());
-    }
+struct ContentAddress<'a> {
+    prefix: &'a str,
+    hash: &'a str,
+    bytes: usize,
+}
+
+fn content_address(value: &str) -> Result<ContentAddress<'_>> {
     let rest = if let Some(rest) = value.strip_prefix("text:") {
         rest
     } else if let Some(rest) = value.strip_prefix("fixed:") {
@@ -192,35 +216,40 @@ fn content_address(value: &str) -> Result<()> {
             "invalid native content address hash length"
         );
     }
-    Ok(())
+    Ok(ContentAddress {
+        prefix: &value[..value.len() - encoded.len()],
+        hash: encoded,
+        bytes,
+    })
 }
 
-// Both SDKs serialize a content address with the same method and
-// algorithm, but canonicalize the hash component to Nix32.
-pub(crate) fn same_content_address(left: &str, right: &str) -> bool {
-    fn canonical(value: &str) -> Option<(&str, String)> {
-        content_address(value).ok()?;
-        let (prefix, hash) = value.rsplit_once(':')?;
-        let bytes = match prefix.rsplit(':').next()? {
-            "md5" => 16,
-            "sha1" => 20,
-            "sha256" | "blake3" => 32,
-            "sha512" => 64,
-            _ => return None,
+// Both SDKs retain the method and algorithm and serialize the hash as Nix32.
+impl ContentAddress<'_> {
+    fn matches(&self, other: &str) -> bool {
+        let Ok(other) = content_address(other) else {
+            return false;
         };
-        if hash.len() == (bytes * 8usize).div_ceil(5) {
-            return Some((prefix, hash.into()));
-        }
-        let decoded = if hash.len() == bytes * 2 {
-            (0..bytes)
-                .map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).ok())
-                .collect::<Option<Vec<_>>>()?
-        } else {
-            native_base64(hash).ok()?
-        };
-        Some((prefix, crate::nix_base32(&decoded)))
+        self.prefix == other.prefix
+            && matches!((self.canonical_hash(), other.canonical_hash()), (Ok(a), Ok(b)) if a == b)
     }
-    left == right || canonical(left).is_some_and(|v| canonical(right) == Some(v))
+
+    fn canonical_hash(&self) -> Result<std::borrow::Cow<'_, str>> {
+        if self.hash.len() == (self.bytes * 8).div_ceil(5) {
+            return Ok(self.hash.into());
+        }
+        let decoded = if self.hash.len() == self.bytes * 2 {
+            (0..self.bytes)
+                .map(|i| u8::from_str_radix(&self.hash[2 * i..2 * i + 2], 16))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            decode_base64(self.hash, self.bytes)?
+        };
+        Ok(crate::nix_base32(&decoded).into())
+    }
+}
+
+pub(crate) fn same_content_address(left: &str, right: &str) -> bool {
+    left == right || content_address(left).is_ok_and(|ca| ca.matches(right))
 }
 
 #[cfg(test)]

@@ -98,7 +98,15 @@ pub(super) fn fields_with_signatures<'a>(
     }
     Ok(fields)
 }
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HASH_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn sha256(value: &str) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    HASH_DECODES.set(HASH_DECODES.get() + 1);
     let decode = |text: &str| -> Result<[u8; 32]> {
         narinfo_syntax::native_base64(text)?
             .try_into()
@@ -166,12 +174,6 @@ fn declared_nar(f: &BTreeMap<&str, &str>) -> Result<FileIdentity> {
     })
 }
 
-fn declared_file_hash(f: &BTreeMap<&str, &str>) -> Result<Option<[u8; 32]>> {
-    f.get("FileHash")
-        .map(|value| sha256(value).context("invalid native FileHash"))
-        .transpose()
-}
-
 fn check_file_hash(declared: Option<[u8; 32]>, hash: [u8; 32]) -> Result<()> {
     ensure!(
         declared.is_none_or(|h| h == hash),
@@ -196,9 +198,17 @@ struct ImportFields {
 
 impl ImportFields {
     fn parse(text: &str, f: &BTreeMap<&str, &str>, compression: Compression) -> Result<Self> {
+        let raw = declared_nar(f)?;
+        let file_hash = match f.get("FileHash") {
+            Some(value) if compression == Compression::None && Some(value) == f.get("NarHash") => {
+                Some(raw.hash)
+            }
+            Some(value) => Some(sha256(value).context("invalid native FileHash")?),
+            None => None,
+        };
         let declared = Self {
-            raw: declared_nar(f)?,
-            file_hash: declared_file_hash(f)?,
+            raw,
+            file_hash,
             file_size: f.get("FileSize").map(|v| v.parse()).transpose()?,
             rewrite: ImportRewriteLength::new(text, f, compression),
         };
@@ -857,6 +867,7 @@ async fn put_narinfo_text(
     // Only native URLs carry a validated Nix32 stem immediately after "nar/".
     let native_hash = decoded.map(|_| &url["nar/".len()..][..52]);
     if let Some(file_hash) = f.get("FileHash")
+        && *file_hash != n.digest
         && !native_hash.is_some_and(|hash| file_hash.strip_prefix("sha256:") == Some(hash))
     {
         check_file_hash(
@@ -1260,7 +1271,10 @@ fn check_transport_fields(
         }
     } else {
         if standalone {
-            ensure!(!hash.is_empty(), "empty NarHash");
+            // Require a payload in either algorithm:hash or SRI form. Nix
+            // owns algorithm selection and decoding for compressed reads.
+            let payload = hash.split_once([':', '-']).map_or(hash, |(_, value)| value);
+            ensure!(!payload.trim().is_empty(), "empty NarHash");
         }
         ensure!(nar::possible_size(size), "invalid native NarSize");
         None
@@ -1437,20 +1451,23 @@ fn reference_set(value: &str) -> std::collections::BTreeSet<&str> {
 }
 
 impl NativePath {
-    fn check<'a>(&self, path: &str, f: &BTreeMap<&str, &'a str>) -> Result<&'a str> {
+    fn check<'a>(
+        &self,
+        path: &str,
+        receipt: &narinfo_syntax::Receipt<'a>,
+        verified_plain: Option<&str>,
+    ) -> Result<&'a str> {
+        let f = &receipt.fields;
         let nar_hash = *f.get("NarHash").context("missing NarHash")?;
         let refs = reference_set(f.get("References").copied().unwrap_or(""));
         ensure!(
             f.get("StorePath") == Some(&path)
-                && sha256(nar_hash)? == self.nar_hash
+                && (verified_plain == Some(nar_hash) || sha256(nar_hash)? == self.nar_hash)
                 && f.get("NarSize")
                     .context("missing NarSize")?
                     .parse::<u64>()?
                     == self.nar_size
-                && narinfo_syntax::same_content_address(
-                    f.get("CA").copied().unwrap_or(""),
-                    self.ca.as_deref().unwrap_or("")
-                )
+                && receipt.matches_ca(self.ca.as_deref().unwrap_or(""))
                 && refs.len() == self.references.len()
                 && self
                     .references
@@ -1484,10 +1501,11 @@ impl Registry {
             None
         };
         let text = String::from_utf8(self.config_bytes(&manifest, data).await?)?;
-        let f = narinfo_syntax::receipt_fields(&text)?;
-        let nar_hash = expected.check(&path, &f)?;
+        let receipt = narinfo_syntax::receipt(&text)?;
+        let nar_hash = expected.check(&path, &receipt, decoded.map(|_| layer.digest.as_str()))?;
+        let f = &receipt.fields;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-        check_narinfo_layer(&f, codec, layer, decoded.map(|digest| (nar_hash, digest)))?;
+        check_narinfo_layer(f, codec, layer, decoded.map(|digest| (nar_hash, digest)))?;
         ensure!(
             self.available(layer).await?,
             "published NAR unavailable for {path}"
@@ -3046,6 +3064,99 @@ mod publication_tests {
     }
 
     #[test]
+    fn compressed_transport_only_requires_a_digest_payload_for_standalone_reads() {
+        let hash = "0".repeat(32);
+        let raw = nar::regular_file();
+        let id = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let check = |value: &str, standalone| {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {value}\nNarSize: {}\n",
+                nar_key(&layer),
+                id.size
+            );
+            check_transport_fields(&text, &hash, &layer, standalone)
+        };
+        for value in ["", "sha256:", "sha256-", "sha1:  "] {
+            assert!(
+                check(value, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("NarHash")
+            );
+            check(value, false).unwrap();
+        }
+        for value in [
+            id.digest(),
+            format!("sha256:{}", nix_base32(&id.hash)),
+            id.sri(),
+            id.sri().replace("sha256-", "sha256:"),
+            id.sri().trim_end_matches('=').to_owned(),
+            format!("sha1:{}", "0".repeat(40)),
+        ] {
+            check(&value, true).unwrap();
+        }
+    }
+
+    #[test]
+    fn import_reuses_only_identical_plain_hashes() {
+        let id = FileIdentity {
+            hash: [42; 32],
+            size: 96,
+        };
+        let native = format!("sha256:{}", nix_base32(&id.hash));
+        for (name, file_hash, count) in [
+            ("none", native.clone(), 1),
+            ("none", id.sri(), 2),
+            ("zstd", native.clone(), 2),
+        ] {
+            let text = format!(
+                "URL: nar\nCompression: {name}\nNarHash: {native}\nNarSize: 96\nFileHash: {file_hash}\n"
+            );
+            let codec = Compression::parse(name).unwrap();
+            HASH_DECODES.set(0);
+            let declared = ImportFields::parse(&text, &fields(&text).unwrap(), codec).unwrap();
+            assert_eq!(declared.file_hash, Some(id.hash));
+            assert_eq!(HASH_DECODES.get(), count);
+        }
+    }
+
+    #[test]
+    fn publication_reuses_the_url_digest_before_checking_the_raw_nar() {
+        let id = FileIdentity {
+            hash: [42; 32],
+            size: 96,
+        };
+        let hash = "0".repeat(32);
+        let rt = runtime().unwrap();
+        let canonical = nar_key(&id.descriptor(Compression::Zstd.media_type()).unwrap());
+        let native = format!("nar/{}.nar.zst", nix_base32(&id.hash));
+        for (url, file_hash, count) in [
+            (&canonical, id.digest(), 1),
+            (&canonical, id.sri(), 2),
+            (&native, id.digest(), 0),
+            (&native, format!("sha256:{}", nix_base32(&id.hash)), 0),
+        ] {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nFileHash: {file_hash}\n"
+            );
+            HASH_DECODES.set(0);
+            let error = rt
+                .block_on(put_narinfo_text(
+                    CacheDestination::parse("oci://example.invalid/cache").unwrap(),
+                    &Default::default(),
+                    &hash,
+                    text,
+                    None,
+                ))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "missing NarHash");
+            assert_eq!(HASH_DECODES.get(), count);
+        }
+    }
+
+    #[test]
     fn native_binding_keeps_duplicate_checks_and_multiple_signatures() {
         let hash = "a".repeat(32);
         let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
@@ -3119,17 +3230,28 @@ mod publication_tests {
             "StorePath: {path}\nNarSize: 96\nNarHash: {}\nReferences: {name}\nCA: {ca}\n",
             raw.digest()
         );
-        info.check(&path, &fields(&text).unwrap()).unwrap();
+        for alias in [
+            ca.clone(),
+            format!("fixed:r:{}", raw.digest()),
+            format!("fixed:r:{}", raw.sri().replace("sha256-", "sha256:")),
+        ] {
+            let record = text.replace(&ca, &alias);
+            let receipt = narinfo_syntax::receipt(&record).unwrap();
+            info.check(&path, &receipt, None).unwrap();
+        }
         for (key, value) in [
             ("StorePath", "other"),
             ("NarHash", &digest(b"another")),
             ("NarSize", "112"),
             ("References", ""),
             ("CA", ""),
+            ("CA", &ca.replace("fixed:r:", "fixed:")),
+            ("CA", &format!("fixed:r:{}", digest(b"other"))),
         ] {
-            let mut f = fields(&text).unwrap();
-            f.insert(key, value);
-            assert!(info.check(&path, &f).is_err(), "{key}");
+            let old = fields(&text).unwrap()[key];
+            let record = text.replace(&format!("{key}: {old}"), &format!("{key}: {value}"));
+            let receipt = narinfo_syntax::receipt(&record).unwrap();
+            assert!(info.check(&path, &receipt, None).is_err(), "{key}");
         }
     }
 }

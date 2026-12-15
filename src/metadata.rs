@@ -227,7 +227,7 @@ pub(super) fn submit(
             let key = bridge::text(key)?;
             let key = validate_key(key)?;
             let request = Request {
-                repository: RegistryEndpoint::native_read(bridge::text(repository)?)?,
+                repository: session.destination(repository)?.0,
                 settings: settings.owned(session)?,
                 key,
                 interrupt: session.interrupt.subscribe(),
@@ -349,6 +349,47 @@ mod tests {
             assert_eq!(result, text);
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn metadata_uses_the_producer_endpoint_only_for_its_exact_scope() {
+        let session = CacheReadSession::default();
+        let scope = "oci://example.invalid/cache";
+        // A marker on the queued endpoint distinguishes reuse from reparsing.
+        let marker = RegistryEndpoint::native_read(scope)
+            .unwrap()
+            .tagged("admitted".into());
+        assert!(session.destination.set((scope.into(), Ok(marker))).is_ok());
+        let (sender, mut receiver) = mpsc::channel(1);
+        *session.metadata.lock().unwrap() = Some(Runner {
+            sender: Some(sender),
+            thread: None,
+        });
+        let (tx, rx) = sync::channel();
+        let enqueue = |repo: &str, key: &[u8]| {
+            submit(
+                &session,
+                repo.as_bytes(),
+                &bridge::ffi::Settings::default(),
+                key,
+                1,
+                record(&tx),
+                narinfo_key,
+            );
+        };
+        enqueue(scope, b"invalid");
+        assert_eq!(rx.try_recv().unwrap().1, "expected narinfo key");
+        for (repo, reused) in [(scope, true), ("oci://example.invalid/other", false)] {
+            enqueue(repo, b"00000000000000000000000000000000.narinfo");
+            let (request, completion) = receiver.try_recv().unwrap();
+            assert_eq!(
+                request.repository.reference.tag() == Some("admitted"),
+                reused
+            );
+            completion.finish(Ok(String::new()));
+            assert_eq!(rx.try_recv().unwrap().0, 0);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

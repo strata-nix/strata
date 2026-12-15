@@ -156,7 +156,10 @@ unsafe impl Send for ffi::Completion {}
 impl CacheReadSession {
     // Each native store has a fixed repository. Only producers initialize
     // this slot, so opening the store never forces repository admission.
-    fn destination<'a>(&'a self, repository: &'a [u8]) -> Result<crate::CacheDestination<'a>> {
+    pub(super) fn destination<'a>(
+        &'a self,
+        repository: &'a [u8],
+    ) -> Result<crate::CacheDestination<'a>> {
         if let Some((scope, Ok(endpoint))) = self.destination.get()
             && scope.as_bytes() == repository
         {
