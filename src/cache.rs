@@ -324,6 +324,7 @@ impl NarDescriptor {
     }
 }
 
+#[cfg(test)]
 pub(super) fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
     Ok(parse_any_nar_key(key)?.0.into_descriptor())
 }
@@ -721,11 +722,18 @@ pub(super) async fn cache_put_file(
     Ok(())
 }
 
-fn equivalent_field(key: &str, left: &str, right: &str, raw_size: u64) -> bool {
+fn equivalent_field(
+    key: &str,
+    left: &str,
+    right: &str,
+    raw_size: u64,
+    encoded: Option<&[u8; 32]>,
+) -> bool {
     if left == right {
         return true;
     }
     match key {
+        "FileHash" if encoded.is_some() => sha256(right).ok().as_ref() == encoded,
         "NarHash" | "FileHash" => sha256(left).is_ok_and(|h| sha256(right).ok() == Some(h)),
         "NarSize" => left.parse::<u64>().ok() == Some(raw_size),
         "References" => reference_set(left) == reference_set(right),
@@ -738,9 +746,9 @@ fn equivalent_field(key: &str, left: &str, right: &str, raw_size: u64) -> bool {
 
 type SignatureLines<'a> = BTreeMap<(&'a str, Vec<u8>), &'a str>;
 
-type SigningFields<'a> = (BTreeMap<&'a str, &'a str>, SignatureLines<'a>);
+type SigningFields<'a, 's> = (BTreeMap<&'a str, &'a str>, SignatureLines<'s>);
 
-fn signing_fields(text: &str) -> Result<SigningFields<'_>> {
+fn signing_fields(text: &str) -> Result<SigningFields<'_, '_>> {
     let mut lines = BTreeMap::new();
     let fields = fields_with_signatures(text, |line, sig| {
         let (name, value) = sig.split_once(':').context("invalid native signature")?;
@@ -750,12 +758,12 @@ fn signing_fields(text: &str) -> Result<SigningFields<'_>> {
     Ok((fields, lines))
 }
 
-fn signature_update<'a>(
-    previous: &str,
-    (mut old, existing): SigningFields<'a>,
-    (mut new, proposed): SigningFields<'a>,
+fn signature_additions<'a, 's>(
+    (mut old, existing): SigningFields<'a, '_>,
+    (mut new, mut proposed): SigningFields<'a, 's>,
     raw_size: u64,
-) -> Result<String> {
+    encoded: Option<&[u8; 32]>,
+) -> Result<SignatureLines<'s>> {
     for map in [&mut old, &mut new] {
         if map.get("Deriver") == Some(&"unknown-deriver") {
             map.remove("Deriver");
@@ -769,21 +777,24 @@ fn signature_update<'a>(
         old.len() == new.len()
             && old.iter().all(|(k, v)| new
                 .get(k)
-                .is_some_and(|other| equivalent_field(k, v, other, raw_size)))
+                .is_some_and(|other| equivalent_field(k, v, other, raw_size, encoded)))
             && !proposed.is_empty()
             && existing.keys().all(|sig| proposed.contains_key(sig)),
         "signing conflict: current narinfo fields or signatures differ"
     );
-    let mut result = previous.to_owned();
-    for (sig, line) in proposed {
-        if existing.contains_key(&sig) {
-            continue;
-        }
-        result.push_str(line);
-        result.push('\n');
+    proposed.retain(|sig, _| !existing.contains_key(sig));
+    Ok(proposed)
+}
+
+fn append_signatures(mut previous: String, additions: SignatureLines<'_>) -> Result<String> {
+    let extra = additions.values().map(|line| line.len() + 1).sum();
+    ensure_metadata_length((previous.len() + extra) as u64)?;
+    previous.reserve_exact(extra);
+    for line in additions.into_values() {
+        previous.push_str(line);
+        previous.push('\n');
     }
-    ensure_metadata_length(result.len() as u64)?;
-    Ok(result)
+    Ok(previous)
 }
 
 pub(super) async fn update_signatures(
@@ -800,7 +811,8 @@ pub(super) async fn update_signatures(
         compression == Compression::Zstd,
         "package OCI writes require zstd"
     );
-    let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
+    let url = *f.get("URL").context("missing NAR URL")?;
+    let (named, decoded) = parse_any_nar_key(url)?;
     let size = publication_size(named.size, f.get("FileSize").copied())?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
@@ -811,17 +823,16 @@ pub(super) async fn update_signatures(
     let minimum = narinfo_minimum(
         layer,
         NarinfoUse::Signing {
-            path: f["StorePath"],
-            hash: f["NarHash"],
+            fields: &f,
             size: raw_size,
         },
     )?;
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
     ensure!(
-        named.digest == layer.digest
+        named.digest.as_str() == layer.digest
             && layer.media_type == Compression::Zstd.media_type()
-            && (named.size != -1 || named.media_type == layer.media_type)
+            && (named.size != -1 || named.compression == compression)
             && (size == -1 || size == layer.size),
         "signing conflict: current NAR layer differs"
     );
@@ -831,20 +842,34 @@ pub(super) async fn update_signatures(
     );
     let previous = String::from_utf8(r.config_bytes(&manifest, data, minimum).await?)?;
     let (old, existing) = signing_fields(&previous)?;
-    let checked = check_narinfo_layer(&old, compression, layer, None)?;
+    // The native stem is now bound to this layer. Reuse its bytes even
+    // when a different stored spelling needs an independent decode.
+    let matches_native = |value: &str| {
+        decoded.is_some() && value.strip_prefix("sha256:") == Some(&url["nar/".len()..][..52])
+    };
+    let stored_hash = old.get("FileHash").copied();
+    let known = decoded.map(|digest| {
+        let spelling = stored_hash.filter(|v| matches_native(v));
+        (spelling.unwrap_or(&layer.digest), digest)
+    });
+    let checked = check_narinfo_layer(&old, compression, layer, known)?;
     let mut candidate = f;
     candidate.insert("URL", old["URL"]);
-    // A stored FileHash in a different spelling was already decoded and
-    // bound to this layer. Check the proposal before normalizing its spelling.
-    if let Some(digest) = checked
+    // Keep canonical stored hashes on the ordinary field comparison path
+    // unless the native URL already proves the proposal's exact spelling.
+    if let Some(stored) = stored_hash
         && let Some(proposal) = candidate.get_mut("FileHash")
-        && *proposal != old["FileHash"]
+        && *proposal != stored
     {
-        ensure!(
-            *proposal == layer.digest || sha256(proposal).ok() == Some(digest),
-            "signing conflict: current FileHash differs"
-        );
-        *proposal = old["FileHash"];
+        if matches_native(proposal) {
+            *proposal = stored;
+        } else if let Some(digest) = checked {
+            ensure!(
+                *proposal == layer.digest || sha256(proposal).ok() == Some(digest),
+                "signing conflict: current FileHash differs"
+            );
+            *proposal = stored;
+        }
     }
     // Both declared sizes have independently matched this layer. Reuse the
     // stored spelling only when both records actually include FileSize.
@@ -853,8 +878,13 @@ pub(super) async fn update_signatures(
     {
         *proposal = stored;
     }
-    let rewritten =
-        signature_update(&previous, (old, existing), (candidate, proposed), raw_size)?.into_bytes();
+    let additions = signature_additions(
+        (old, existing),
+        (candidate, proposed),
+        raw_size,
+        decoded.as_ref(),
+    )?;
+    let rewritten = append_signatures(previous, additions)?.into_bytes();
     ensure!(
         r.available(layer).await?,
         "native NAR blob must be uploaded before narinfo"
@@ -1361,8 +1391,7 @@ enum NarinfoUse<'a> {
         size: u64,
     },
     Signing {
-        path: &'a str,
-        hash: &'a str,
+        fields: &'a BTreeMap<&'a str, &'a str>,
         size: u64,
     },
 }
@@ -1385,13 +1414,27 @@ fn narinfo_minimum(layer: &OciDescriptor, usage: NarinfoUse<'_>) -> Result<usize
         Compression::Zstd => ("zstd", 96, 0),
         Compression::Xz => ("xz", 96, 0),
     };
+    let mut extra = 0;
     let (path, hash, size) = match usage {
         NarinfoUse::Native => (PATH_PREFIX, bound_hash, decoded),
         NarinfoUse::Standalone => (PATH_PREFIX + 1, bound_hash.max(2), decoded),
         NarinfoUse::Receipt { path, size } => (path.len(), SHA256, size),
         // An identical spelling needs no hash parse. A different spelling
         // must bind the same SHA-256 through equivalent_field.
-        NarinfoUse::Signing { path, hash, size } => (path.len(), hash.len().min(SHA256), size),
+        NarinfoUse::Signing { fields, size } => {
+            // Presence must match, but stored spellings can be shorter.
+            if fields.contains_key("FileSize") {
+                extra += "FileSize: \n".len() + encoded.ilog10() as usize + 1;
+            }
+            if fields.contains_key("FileHash") {
+                extra += "FileHash: \n".len() + SHA256;
+            }
+            (
+                fields["StorePath"].len(),
+                fields["NarHash"].len().min(SHA256),
+                size,
+            )
+        }
     };
     Ok(
         b"StorePath: \nURL: \nCompression: \nNarHash: \nNarSize: \n".len()
@@ -1400,7 +1443,8 @@ fn narinfo_minimum(layer: &OciDescriptor, usage: NarinfoUse<'_>) -> Result<usize
             + name.len()
             + hash
             + size.ilog10() as usize
-            + 1,
+            + 1
+            + extra,
     )
 }
 
@@ -1418,7 +1462,7 @@ fn check_narinfo_layer(
     f: &BTreeMap<&str, &str>,
     compression: Compression,
     descriptor: &OciDescriptor,
-    plain: Option<(&str, [u8; 32])>,
+    known: Option<(&str, [u8; 32])>,
 ) -> Result<Option<[u8; 32]>> {
     check_layer(
         compression,
@@ -1426,7 +1470,7 @@ fn check_narinfo_layer(
         f.get("FileSize").copied(),
         f.get("FileHash").copied(),
         descriptor,
-        plain,
+        known,
     )
 }
 fn check_layer(
@@ -1435,7 +1479,7 @@ fn check_layer(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-    plain: Option<(&str, [u8; 32])>,
+    known: Option<(&str, [u8; 32])>,
 ) -> Result<Option<[u8; 32]>> {
     ensure!(
         compression.media_type() == descriptor.media_type,
@@ -1445,7 +1489,7 @@ fn check_layer(
         url == Some(nar_key(descriptor).as_str()),
         "NAR URL does not match OCI descriptor"
     );
-    check_file_fields(size, hash, descriptor, plain)
+    check_file_fields(size, hash, descriptor, known)
 }
 
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
@@ -1480,13 +1524,13 @@ pub(super) fn validate_cache_descriptor(
     )?;
     Ok(())
 }
-// Return the verified FileHash bytes when comparison required a decode.
-// Plain NAR binding may already have verified this exact hash spelling.
+// Return the verified bytes for noncanonical FileHash spellings.
+// Plain NAR or native URL binding may already have verified this spelling.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-    plain: Option<(&str, [u8; 32])>,
+    known: Option<(&str, [u8; 32])>,
 ) -> Result<Option<[u8; 32]>> {
     if let Some(size) = size {
         ensure!(
@@ -1500,8 +1544,8 @@ fn check_file_fields(
     if value == descriptor.digest {
         return Ok(None);
     }
-    let decoded = match plain {
-        Some((nar_hash, digest)) if value == nar_hash => return Ok(Some(digest)),
+    let decoded = match known {
+        Some((spelling, digest)) if value == spelling => return Ok(Some(digest)),
         Some((_, digest)) => digest,
         None => sha256(&descriptor.digest)?,
     };
@@ -3031,7 +3075,7 @@ mod tempfile_followup_tests {
             let Ok(size) = nar_size(&proposed.0) else {
                 return Ok(false);
             };
-            Ok(signature_update(a, old, proposed, size).is_ok())
+            Ok(signature_additions(old, proposed, size, None).is_ok())
         }
         let original = "StorePath: /nix/store/example\nURL: nar/a\nNarHash: raw\nNarSize: 12\nFileHash: encoded\nFileSize: 8\nCompression: zstd\nReferences: ref\nExtension: value\nSig: original:b25l\n";
         let signed = format!("{original}Sig: new:bmV3\n");
@@ -4028,27 +4072,48 @@ mod staging_tests {
         let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
         let file = oci_transport::reader_identity(&mut encoded.as_slice()).unwrap();
         let layer = file.descriptor(Compression::Zstd.media_type()).unwrap();
-        let current = format!(
-            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\nFileHash: {}\n",
+        let base = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
             nar_key(&layer),
             digest(&raw),
             raw.len(),
-            file.sri()
         );
-        let (manifest, _) =
-            artifact::encode_manifest(CACHE, NARINFO, layer, current.as_bytes()).unwrap();
-        let signed = format!("{current}Sig: new:bmV3\n");
-        for (proposal, accepted, decodes) in [
-            (file.sri(), true, 2),
-            (format!("sha256:{}", nix_base32(&file.hash)), true, 3),
-            (file.digest(), true, 2),
-            (digest(&raw), false, 3),
+        let stem = nix_base32(&file.hash);
+        let native = format!("sha256:{stem}");
+        let sri = file.sri();
+        let hex = file.digest();
+        let other = digest(&raw);
+        let canonical = nar_key(&layer);
+        let cached = format!("nar/{stem}.nar.zst");
+        for (url, stored, proposal, accepted, decodes) in [
+            (&canonical, &sri, &sri, true, 2),
+            (&canonical, &sri, &native, true, 3),
+            (&canonical, &sri, &hex, true, 2),
+            (&canonical, &sri, &other, false, 3),
+            (&cached, &native, &native, true, 0),
+            (&cached, &native, &hex, true, 0),
+            (&cached, &hex, &native, true, 0),
+            (&cached, &hex, &sri, true, 1),
+            (&cached, &hex, &other, false, 1),
+            (&cached, &sri, &native, true, 1),
+            (&cached, &native, &sri, true, 1),
+            (&cached, &native, &other, false, 1),
+            (&cached, &other, &native, false, 1),
         ] {
-            let mut replies = vec![("GET", 200, manifest.clone())];
+            let current = format!("{base}FileHash: {stored}\n");
+            let (manifest, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer.clone(), current.as_bytes())
+                    .unwrap();
+            let signed = format!("{current}Sig: new:bmV3\n");
+            let proposed = format!(
+                "{}FileHash: {proposal}\nSig: new:bmV3\n",
+                base.replace(&canonical, url)
+            );
+            let mut replies = vec![("GET", 200, manifest)];
             if accepted {
                 replies.extend([
                     ("HEAD", 200, encoded.clone()),
-                    ("HEAD", 200, signed.as_bytes().to_vec()),
+                    ("HEAD", 200, signed.into_bytes()),
                     ("PUT", 201, vec![]),
                 ]);
             }
@@ -4058,16 +4123,83 @@ mod staging_tests {
                 CacheDestination::parse(&repo).unwrap(),
                 &Default::default(),
                 &hash,
-                signed.replace(&file.sri(), &proposal).into_bytes(),
+                proposed.into_bytes(),
                 None,
             ));
             if accepted {
                 result.unwrap();
             } else {
-                assert!(result.unwrap_err().to_string().contains("signing conflict"));
+                let expected = if stored == &other {
+                    "cache FileHash descriptor mismatch"
+                } else if stored == &hex {
+                    "signing conflict: current narinfo fields or signatures differ"
+                } else {
+                    "signing conflict: current FileHash differs"
+                };
+                assert_eq!(result.unwrap_err().to_string(), expected);
             }
             assert_eq!(HASH_DECODES.get(), decodes, "{proposal}");
             server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn signing_requires_only_proposed_file_fields_before_config_consumption() {
+        let hash = "0".repeat(32);
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let file = oci_transport::reader_identity(&mut encoded.as_slice()).unwrap();
+        let layer = file.descriptor(Compression::Zstd.media_type()).unwrap();
+        let base = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
+            nar_key(&layer),
+            oci_transport::reader_identity(&mut raw.as_slice())
+                .unwrap()
+                .sri()
+                .trim_end_matches('='),
+            raw.len()
+        );
+        let size = format!("FileSize: {}\n", layer.size);
+        let digest = format!("FileHash: {}\n", file.sri().trim_end_matches('='));
+        let rt = runtime().unwrap();
+        for fields in [size.clone(), digest.clone(), format!("{size}{digest}")] {
+            let current = format!("{base}{fields}");
+            let (manifest, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer.clone(), current.as_bytes())
+                    .unwrap();
+            let signed = format!("{current}Sig: new:bmV3\n");
+            let proposal = signed
+                .replace("FileSize: ", "FileSize: 00")
+                .replace(file.sri().trim_end_matches('='), &file.digest());
+            let success = vec![
+                ("GET", 200, manifest.clone()),
+                ("HEAD", 200, encoded.clone()),
+                ("HEAD", 200, signed.into_bytes()),
+                ("PUT", 201, vec![]),
+            ];
+            for (valid, replies) in crate::tests::short_configs(&manifest)
+                .into_iter()
+                .map(|bytes| (false, vec![("GET", 200, bytes)]))
+                .chain([(true, success)])
+            {
+                let (repo, server) = crate::tests::registry_responses(replies);
+                let result = rt.block_on(update_signatures(
+                    CacheDestination::parse(&repo).unwrap(),
+                    &Default::default(),
+                    &hash,
+                    proposal.as_bytes().to_vec(),
+                    None,
+                ));
+                if valid {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().root_cause().to_string(),
+                        "undersized Strata config"
+                    );
+                }
+                server.join().unwrap();
+            }
         }
     }
 
@@ -4145,17 +4277,23 @@ mod staging_tests {
         );
         let canonical = format!("sha256:{}", nix_base32(&raw.hash));
         let candidate = format!(
-            "NarHash: {canonical}\nNarSize: 7\nReferences: \nFileHash: {canonical}\nCA: fixed:r:{canonical}\nSig: new:bmV3\nSig: old:b2xkIQ==\n"
+            "NarHash: {canonical}\nNarSize: 7\nReferences: \nFileHash: {canonical}\nCA: fixed:r:{canonical}\nSig: new:bmV3\nSig: old:b2xkIQ==\nSig: another:YQ\n"
         );
-        let updated = signature_update(
-            &original,
+        let additions = signature_additions(
             signing_fields(&original).unwrap(),
             signing_fields(&candidate).unwrap(),
             raw.size,
+            None,
         )
         .unwrap();
-        assert_eq!(updated, format!("{original}Sig: new:bmV3\n"));
-        assert!(equivalent_field("References", "b a", "a b", raw.size));
-        assert!(!equivalent_field("References", "b a", "a", raw.size));
+        let expected = format!("{original}Sig: another:YQ\nSig: new:bmV3\n");
+        let mut original = original;
+        original.reserve(expected.len() - original.len());
+        let buffer = original.as_ptr();
+        let updated = append_signatures(original, additions).unwrap();
+        assert_eq!(updated.as_ptr(), buffer);
+        assert_eq!(updated, expected);
+        assert!(equivalent_field("References", "b a", "a b", raw.size, None));
+        assert!(!equivalent_field("References", "b a", "a", raw.size, None));
     }
 }
