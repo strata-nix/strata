@@ -1358,7 +1358,15 @@ fn package_reads_and_probes_bind_plain_identity_and_decoded_size() {
         &zstd::stream::encode_all(raw.as_slice(), 3).unwrap(),
     )
     .unwrap();
+    let short = artifact::config_descriptor(Compression::Zstd.media_type(), &[0; 11]).unwrap();
     for (layer, codec, size, nar_hash, expected) in [
+        (
+            &short,
+            "zstd",
+            id.size,
+            id.sri(),
+            Some("invalid cache NAR layer size"),
+        ),
         (&plain, "none", id.size, id.sri(), None),
         (&plain, "none", id.size + 8, id.sri(), Some("plain NAR")),
         (&plain, "none", id.size, digest(b"other"), Some("plain NAR")),
@@ -1411,7 +1419,7 @@ fn compressed_receipts_require_possible_sizes_before_availability() {
             .read_to_end(&mut encoded)
             .unwrap();
         let impossible = if codec == Compression::Zstd {
-            &[5, 10][..]
+            &[5, 10, 11][..]
         } else {
             &[5, 44, 48, 53][..]
         };
@@ -1567,6 +1575,57 @@ fn source_publication_returns_the_immutable_manifest_uri() {
         .unwrap();
     assert_eq!(uri, format!("{repo}@{}", digest(&manifest)));
     server.join().unwrap();
+}
+
+#[test]
+fn config_minima_precede_inline_decode_and_external_fetch() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let hash = "0".repeat(32);
+    let digest = "0".repeat(64);
+    let sri = FileIdentity {
+        hash: [0; 32],
+        size: 96,
+    }
+    .sri();
+    let registry = Registry::new("oci+http://127.0.0.1:1/cache", &Default::default()).unwrap();
+    let rt = runtime().unwrap();
+    for (kind, body) in [
+        (SOURCE_CONFIG, r#"{"version":1}"#.to_owned()),
+        (
+            SOURCE_CONFIG_V2,
+            format!(r#"{{"version":2,"narSize":96,"narHash":"{sri}"}}"#),
+        ),
+        (
+            cache_objects::CONFIG,
+            format!(r#"[1,"{hash}.ls","nar-listing"]"#),
+        ),
+        (
+            NARINFO,
+            format!(
+                "StorePath: /nix/store/{hash}-\nURL: nar/{digest}-52.nar\nCompression: xz\nNarHash: \nNarSize: 96\n"
+            ),
+        ),
+    ] {
+        let manifest = ManifestDescriptors::new(OciImageManifest {
+            config: artifact::config_descriptor(kind, body.as_bytes()).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let data = Some(STANDARD.encode(&body));
+        assert_eq!(
+            rt.block_on(registry.config_bytes(&manifest, data)).unwrap(),
+            body.as_bytes()
+        );
+        let mut short = manifest.into_inner();
+        short.config.size -= 1;
+        let short = ManifestDescriptors::new(short).unwrap();
+        for data in [None, Some(String::new())] {
+            let err = rt
+                .block_on(registry.config_bytes(&short, data))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "undersized Strata config", "{kind}");
+        }
+    }
 }
 
 #[test]

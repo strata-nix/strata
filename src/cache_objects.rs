@@ -12,7 +12,7 @@ const METADATA: &str = "application/json";
 const LOG: &str = "text/plain";
 const ARTIFACT: &str = "application/vnd.strata.cache-file.v1";
 const CONFIG_VERSION: u32 = 1;
-const CONFIG: &str = "application/vnd.strata.cache-file.config.v1+json";
+pub(super) const CONFIG: &str = "application/vnd.strata.cache-file.config.v1+json";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -361,6 +361,25 @@ mod tests {
     #[test]
     fn undersized_external_config_stops_before_blob_lookup() {
         check_short_external_config(b"{}", "undersized Strata config");
+        check_short_external_config(br#"{"version":1}"#, "undersized Strata config");
+    }
+
+    #[test]
+    fn compact_listing_config_still_decodes() {
+        let key = "00000000000000000000000000000000.ls";
+        let config = serde_json::to_vec(&(CONFIG_VERSION, key, Kind::NarListing)).unwrap();
+        let layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
+        let (manifest, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, manifest),
+            ("GET", 200, b"{}".to_vec()),
+        ]);
+        let bytes = crate::runtime()
+            .unwrap()
+            .block_on(crate::cache_get_bytes(&repo, &Default::default(), key))
+            .unwrap();
+        assert_eq!(bytes, b"{}");
+        server.join().unwrap();
     }
 
     fn check_short_external_config(config: &[u8], expected: &str) {

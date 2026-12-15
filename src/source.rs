@@ -438,17 +438,30 @@ mod tests {
 
     #[test]
     fn empty_source_config_is_rejected_only_when_consumed() {
-        check_short_source_config(b"", "empty Strata config");
+        check_short_source_config(
+            &[SOURCE_CONFIG, SOURCE_CONFIG_V2],
+            b"",
+            "empty Strata config",
+        );
     }
 
     #[test]
     fn undersized_source_config_is_rejected_only_when_consumed() {
-        check_short_source_config(b"1", "undersized Strata config");
+        check_short_source_config(
+            &[SOURCE_CONFIG, SOURCE_CONFIG_V2],
+            b"1",
+            "undersized Strata config",
+        );
+        check_short_source_config(
+            &[SOURCE_CONFIG_V2],
+            br#"{"version":2}"#,
+            "undersized Strata config",
+        );
     }
 
-    fn check_short_source_config(config: &[u8], expected: &str) {
+    fn check_short_source_config(kinds: &[&str], config: &[u8], expected: &str) {
         let rt = runtime().unwrap();
-        for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
+        for kind in kinds {
             let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
             let (inline, _) = artifact::encode_manifest(SOURCE, kind, layer, config).unwrap();
             let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
@@ -496,6 +509,7 @@ mod tests {
         }
         for (codec, size) in [
             (Compression::Zstd, 10),
+            (Compression::Zstd, 11),
             (Compression::Xz, 44),
             (Compression::Xz, 48),
             (Compression::Xz, 53),
@@ -522,7 +536,7 @@ mod tests {
                 PreparedSource::from_reader(&mut nar::regular_file().as_slice(), compression)
                     .unwrap();
             let layer = source.proof.descriptor().unwrap();
-            let config = serde_json::json!({"version":2,"narSize":144,"narHash":"different"});
+            let config = serde_json::json!({"version":2,"narSize":144,"narHash":"x".repeat(51)});
             let config = serde_json::to_vec(&config).unwrap();
             let (inline, _) =
                 artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer, &config).unwrap();
@@ -591,7 +605,7 @@ mod tests {
                     SOURCE,
                     SOURCE_CONFIG_V2,
                     layer.clone(),
-                    &serde_json::to_vec(&config).unwrap(),
+                    &serde_json::to_vec_pretty(&config).unwrap(),
                 )
                 .unwrap();
                 let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
@@ -749,7 +763,11 @@ mod tests {
         let rt = runtime().unwrap();
         for (size, configured_hash, error) in [
             (identity.size + 1, hash.as_str(), "encoded size mismatch"),
-            (identity.size, "other", "source narHash does not match"),
+            (
+                identity.size,
+                "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "source narHash does not match",
+            ),
         ] {
             let config = serde_json::json!({"version":2,"narSize":size,"narHash":configured_hash});
             let (manifest, _) = artifact::encode_manifest(

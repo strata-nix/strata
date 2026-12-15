@@ -2654,8 +2654,8 @@ mod tempfile_followup_tests {
             )
             .unwrap();
         });
-        let layer = artifact::config_descriptor("application/vnd.nix.nar+zstd", b"encoded fixture")
-            .unwrap();
+        let encoded = zstd::stream::encode_all(nar::regular_file().as_slice(), 3).unwrap();
+        let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
         let text = format!(
             "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: 96\nSig: fixture:c2ln\n",
             nar_key(&layer),
@@ -2682,6 +2682,7 @@ mod tempfile_followup_tests {
             (97, 42, "invalid native NarSize"),
             (96, 5, "invalid cache NAR layer size"),
             (96, 10, "invalid cache NAR layer size"),
+            (96, 11, "invalid cache NAR layer size"),
         ] {
             let text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {raw}\nFileSize: {encoded}\nSig: new:bmV3\n",
@@ -2733,7 +2734,7 @@ mod tempfile_followup_tests {
                 .read_to_end(&mut encoded)
                 .unwrap();
             if case == "short-layer" {
-                encoded.truncate(10);
+                encoded.truncate(11);
             }
             let layer = artifact::config_descriptor(codec.media_type(), &encoded).unwrap();
             let size = if case == "bad-nar-size" {
@@ -2758,7 +2759,7 @@ mod tempfile_followup_tests {
             if case == "empty-config" {
                 config = artifact::config_descriptor(NARINFO, b"").unwrap();
             } else if case == "short-config" {
-                config = artifact::config_descriptor(NARINFO, b"StorePath: \n").unwrap();
+                config = artifact::config_descriptor(NARINFO, b"StorePath: /nix/store/\n").unwrap();
             }
             if case == "urls" {
                 config.urls = Some(vec!["https://fixture.invalid/config".into()]);
@@ -3002,6 +3003,7 @@ mod publication_tests {
         assert_eq!(publication_size(42, Some("42")).unwrap(), 42);
         assert!(publication_size(42, Some("43")).is_err());
         assert!(publication_size(10, None).is_err());
+        assert!(publication_size(11, None).is_err());
         assert!(publication_size(-1, Some("5")).is_err());
         assert!(publication_size(-1, Some("-1")).is_err());
         assert!(publication_size(-1, Some("9223372036854775808")).is_err());
@@ -3016,7 +3018,7 @@ mod publication_tests {
         let proof = NarProof {
             encoded: FileIdentity {
                 hash: [0; 32],
-                size: 10,
+                size: artifact::MIN_ZSTD_NAR_SIZE - 1,
             },
             raw: oci_transport::reader_identity(&mut nar::regular_file().as_slice()).unwrap(),
             compression: Compression::Zstd,
@@ -3254,7 +3256,13 @@ mod staging_tests {
         let hash = "a".repeat(32);
         let record = dir.path().join(format!("{hash}.narinfo"));
         let missing_stage = dir.path().join("absent");
-        for (codec, size) in [("zstd", 10), ("xz", 44), ("xz", 48), ("xz", 53)] {
+        for (codec, size) in [
+            ("zstd", 10),
+            ("zstd", 11),
+            ("xz", 44),
+            ("xz", 48),
+            ("xz", 53),
+        ] {
             std::fs::write(dir.path().join("nar"), vec![0; size]).unwrap();
             for declared in [true, false] {
                 let mut text = format!(

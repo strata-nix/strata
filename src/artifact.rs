@@ -84,10 +84,19 @@ fn present_data<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<S
     String::deserialize(d).map(Some)
 }
 
-// A six-byte zstd frame header and three-byte block header leave only
-// one byte in a ten-byte frame. Raw or repeated bytes cannot supply the
-// NAR magic that way, and a compressed block needs at least two bytes.
-pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 11;
+// The magic, parentheses, "type", root kind and their length words contain
+// at least 23 distinct bytes. Without a dictionary, matches can only copy
+// earlier output. Each new byte value must therefore come from a literal.
+const MIN_NAR_SYMBOLS: u64 = 23;
+
+// Raw and RLE need at least a byte per new value. For Huffman literals,
+// count six bits per new value. A code of length n saves at most
+// 6 - n <= 32 * 2^-n bits. By Kraft's inequality the total saving per
+// table (including reuse) is at most 32 bits, covered by the initial
+// three-byte literals header and one-byte sequence count.
+// Count just one frame (6 bytes, or 5 plus an end block for legacy
+// streams) and one data block header. Skippable frames add no output.
+pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 6 + 3 + (6 * MIN_NAR_SYMBOLS).div_ceil(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Compression {
@@ -116,8 +125,9 @@ impl Compression {
         match self {
             Self::None => crate::nar::possible_size(size),
             Self::Zstd => size >= MIN_ZSTD_NAR_SIZE,
-            // xz header/footer (24), index (8), LZMA2 block header (12),
-            // and at least five bytes of chunk data and terminator, padded to 8.
+            // Retain the existing XZ size policy. The multi-decoder also
+            // auto-detects LZMA-Alone, so XZ block overhead alone cannot
+            // justify a stricter bound for every accepted stream.
             Self::Xz => size >= 52 && size.is_multiple_of(4),
         }
     }
@@ -362,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn zstd_floor_counts_only_required_nar_symbols() {
+        for kind in ["directory", "regular", "symlink"] {
+            let mut symbols = std::collections::BTreeSet::new();
+            for tag in ["nix-archive-1", "(", "type", kind, ")"] {
+                symbols.extend((tag.len() as u64).to_le_bytes());
+                symbols.extend(tag.bytes());
+            }
+            assert!(symbols.len() as u64 >= MIN_NAR_SYMBOLS);
+        }
+        assert!(!Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE - 1));
+        assert!(Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE));
+        assert!(Compression::Xz.possible_nar_size(52));
+    }
+
+    #[test]
     fn impossible_package_sizes_stop_at_manifest_admission() {
         for (codec, size) in [
             (Compression::None, 88),
@@ -369,6 +394,7 @@ mod tests {
             (Compression::Zstd, 5),
             (Compression::Zstd, 9),
             (Compression::Zstd, 10),
+            (Compression::Zstd, 11),
             (Compression::Xz, 11),
             (Compression::Xz, 40),
             (Compression::Xz, 44),

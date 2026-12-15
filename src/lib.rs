@@ -419,11 +419,29 @@ impl Registry {
         manifest: &ManifestDescriptors,
         data: Option<String>,
     ) -> Result<Vec<u8>> {
-        // Check only on consumption. The legacy source config is the shortest
-        // typed record. V2 and side files require more fields, as does narinfo.
+        // A resolved source may hit the native cache without consuming config.
+        // Apply these wire minima only here, before either decode or retrieval.
         let d = &manifest.config;
+        let minimum = match d.media_type.as_str() {
+            // The smallest NAR is 96 bytes. SHA-256 SRI has 44 base64 bytes.
+            SOURCE_CONFIG_V2 => br#"{"version":2,"narSize":96,"narHash":"sha256-"}"#.len() + 44,
+            // Serde also accepts a positional struct. A listing has the
+            // shortest combined key and kind, including a 32-byte store hash.
+            cache_objects::CONFIG => br#"[1,".ls","nar-listing"]"#.len() + 32,
+            // Store hash, canonical URL digest and at least two digits per
+            // size. Leave the name and NarHash contents to the caller.
+            NARINFO => {
+                b"StorePath: /nix/store/-\n".len()
+                    + 32
+                    + b"URL: nar/-96.nar\n".len()
+                    + 64
+                    + b"Compression: xz\nNarHash: \nNarSize: 96\n".len()
+            }
+            // Keep the existing floor for legacy source and other records.
+            _ => br#"{"version":1}"#.len(),
+        };
         ensure!(
-            d.size >= br#"{"version":1}"#.len() as i64,
+            d.size >= minimum as i64,
             "{} Strata config",
             if d.size == 0 { "empty" } else { "undersized" }
         );
