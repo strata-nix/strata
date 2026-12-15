@@ -29,7 +29,9 @@ impl NarRecoverySettings {
 mod nar;
 mod narinfo_syntax;
 mod netrc;
-pub use netrc::{login as registry_login, logout as registry_logout, status as registry_status};
+pub use netrc::{
+    RegistryHost, login as registry_login, logout as registry_logout, status as registry_status,
+};
 #[cfg(test)]
 use oci_client::token_cache::RegistryOperation;
 use oci_client::{

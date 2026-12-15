@@ -53,6 +53,11 @@ pub(super) fn native_store_path_hash(basename: &str) -> Result<&str> {
         .split_once('-')
         .context("invalid native store path basename")?;
     store_hash(hash)?;
+    check_store_name(name)?;
+    Ok(hash)
+}
+
+fn check_store_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 211
@@ -62,7 +67,7 @@ pub(super) fn native_store_path_hash(basename: &str) -> Result<&str> {
                 .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b)),
         "invalid native store path name"
     );
-    Ok(hash)
+    Ok(())
 }
 // Both SDKs find the first colon and start the value two bytes later.
 fn field(line: &str) -> Result<(&str, &str)> {
@@ -761,13 +766,12 @@ pub(super) async fn update_signatures(
     let layer = &manifest.layers[0];
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
+    let size = publication_size(named.size, f.get("FileSize").copied())?;
     ensure!(
         named.digest == layer.digest
-            && if named.size == -1 {
-                named.media_type == layer.media_type
-            } else {
-                named.size == layer.size
-            },
+            && layer.media_type == Compression::Zstd.media_type()
+            && (named.size != -1 || named.media_type == layer.media_type)
+            && (size == -1 || size == layer.size),
         "signing conflict: current NAR layer differs"
     );
     ensure!(
@@ -1587,8 +1591,8 @@ fn stage_entries(
         let hash = p
             .file_stem()
             .and_then(|s| s.to_str())
-            .context("invalid narinfo filename")?
-            .to_owned();
+            .context("invalid narinfo filename")?;
+        store_hash(hash).context("narinfo store path mismatch")?;
         let (record, stat) = files.open(p)?;
         let metadata_stamp = stamp_of(&stat);
         ensure_metadata_length(stat.len())?;
@@ -1606,10 +1610,11 @@ fn stage_entries(
             .context("missing StorePath")?
             .strip_prefix("/nix/store/")
             .context("invalid native StorePath")?;
-        ensure!(
-            native_store_path_hash(basename)? == hash,
-            "narinfo store path mismatch"
-        );
+        let name = basename
+            .strip_prefix(hash)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .context("narinfo store path mismatch")?;
+        check_store_name(name)?;
         let references = f
             .get("References")
             .copied()
@@ -2452,17 +2457,38 @@ mod tempfile_followup_tests {
     #[test]
     fn signing_manifest_rejections_skip_external_config_reads() {
         let hash = "00000000000000000000000000000000";
-        let layer =
-            artifact::config_descriptor(Compression::Zstd.media_type(), b"fixture").unwrap();
-        let previous = format!(
-            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: 3\nSig: old:b2xk\n",
-            nar_key(&layer),
-            digest(b"nar")
-        );
-        let rewritten = format!("{previous}Sig: new:bmV3\n");
-        for rejection in [Some("digest"), Some("size"), Some("urls"), None] {
+        for case in [
+            "digest",
+            "size",
+            "urls",
+            "native-size",
+            "native-suffix",
+            "raw",
+            "xz",
+            "native",
+            "sized",
+        ] {
+            let (codec, compression) = match case {
+                "raw" => (Compression::None, "none"),
+                "xz" => (Compression::Xz, "xz"),
+                _ => (Compression::Zstd, "zstd"),
+            };
+            let layer = artifact::config_descriptor(codec.media_type(), b"fixture").unwrap();
+            let previous = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: {}\nNarHash: {}\nNarSize: 3\nSig: old:b2xk\n",
+                nar_key(&layer),
+                compression,
+                digest(b"nar")
+            );
+            let previous = if matches!(case, "native" | "native-size") {
+                format!("{previous}FileSize: 7\n")
+            } else {
+                previous
+            };
+            let rewritten = format!("{previous}Sig: new:bmV3\n");
+            let accepted = matches!(case, "native" | "sized");
             let mut config = artifact::config_descriptor(NARINFO, previous.as_bytes()).unwrap();
-            if rejection == Some("urls") {
+            if case == "urls" {
                 config.urls = Some(vec!["https://fixture.invalid/config".into()]);
             }
             // Serialize without embedded data so an attempted config read is visible.
@@ -2476,15 +2502,30 @@ mod tempfile_followup_tests {
             })
             .unwrap();
             let mut named = layer.clone();
-            if rejection == Some("digest") {
+            if case == "digest" {
                 named.digest = digest(b"other");
             }
-            if rejection == Some("size") {
+            if case == "size" {
                 named.size += 1;
             }
-            let proposed = rewritten.replace(&nar_key(&layer), &nar_key(&named));
+            let url = if case.starts_with("native") {
+                let suffix = if case == "native-suffix" { "xz" } else { "zst" };
+                format!(
+                    "nar/{}.nar.{suffix}",
+                    nix_base32(&sha256(&named.digest).unwrap())
+                )
+            } else {
+                nar_key(&named)
+            };
+            let mut proposed = rewritten.replace(&nar_key(&layer), &url).replace(
+                &format!("Compression: {}", compression),
+                "Compression: zstd",
+            );
+            if case == "native-size" {
+                proposed = proposed.replace("FileSize: 7", "FileSize: 8");
+            }
             let mut replies = vec![("GET", 200, manifest)];
-            if rejection.is_none() {
+            if accepted {
                 replies.extend([
                     ("GET", 200, previous.as_bytes().to_vec()),
                     ("HEAD", 200, b"fixture".to_vec()),
@@ -2500,14 +2541,14 @@ mod tempfile_followup_tests {
                 proposed.into_bytes(),
                 None,
             ));
-            if let Some(rejection) = rejection {
+            if !accepted {
                 let error = result.unwrap_err();
-                let expected = if rejection == "urls" {
+                let expected = if case == "urls" {
                     "external config URLs"
                 } else {
                     "current NAR layer differs"
                 };
-                assert!(error.to_string().contains(expected), "{error:#}");
+                assert!(error.to_string().contains(expected), "{case}: {error:#}");
             } else {
                 result.unwrap();
             }
@@ -2752,6 +2793,24 @@ mod staging_tests {
         );
         assert_eq!(url.to_file_path().unwrap(), path);
         assert_eq!(url.query(), Some("compression=zstd"));
+    }
+
+    #[test]
+    fn invalid_import_filename_precedes_metadata_parsing() {
+        for stem in ["short", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(format!("{stem}.narinfo")), "incomplete").unwrap();
+            let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+            let mut metadata = tempfile::tempfile().unwrap();
+            let mut budget = StagingBudget::new(&metadata).unwrap();
+            for staging in [None, Some(dir.path())] {
+                let error = stage_entries(&files, staging, &mut metadata, &mut budget)
+                    .err()
+                    .unwrap();
+                assert_eq!(error.to_string(), "narinfo store path mismatch");
+                assert_eq!(budget.used, 0);
+            }
+        }
     }
 
     #[test]

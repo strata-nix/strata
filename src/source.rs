@@ -97,11 +97,11 @@ impl PreparedSource {
     }
 
     pub fn new(mut raw: File, compression: Compression) -> Result<Self> {
+        raw.rewind()?;
         if compression != Compression::None {
-            raw.rewind()?;
             return Self::from_reader(&mut raw, compression);
         }
-        let identity = file_identity(&mut raw)?;
+        let identity = oci_transport::reader_identity(&mut raw)?;
         Ok(Self {
             file: raw,
             nar_hash: identity.sri(),
@@ -578,6 +578,18 @@ mod tests {
             assert!(err.to_string().contains(error), "{err:#}");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn raw_file_preparation_hashes_from_start_and_leaves_upload_at_eof() {
+        let content = crate::nar::regular_file();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&content).unwrap();
+        let mut source = PreparedSource::new(file, Compression::None).unwrap();
+        let expected = oci_transport::reader_identity(&mut content.as_slice()).unwrap();
+        assert_eq!(source.proof.raw, expected);
+        assert_eq!(source.proof.encoded, expected);
+        assert_eq!(source.file.stream_position().unwrap(), expected.size);
     }
 
     #[test]

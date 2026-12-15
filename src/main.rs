@@ -607,6 +607,11 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     }
     Ok((transport, nar_hash))
 }
+fn registry_settings(host: &str) -> Result<(strata::RegistryHost, PathBuf)> {
+    let host = strata::RegistryHost::parse(host)?;
+    Ok((host, nix_setting("netrc-file")?.into()))
+}
+
 fn login_username(value: Option<String>) -> Result<String> {
     if let Some(value) = value {
         ensure!(!value.is_empty(), "username is required");
@@ -816,14 +821,14 @@ fn main() -> Result<()> {
                     password_stdin,
                 },
         } => {
-            let netrc = nix_setting("netrc-file")?;
+            let (host, netrc) = registry_settings(&host)?;
             ensure!(
-                Path::new(&netrc) == selected,
+                netrc == selected,
                 "--netrc-file must match the native Nix netrc-file setting"
             );
             let username = login_username(username)?;
             let password = login_password(password_stdin)?;
-            strata::registry_login(&host, Path::new(&netrc), &selected, &username, &password)?;
+            host.login(&netrc, &selected, &username, &password)?;
             println!("Credentials saved locally; registry access has not been verified.");
         }
         Commands::Registry {
@@ -833,7 +838,8 @@ fn main() -> Result<()> {
                     netrc_file: selected,
                 },
         } => {
-            if strata::registry_logout(&host, Path::new(&nix_setting("netrc-file")?), &selected)? {
+            let (host, netrc) = registry_settings(&host)?;
+            if host.logout(&netrc, &selected)? {
                 println!("Credentials removed locally.");
             } else {
                 println!("No matching local credentials.");
@@ -842,7 +848,8 @@ fn main() -> Result<()> {
         Commands::Registry {
             command: RegistryCommand::Status { host },
         } => {
-            if strata::registry_status(&host, Path::new(&nix_setting("netrc-file")?))? {
+            let (host, netrc) = registry_settings(&host)?;
+            if host.status(&netrc)? {
                 println!("Credentials configured in the native Nix netrc file.");
             } else {
                 println!("Credentials absent from the native Nix netrc file.");
@@ -1009,6 +1016,17 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn invalid_registry_host_precedes_nix_settings() {
+        let error = registry_settings("registry.example/repository")
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "registry credentials require a hostname with optional port"
+        );
+    }
+
     #[test]
     fn noninteractive_login_requires_explicit_input() {
         let login = [

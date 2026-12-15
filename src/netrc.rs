@@ -221,33 +221,41 @@ pub fn registry_auth(authority: &str, netrc_file: &str) -> Result<RegistryAuth> 
     }
 }
 
-fn registry_host(authority: &str) -> Result<String> {
-    let authority = authority
-        .strip_prefix("oci://")
-        .or_else(|| authority.strip_prefix("oci+http://"))
-        .unwrap_or(authority);
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    ensure!(
-        !authority.is_empty()
-            && !authority.contains(['/', '?', '#', '@', '\\'])
-            && !authority.chars().any(char::is_whitespace),
-        "registry credentials require a hostname with optional port"
-    );
-    let parsed = url::Url::parse(&format!("https://{authority}"))
-        .map_err(|_| anyhow::anyhow!("invalid registry hostname"))?;
-    ensure!(
-        parsed.host().is_some() && parsed.username().is_empty() && parsed.password().is_none(),
-        "invalid registry hostname"
-    );
-    Ok(hostname(authority).to_ascii_lowercase())
+/// A validated registry authority normalized for native netrc lookup.
+pub struct RegistryHost(String);
+
+impl RegistryHost {
+    pub fn parse(authority: &str) -> Result<Self> {
+        let authority = authority
+            .strip_prefix("oci://")
+            .or_else(|| authority.strip_prefix("oci+http://"))
+            .unwrap_or(authority);
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        ensure!(
+            !authority.is_empty()
+                && !authority.contains(['/', '?', '#', '@', '\\'])
+                && !authority.chars().any(char::is_whitespace),
+            "registry credentials require a hostname with optional port"
+        );
+        let parsed = url::Url::parse(&format!("https://{authority}"))
+            .map_err(|_| anyhow::anyhow!("invalid registry hostname"))?;
+        ensure!(
+            parsed.host().is_some() && parsed.username().is_empty() && parsed.password().is_none(),
+            "invalid registry hostname"
+        );
+        Ok(Self(hostname(authority).to_ascii_lowercase()))
+    }
+
+    pub fn status(&self, configured: &Path) -> Result<bool> {
+        match read_configured(configured)? {
+            Some(text) => Ok(Document::parse(&text)?.selected(&self.0).is_some()),
+            None => Ok(false),
+        }
+    }
 }
 
 pub fn status(authority: &str, configured: &Path) -> Result<bool> {
-    let host = registry_host(authority)?;
-    match read_configured(configured)? {
-        Some(text) => Ok(Document::parse(&text)?.selected(&host).is_some()),
-        None => Ok(false),
-    }
+    RegistryHost::parse(authority)?.status(configured)
 }
 
 fn validate_file(metadata: &Metadata, uid: u32) -> Result<()> {
@@ -470,73 +478,87 @@ pub fn login(
     username: &str,
     password: &str,
 ) -> Result<()> {
-    let host = registry_host(authority)?;
-    ensure!(
-        !username.is_empty()
-            && !password.is_empty()
-            && !username.contains('\0')
-            && !password.contains('\0'),
-        "registry username and password must be nonempty and contain no NUL bytes"
-    );
-    let editor = Editor::open(configured, selected)?;
-    let document = Document::parse(&editor.text)?;
-    document.check_editable()?;
-    let mut text = editor.text.clone();
-    if let Some(entry) = document.selected(&host) {
-        let mut replacements = vec![
-            (document.tokens[entry.login].span.clone(), quoted(username)),
-            (
-                document.tokens[entry.password].span.clone(),
-                quoted(password),
-            ),
-        ];
-        replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-        for (span, value) in replacements {
-            text.replace_range(span, &value);
-        }
-    } else {
-        let stanza = format!(
-            "machine {}\nlogin {}\npassword {}\n",
-            quoted(&host),
-            quoted(username),
-            quoted(password)
-        );
-        if let Some(default) = document.entries.iter().find(|entry| entry.host.is_none()) {
-            let position = document.tokens[default.tokens.start].span.start;
-            let separator = if position > 0 && !text[..position].ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            text.insert_str(position, &format!("{separator}{stanza}"));
-        } else {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&stanza);
-        }
-    }
-
-    if text != editor.text {
-        editor.write(&text)?;
-    }
-    Ok(())
+    RegistryHost::parse(authority)?.login(configured, selected, username, password)
 }
 
 pub fn logout(authority: &str, configured: &Path, selected: &Path) -> Result<bool> {
-    let host = registry_host(authority)?;
-    let editor = Editor::open(configured, selected)?;
-    let document = Document::parse(&editor.text)?;
-    document.check_editable()?;
-    let Some(entry) = document.selected(&host) else {
-        return Ok(false);
-    };
-    let mut text = editor.text.clone();
-    for token in document.tokens[entry.tokens.clone()].iter().rev() {
-        text.replace_range(token.span.clone(), "");
+    RegistryHost::parse(authority)?.logout(configured, selected)
+}
+
+impl RegistryHost {
+    pub fn login(
+        &self,
+        configured: &Path,
+        selected: &Path,
+        username: &str,
+        password: &str,
+    ) -> Result<()> {
+        ensure!(
+            !username.is_empty()
+                && !password.is_empty()
+                && !username.contains('\0')
+                && !password.contains('\0'),
+            "registry username and password must be nonempty and contain no NUL bytes"
+        );
+        let editor = Editor::open(configured, selected)?;
+        let document = Document::parse(&editor.text)?;
+        document.check_editable()?;
+        let mut text = editor.text.clone();
+        if let Some(entry) = document.selected(&self.0) {
+            let mut replacements = vec![
+                (document.tokens[entry.login].span.clone(), quoted(username)),
+                (
+                    document.tokens[entry.password].span.clone(),
+                    quoted(password),
+                ),
+            ];
+            replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            for (span, value) in replacements {
+                text.replace_range(span, &value);
+            }
+        } else {
+            let stanza = format!(
+                "machine {}\nlogin {}\npassword {}\n",
+                quoted(&self.0),
+                quoted(username),
+                quoted(password)
+            );
+            if let Some(default) = document.entries.iter().find(|entry| entry.host.is_none()) {
+                let position = document.tokens[default.tokens.start].span.start;
+                let separator = if position > 0 && !text[..position].ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                text.insert_str(position, &format!("{separator}{stanza}"));
+            } else {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&stanza);
+            }
+        }
+
+        if text != editor.text {
+            editor.write(&text)?;
+        }
+        Ok(())
     }
-    editor.write(&text)?;
-    Ok(true)
+
+    pub fn logout(&self, configured: &Path, selected: &Path) -> Result<bool> {
+        let editor = Editor::open(configured, selected)?;
+        let document = Document::parse(&editor.text)?;
+        document.check_editable()?;
+        let Some(entry) = document.selected(&self.0) else {
+            return Ok(false);
+        };
+        let mut text = editor.text.clone();
+        for token in document.tokens[entry.tokens.clone()].iter().rev() {
+            text.replace_range(token.span.clone(), "");
+        }
+        editor.write(&text)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
