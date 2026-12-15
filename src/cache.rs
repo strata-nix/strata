@@ -889,17 +889,21 @@ async fn publication_proof(
     uploads: Option<&UploadProofs>,
 ) -> Result<OciDescriptor> {
     let compression = Compression::Zstd;
-    let slot = match uploads {
-        Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
-        None => ProofSlot::default(),
-    };
-    let mut fetched = false;
-    let proof = slot
-        .get_or_try_init(|| {
+    let inspect = |size| inspect_remote_proof(r, &descriptor, hash, compression, size);
+    let (slot, single);
+    let mut fetched = uploads.is_none();
+    let proof = if let Some(uploads) = uploads {
+        // A shared proof must be independent of any one caller's NarSize.
+        slot = uploads.slot(repository, &r.auth, hash, compression)?;
+        slot.get_or_try_init(|| {
             fetched = true;
-            inspect_remote_proof(r, &descriptor, hash, compression)
+            inspect(None)
         })
-        .await?;
+        .await?
+    } else {
+        single = inspect(Some(raw.size)).await?;
+        &single
+    };
     // Keep the canonical registry digest and bind the proof in binary.
     let size = i64::try_from(proof.encoded.size)?;
     ensure!(
@@ -923,6 +927,19 @@ async fn publication_proof(
     Ok(descriptor)
 }
 
+fn proof_identity(decoded: &mut dyn Read, declared_size: Option<u64>) -> Result<FileIdentity> {
+    let Some(size) = declared_size else {
+        return oci_transport::reader_identity(decoded);
+    };
+    let mut input = decoded.take(size.saturating_add(1));
+    let raw = oci_transport::reader_identity(&mut input)?;
+    ensure!(
+        input.limit() > 0,
+        "native NarSize does not match decoded NAR"
+    );
+    Ok(raw)
+}
+
 // A narinfo update can refer to a previously uploaded NAR. Its decoded
 // identity must still be checked, but no caller consumes the encoded bytes.
 // The bounded pipe replaces the complete proof-only download file.
@@ -931,9 +948,10 @@ async fn inspect_remote_proof(
     descriptor: &OciDescriptor,
     hash: [u8; 32],
     compression: Compression,
+    declared_size: Option<u64>,
 ) -> Result<NarProof> {
     let (raw, size) = source::consume_blob(r, descriptor, move |reader| {
-        let raw = oci_transport::reader_identity(&mut streaming::decoder(reader, compression)?)?;
+        let raw = proof_identity(&mut streaming::decoder(reader, compression)?, declared_size)?;
         std::io::copy(reader, &mut std::io::sink())?;
         Ok(raw)
     })
@@ -1357,9 +1375,10 @@ impl NativeClosure {
     }
 
     pub fn parse(json: &[u8], roots: &[String]) -> Result<Self> {
+        ensure!(!roots.is_empty(), "missing native closure root");
         let paths: BTreeMap<String, NativePath> = serde_json::from_slice(json)?;
         ensure!(
-            !roots.is_empty() && roots.iter().all(|root| paths.contains_key(root)),
+            roots.iter().all(|root| paths.contains_key(root)),
             "missing native closure root"
         );
         for (path, info) in &paths {
@@ -1639,6 +1658,9 @@ fn stage_entries(
         let known = declared
             .file_size
             .filter(|_| compression == Compression::Zstd);
+        if let Some(size) = known {
+            i64::try_from(size).context("zstd FileSize exceeds OCI descriptor range")?;
+        }
         declared.rewrite.check(known.unwrap_or(1))?;
         let end = offset
             .checked_add(text.len() as u64)
@@ -1779,18 +1801,34 @@ impl ImportRewriteLength {
     }
 }
 
+enum UploadInput<'a> {
+    Snapshot(&'a Path),
+    NativeExport(File),
+}
+
 impl ImportEntry {
-    fn check_current(&self, files: &cache_files::CacheFiles, hash: &str) -> Result<File> {
+    fn check_current(
+        &self,
+        files: &cache_files::CacheFiles,
+        hash: &str,
+    ) -> Result<UploadInput<'_>> {
         let (input, stat) = files.open(&self.path)?;
         ensure!(
             stamp_of(&stat) == self.stamp,
             "cache payload changed after closure preflight"
         );
+        let upload = match &self.snapshot.path {
+            Some(path) => {
+                drop(input);
+                UploadInput::Snapshot(path)
+            }
+            None => UploadInput::NativeExport(input),
+        };
         ensure!(
             stamp_of(&files.open(Path::new(&format!("{hash}.narinfo")))?.1) == self.metadata_stamp,
             "cache metadata changed after closure preflight"
         );
-        Ok(input)
+        Ok(upload)
     }
 }
 
@@ -1935,14 +1973,14 @@ async fn publish_directory(
     for basename in order {
         let hash = &basename[..32]; // validated during preflight
         let entry = entries.remove(&basename).unwrap();
-        // Recheck each binding, but upload only from the private snapshot.
+        // Recheck each binding before publishing from the verified input.
         let input = entry.check_current(&files, hash)?;
         let ImportEntry {
             metadata: range,
             snapshot,
             transcoded,
             ..
-        } = entry;
+        } = &entry;
         let mut text = vec![0; (range.end - range.start) as usize];
         metadata.seek(SeekFrom::Start(range.start))?;
         metadata.read_exact(&mut text)?;
@@ -1960,9 +1998,9 @@ async fn publish_directory(
         );
         interrupt::check()?;
         if !r.available(descriptor).await? {
-            let file = match &snapshot.path {
-                Some(path) => File::open(path)?,
-                None => input,
+            let file = match input {
+                UploadInput::Snapshot(path) => File::open(path)?,
+                UploadInput::NativeExport(file) => file,
             };
             r.transport
                 .push_positioned_blob_file(&r.reference, file, descriptor)
@@ -2343,6 +2381,45 @@ mod tempfile_followup_tests {
     }
 
     #[test]
+    fn only_unshared_publication_proofs_use_the_callers_size_limit() {
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let descriptor =
+            artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let hash = sha256(&descriptor.digest).unwrap();
+        let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+        let short = FileIdentity {
+            size: 96,
+            hash: [0; 32],
+        };
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, encoded.clone()),
+            ("GET", 200, encoded.clone()),
+            ("GET", 200, encoded.clone()),
+            ("HEAD", 200, encoded),
+        ]);
+        runtime().unwrap().block_on(async {
+            let uploads = UploadProofs::default();
+            let r = Registry::open(&repo, &Default::default(), None)
+                .await
+                .unwrap();
+            // Only an unshared read stops before comparing the complete hash.
+            for (pool, error) in [(None, "NarSize"), (Some(&uploads), "NarHash")] {
+                let read =
+                    |raw| publication_proof(&r, &repo, descriptor.clone(), hash, raw, None, pool);
+                let failure = read(&short).await.unwrap_err();
+                assert!(failure.to_string().contains(error), "{failure:#}");
+                // Only the shared read can supply a complete proof for the next caller.
+                assert_eq!(
+                    nar_key(&read(&expected).await.unwrap()),
+                    nar_key(&descriptor)
+                );
+            }
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
     fn publication_cold_get_and_warm_head_use_native_read_recovery() {
         let raw = nar::regular_file();
         let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
@@ -2599,6 +2676,9 @@ mod tempfile_followup_tests {
     #[test]
     fn proof_only_reader_keeps_both_identities_without_a_file() {
         let raw = b"decoded proof payload";
+        let mut short = raw.as_slice();
+        assert!(proof_identity(&mut short, Some(5)).is_err());
+        assert_eq!(short, &raw[6..]);
         for compression in [Compression::None, Compression::Zstd, Compression::Xz] {
             let encoded = match compression {
                 Compression::None => raw.to_vec(),
@@ -2612,8 +2692,9 @@ mod tempfile_followup_tests {
                 }
             };
             let mut input = encoded.as_slice();
-            let decoded = oci_transport::reader_identity(
+            let decoded = proof_identity(
                 &mut streaming::decoder(&mut input, compression).unwrap(),
+                Some(raw.len() as u64),
             )
             .unwrap();
             assert_eq!(decoded.digest(), artifact::digest(raw));
@@ -2773,6 +2854,10 @@ mod publication_tests {
         let ca = format!("fixed:r:sha256:{}", nix_base32(&raw.hash));
         let json = serde_json::json!({&path: {"narHash":raw.sri(), "narSize":7, "references":[path], "ca":ca}});
         let bytes = serde_json::to_vec(&json).unwrap();
+        assert_eq!(
+            NativeClosure::parse(b"", &[]).err().unwrap().to_string(),
+            "missing native closure root"
+        );
         assert!(NativeClosure::parse(&bytes, &["missing".into()]).is_err());
         let snapshot = NativeClosure::parse(&bytes, std::slice::from_ref(&path)).unwrap();
         let mut input = Vec::new();
@@ -2872,19 +2957,35 @@ mod staging_tests {
         let hash = "a".repeat(32);
         let record = dir.path().join(format!("{hash}.narinfo"));
         let payload = dir.path().join("nar");
-        for (codec, size, expected) in [
-            ("none", 88, "invalid standalone NarSize"),
-            ("zstd", 97, "invalid standalone NarSize"),
-            ("zstd", 96, "native FileSize does not match encoded NAR"),
-            ("xz", 96, "native FileSize does not match encoded NAR"),
+        let invalid = "invalid standalone NarSize";
+        let mismatch = "native FileSize does not match encoded NAR";
+        let oversized = i64::MAX as u64 + 1;
+        for (codec, size, file_size, expected) in [
+            ("none", 88, None, invalid),
+            ("zstd", 97, None, invalid),
+            ("xz", 104, None, invalid),
+            (
+                "zstd",
+                96,
+                Some(oversized),
+                "zstd FileSize exceeds OCI descriptor range",
+            ),
+            ("zstd", 96, Some(i64::MAX as u64), mismatch),
+            ("xz", 96, Some(oversized), mismatch),
+            ("zstd", 96, None, mismatch),
+            ("xz", 96, None, mismatch),
         ] {
-            let text = format!(
+            let mut text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar\nCompression: {codec}\nNarHash: {}\nNarSize: {size}\n",
                 digest(b"nar")
             );
+            if let Some(n) = file_size {
+                text.push_str(&format!("FileSize: {n}\n"));
+            }
             std::fs::write(&record, &text).unwrap();
-            // Only the boundary-sized records should reach the empty file.
-            if size == 96 {
+            // Only admitted records should reach the empty file.
+            let admitted = expected == mismatch;
+            if admitted {
                 File::create(&payload).unwrap();
             }
             let mut metadata = tempfile::tempfile().unwrap();
@@ -2893,7 +2994,7 @@ mod staging_tests {
                 .err()
                 .unwrap();
             assert_eq!(error.to_string(), expected);
-            assert_eq!(budget.used, if size == 96 { text.len() as u64 } else { 0 });
+            assert_eq!(budget.used, if admitted { text.len() as u64 } else { 0 });
         }
     }
 
@@ -3170,6 +3271,14 @@ mod staging_tests {
             .pop_first()
             .unwrap()
             .1;
+        let UploadInput::NativeExport(mut input) = entry.check_current(&files, &hash).unwrap()
+        else {
+            panic!("expected original export file");
+        };
+        assert_eq!(
+            file_identity(&mut input).unwrap().digest(),
+            digest(&encoded)
+        );
         assert!(entry.snapshot.path.is_none());
         assert_eq!(entry.snapshot.original.raw.digest(), digest(&raw));
         assert_eq!(entry.snapshot.descriptor.digest, digest(&encoded));
@@ -3218,7 +3327,10 @@ mod staging_tests {
             budget.used,
             metadata.metadata().unwrap().len() + path.metadata().unwrap().len()
         );
-        first.check_current(&files, &"a".repeat(32)).unwrap();
+        assert!(matches!(
+            first.check_current(&files, &"a".repeat(32)).unwrap(),
+            UploadInput::Snapshot(p) if p == path
+        ));
         std::fs::write(
             cache.path().join(format!("{}.narinfo", "a".repeat(32))),
             "updated",

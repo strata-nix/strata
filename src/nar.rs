@@ -3,9 +3,10 @@
 use anyhow::{Result, ensure};
 use std::io::{self, BufReader, Read};
 
-// The smallest NAR is an empty directory. Every field is padded to eight bytes.
+// An empty directory takes 96 bytes. The next possible archive is an
+// empty regular file at 112 bytes. Every field is padded to eight bytes.
 pub(crate) fn possible_size(size: u64) -> bool {
-    size >= 96 && size.is_multiple_of(8)
+    size == 96 || (size >= 112 && size.is_multiple_of(8))
 }
 
 struct Archive<'a>(BufReader<&'a mut dyn Read>);
@@ -152,6 +153,13 @@ pub(crate) fn regular_file() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smallest_archive_sizes() {
+        assert!(possible_size(96));
+        assert!(!possible_size(104));
+        assert!(possible_size(112));
+    }
 
     #[test]
     fn requires_exactly_one_complete_archive() {

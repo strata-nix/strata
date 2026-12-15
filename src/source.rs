@@ -464,7 +464,7 @@ mod tests {
             );
         }
         for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
-            for size in [88, 97] {
+            for size in [88, 97, 104] {
                 check(kind, NAR, size, "invalid source narSize");
             }
         }
@@ -533,6 +533,7 @@ mod tests {
                 (0, "invalid source narSize"),
                 (88, "invalid source narSize"),
                 (97, "invalid source narSize"),
+                (104, "invalid source narSize"),
                 (u64::MAX, "source narSize is too large"),
             ] {
                 let config = serde_json::json!({"version":2,"narSize":size,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="});
