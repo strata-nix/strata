@@ -690,7 +690,10 @@ pub(super) async fn cache_put_file(
         check_key(id)?;
     }
     let CacheDestination(repository, scope) = repository;
-    let r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
+    let r = repository
+        .into_owned()
+        .open(settings, uploads.map(|u| &u.pool))
+        .await?;
     let proof = if let Some(encoded) = encoded {
         NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?
     } else {
@@ -927,7 +930,11 @@ async fn put_narinfo_text(
     ensure_metadata_length((fixed + nar_key_len(size)) as u64)?;
     let deferred = (n.size < 0).then_some(fixed);
     let CacheDestination(repository, scope) = repository;
-    let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
+    // The proof uses the original repository scope and digest-addressed blobs.
+    let r = repository
+        .tagged(hash.into())
+        .open(settings, uploads.map(|u| &u.pool))
+        .await?;
     let descriptor = publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
     // The field map borrows the URL directly from this record.
     let span = native_hash.map(|_| {
@@ -940,11 +947,6 @@ async fn put_narinfo_text(
         rewritten.reserve_exact(key.len().saturating_sub(span.len()));
         rewritten.replace_range(span, &key);
     }
-    r.reference = Reference::with_tag(
-        r.reference.registry().to_owned(),
-        r.reference.repository().to_owned(),
-        hash.to_owned(),
-    );
     r.publish_admitted_metadata(CACHE, NARINFO, rewritten.into_bytes(), descriptor)
         .await?;
     Ok(())
@@ -1095,7 +1097,7 @@ pub enum CacheContent {
 /// A locally parsed cache read. Configuration and credentials are needed only
 /// when the admitted request is executed.
 pub struct CacheRead<'a> {
-    repository: RegistryEndpoint,
+    repository: Cow<'a, RegistryEndpoint>,
     key: ReadKey<'a>,
 }
 enum ReadKey<'a> {
@@ -1116,7 +1118,7 @@ impl<'a> CacheRead<'a> {
 
     pub(super) fn with_endpoint(
         key: &'a str,
-        endpoint: impl FnOnce() -> Result<RegistryEndpoint>,
+        endpoint: impl FnOnce() -> Result<Cow<'a, RegistryEndpoint>>,
     ) -> Result<Self> {
         let object = if let Some(name) = key.strip_prefix("nar/") {
             ReadKey::Nar(parse_nar_name(name)?.0)
@@ -1145,11 +1147,11 @@ impl<'a> CacheRead<'a> {
     ) -> Result<bool> {
         match self.key {
             ReadKey::Nar(descriptor) => {
-                let r = self.repository.open(settings, pool).await?;
+                let r = self.repository.into_owned().open(settings, pool).await?;
                 return r.available(&descriptor.into_descriptor()).await;
             }
             ReadKey::SideFile(key, kind) => {
-                cache_objects::exists_verified(self.repository, settings, key, kind, pool)
+                cache_objects::exists_verified(&self.repository, settings, key, kind, pool)
                     .await
                     .map(|()| true)
             }
@@ -1167,13 +1169,13 @@ impl<'a> CacheRead<'a> {
     ) -> Result<CacheContent> {
         match self.key {
             ReadKey::Nar(descriptor) => {
-                let r = self.repository.open(settings, pool).await?;
+                let r = self.repository.into_owned().open(settings, pool).await?;
                 Ok(CacheContent::File(
                     r.checked_file(descriptor.transfer()).await?,
                 ))
             }
             ReadKey::SideFile(key, cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
-                cache_objects::get_build_log(self.repository, settings, key, pool).await?,
+                cache_objects::get_build_log(&self.repository, settings, key, pool).await?,
             )),
             ReadKey::SideFile(key, kind) => Ok(CacheContent::Metadata(
                 cache_objects::get_bytes(&self.repository, settings, key, kind, pool).await?,
@@ -1184,6 +1186,22 @@ impl<'a> CacheRead<'a> {
                     .into_bytes(),
             )),
         }
+    }
+}
+
+#[test]
+fn synchronous_metadata_reads_borrow_the_admitted_endpoint() {
+    let session = CacheReadSession::default();
+    let repo = b"oci://example.invalid/cache";
+    let admitted = session.metadata_endpoint(repo).unwrap();
+    for key in [
+        "00000000000000000000000000000000.narinfo",
+        "00000000000000000000000000000000.ls",
+        "build-trace-v2/00000000000000000000000000000000-test.drv/out.doi",
+        "log/00000000000000000000000000000000-test",
+    ] {
+        let read = CacheRead::with_endpoint(key, || Ok(session.destination(repo)?.0)).unwrap();
+        assert!(std::ptr::eq(read.repository.as_ref(), admitted.as_ref()));
     }
 }
 
@@ -2046,7 +2064,7 @@ impl CacheDestination<'_> {
         paths: &[String],
     ) -> Result<Vec<String>> {
         ensure!(!paths.is_empty(), "missing native closure root");
-        let repository = self.0;
+        let repository = self.0.into_owned();
         let directory = private_directory()?;
         let files = cache_files::CacheFiles::new(directory.path())?;
         let url = file_cache_url(directory.path())?;
@@ -2070,7 +2088,7 @@ impl CacheDestination<'_> {
         settings: &TransportSettings,
         directory: &Path,
     ) -> Result<Vec<String>> {
-        let repository = self.0;
+        let repository = self.0.into_owned();
         publish_directory(
             repository,
             settings,

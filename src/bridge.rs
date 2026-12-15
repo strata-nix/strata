@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ffi::{Input, Interrupt, NarRecoverySettings, Output, Settings, SourceResult, Status};
-use std::{os::fd::IntoRawFd, pin::Pin, sync::Arc};
+use std::{borrow::Cow, os::fd::IntoRawFd, pin::Pin, sync::Arc};
 
 #[cxx::bridge(namespace = "strata")]
 pub(crate) mod ffi {
@@ -190,12 +190,14 @@ impl CacheReadSession {
             .map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 
+    // Synchronous metadata calls can build their own tagged reference directly
+    // from the admitted endpoint. Only untagged transfers need an owned copy.
     pub(super) fn destination<'a>(
         &'a self,
         repository: &'a [u8],
     ) -> Result<crate::CacheDestination<'a>> {
         if let Some((scope, endpoint)) = self.cached_destination(repository) {
-            return Ok(crate::CacheDestination(endpoint.as_ref().clone(), scope));
+            return Ok(crate::CacheDestination(Cow::Borrowed(endpoint), scope));
         }
         self.checked_destination(text(repository)?)
     }
@@ -207,7 +209,7 @@ impl CacheReadSession {
             return crate::RegistryTarget::parse(value, true)?.repository();
         }
         let endpoint = endpoint.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        Ok(crate::CacheDestination(endpoint.as_ref().clone(), scope))
+        Ok(crate::CacheDestination(Cow::Borrowed(endpoint), scope))
     }
 
     fn configure_helpers(&mut self, mappings: &[u8]) -> Result<()> {
@@ -568,7 +570,7 @@ pub(super) fn nar_open(
     *status = call(|| {
         let d = stream_descriptor(text(key)?, file_size)?;
         let repository = match session.checked_destination(text(repository)?) {
-            Ok(repository) => repository.0,
+            Ok(repository) => repository.0.into_owned(),
             Err(error) => {
                 // Invalid settings are synchronous open errors even on this path.
                 settings.paths()?;
@@ -630,9 +632,22 @@ mod tests {
         let first = session.destination(scope.as_bytes()).unwrap();
         let (stored, endpoint) = session.destination.get().unwrap();
         assert_eq!(stored, scope);
-        assert_eq!(endpoint.as_ref().unwrap().reference, first.0.reference);
+        let admitted = endpoint.as_ref().unwrap().as_ref();
+        assert!(std::ptr::eq(first.0.as_ref(), admitted));
         assert!(std::ptr::eq(first.1, stored.as_str()));
         assert_eq!(admit_destination(&session, scope.as_bytes()).code, 0);
+
+        let cached = session.destination(scope.as_bytes()).unwrap();
+        assert!(std::ptr::eq(cached.0.as_ref(), admitted));
+        let hash = "00000000000000000000000000000000";
+        let tagged = cached.0.tagged(hash.into());
+        assert_eq!(tagged.reference.tag(), Some(hash));
+        assert_eq!(admitted.reference.tag(), Some("latest"));
+        let alias = session
+            .destination(b"https://example.invalid/cache")
+            .unwrap();
+        assert!(matches!(alias.0, Cow::Owned(_)));
+        assert_eq!(alias.1, "https://example.invalid/cache");
 
         let other = b"oci+http://example.invalid/cache";
         assert!(session.destination(other).unwrap().0.plaintext);

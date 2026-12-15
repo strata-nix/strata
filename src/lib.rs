@@ -37,6 +37,7 @@ use oci_client::{Reference, manifest::OciDescriptor, secrets::RegistryAuth};
 #[cfg(test)]
 use oci_client::{manifest::OciImageManifest, token_cache::RegistryOperation};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
@@ -263,7 +264,7 @@ fn registry_ports_must_fit_the_transport() {
 }
 
 /// A checked cache repository with credentials resolved only when connecting.
-pub struct CacheDestination<'a>(RegistryEndpoint, &'a str);
+pub struct CacheDestination<'a>(Cow<'a, RegistryEndpoint>, &'a str);
 
 impl<'a> CacheDestination<'a> {
     pub fn parse(value: &'a str) -> Result<Self> {
@@ -271,7 +272,8 @@ impl<'a> CacheDestination<'a> {
     }
 
     pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
-        Registry::connect(self.0.plaintext, self.0.reference, settings)
+        let endpoint = self.0.into_owned();
+        Registry::connect(endpoint.plaintext, endpoint.reference, settings)
     }
 }
 
@@ -284,7 +286,8 @@ struct RegistryEndpoint {
 
 impl RegistryEndpoint {
     fn native_read(value: &str) -> Result<Self> {
-        Ok(RegistryTarget::parse(value, true)?.repository()?.0)
+        let destination = RegistryTarget::parse(value, true)?.repository()?;
+        Ok(destination.0.into_owned())
     }
 
     fn tagged(&self, tag: String) -> Self {
@@ -353,7 +356,7 @@ impl<'a> RegistryTarget<'a> {
             "cache access requires a repository without a tag or digest"
         );
         let scope = self.value;
-        Ok(CacheDestination(self.into_endpoint(), scope))
+        Ok(CacheDestination(Cow::Owned(self.into_endpoint()), scope))
     }
 
     fn into_endpoint(self) -> RegistryEndpoint {
