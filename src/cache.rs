@@ -883,7 +883,7 @@ async fn put_narinfo_text(
     // Only native URLs carry a validated Nix32 stem immediately after "nar/".
     let native_hash = decoded.map(|_| &url["nar/".len()..][..52]);
     if let Some(file_hash) = f.get("FileHash")
-        && *file_hash != n.digest
+        && *file_hash != n.digest.as_str()
         && !native_hash.is_some_and(|hash| file_hash.strip_prefix("sha256:") == Some(hash))
     {
         check_file_hash(

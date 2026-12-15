@@ -10,7 +10,7 @@ default-members = [".", "crates/oci-transport"]
 resolver = "3"
 
 [workspace.dependencies]
-oci-client = { git = "https://github.com/strata-nix/rust-oci-client.git", rev = "9564ca923f20a1bc9a896e4d67df274794d17bec", default-features = false, features = ["rustls-tls"] }
+oci-client = { git = "https://github.com/strata-nix/rust-oci-client.git", rev = "be583a6f34655020e73372d26019027b0c42c47b", default-features = false, features = ["rustls-tls"] }
 
 [lib]
 crate-type = ["rlib", "staticlib"]
