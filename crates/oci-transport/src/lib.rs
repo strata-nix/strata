@@ -39,13 +39,9 @@ impl<'a> BoundedBlob<'a> {
     }
 
     pub async fn pull(&self, transport: &Transport, reference: &Reference) -> Result<Vec<u8>> {
-        let mut output = streaming::ExpectedSizeWriter::new(Vec::new(), Some(self.0.size as u64));
-        transport
-            .client
-            .pull_blob(reference, self.0.digest.as_str(), &mut output)
-            .await?;
-        ensure!(output.matches_declared_size(), "blob identity mismatch");
-        Ok(output.into_inner())
+        let mut output = Vec::new();
+        transport.pull_once(reference, self.0, &mut output).await?;
+        Ok(output)
     }
 }
 
@@ -151,30 +147,14 @@ impl Transport {
     /// Success still requires the pinned client's digest check at transfer EOF.
     pub async fn pull_blob_discard(&self, reference: &Reference, d: &OciDescriptor) -> Result<()> {
         crate::validate_descriptor(d, false)?;
-        let mut output =
-            streaming::ExpectedSizeWriter::new(tokio::io::sink(), Some(u64::try_from(d.size)?));
-        self.client
-            .pull_blob(reference, d.digest.as_str(), &mut output)
-            .await?;
-        ensure!(output.matches_declared_size(), "blob identity mismatch");
-        Ok(())
+        self.pull_once(reference, d, tokio::io::sink()).await
     }
 
     pub async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
         crate::validate_descriptor(d, true)?;
-        let output = tokio::fs::File::from_std(tempfile::tempfile()?);
-        let mut output = crate::streaming::ExpectedSizeWriter::new(
-            output,
-            (d.size >= 0).then_some(d.size as u64),
-        );
-        // AsLayerDescriptor for &str has no external URL fallback.
-        self.client
-            .pull_blob(reference, d.digest.as_str(), &mut output)
-            .await?;
-        // Pinned oci-client pull_blob verifies the descriptor digest and flushes the file.
-        // Only the encoded size and returned file position remain to be checked here.
-        ensure!(output.matches_declared_size(), "blob identity mismatch");
-        let mut file = output.into_inner().into_std().await;
+        let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
+        self.pull_once(reference, d, &mut output).await?;
+        let mut file = output.into_std().await;
         file.seek(SeekFrom::Start(0))?;
         Ok(file)
     }
