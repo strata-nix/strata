@@ -261,33 +261,67 @@ fn validate_proof_fields(
 
 // Import preflight has validated framing, separators and unique fields.
 pub(super) fn rewritten_metadata(
-    mut text: String,
+    text: String,
     descriptor: &OciDescriptor,
     transcoded: Option<&FileIdentity>,
-) -> Result<String> {
-    let mut start = 0;
-    while let Some(line) = text[start..].lines().next() {
-        let end = start + line.len();
+) -> Result<Vec<u8>> {
+    #[derive(Default)]
+    struct Edit {
+        value: Cow<'static, str>,
+        following: std::ops::Range<usize>,
+        destination: usize,
+    }
+
+    // Each edit owns the unchanged bytes up to the next edited value.
+    let mut edits: [Edit; 4] = Default::default();
+    let mut count: usize = 0;
+    let mut len = text.len();
+    for line in text.lines() {
         let (key, old) = field(line)?;
-        let replacement = match (key, transcoded) {
-            ("URL", _) => nar_key(descriptor),
-            ("Compression", Some(_)) => "zstd".into(),
-            ("FileHash", Some(file)) => format!("sha256:{}", nix_base32(&file.hash)),
-            ("FileSize", Some(file)) => file.size.to_string(),
-            _ => {
-                start = end + 1;
-                continue;
-            }
+        let value = match (key, transcoded) {
+            ("URL", _) => Cow::Owned(nar_key(descriptor)),
+            ("Compression", Some(_)) => Cow::Borrowed("zstd"),
+            ("FileHash", Some(file)) => Cow::Owned(format!("sha256:{}", nix_base32(&file.hash))),
+            ("FileSize", Some(file)) => Cow::Owned(file.size.to_string()),
+            _ => continue,
         };
-        let value = end - old.len();
-        text.replace_range(value..end, &replacement);
-        if transcoded.is_none() {
+        let start = old.as_ptr().addr() - text.as_ptr().addr();
+        let end = start + old.len();
+        if count > 0 {
+            edits[count - 1].following.end = start;
+        }
+        // The suffix after this value still has its original length.
+        len = len - old.len() + value.len();
+        edits[count] = Edit {
+            value,
+            following: end..text.len(),
+            destination: len - (text.len() - end),
+        };
+        count += 1;
+        if transcoded.is_none() || count == edits.len() {
             break;
         }
-        start = value + replacement.len() + 1;
     }
-    ensure_metadata_length(text.len() as u64)?;
-    Ok(text)
+    ensure_metadata_length(len as u64)?;
+    let mut bytes = text.into_bytes();
+    bytes.resize(len.max(bytes.len()), 0);
+    let edits = &edits[..count];
+    // Move left shifts front to back and right shifts back to front so no
+    // move overwrites unread bytes, even when field widths grow and shrink.
+    for edit in edits {
+        if edit.destination < edit.following.start {
+            bytes.copy_within(edit.following.clone(), edit.destination);
+        }
+    }
+    for edit in edits.iter().rev() {
+        if edit.destination > edit.following.start {
+            bytes.copy_within(edit.following.clone(), edit.destination);
+        }
+        bytes[edit.destination - edit.value.len()..edit.destination]
+            .copy_from_slice(edit.value.as_bytes());
+    }
+    bytes.truncate(len);
+    Ok(bytes)
 }
 
 fn native_nar_name(value: &str) -> Result<([u8; 32], Compression)> {
@@ -2261,7 +2295,7 @@ async fn publish_directory(
         } = &entry;
         let descriptor = &snapshot.descriptor;
         let len = (range.end - range.start) as usize;
-        // Allow each replacement to grow before any later fields shrink.
+        // Bound final growth before reading the record into its output buffer.
         let mut growth =
             nar_key_len(descriptor.size as u64).saturating_sub(entry.path.as_os_str().len());
         if *transcoded {
@@ -2275,8 +2309,7 @@ async fn publish_directory(
             String::from_utf8(bytes)?,
             descriptor,
             transcoded.then_some(&snapshot.normalized.encoded),
-        )?
-        .into_bytes();
+        )?;
         r.reference = Reference::with_tag(
             r.reference.registry().into(),
             r.reference.repository().into(),
@@ -3967,6 +4000,61 @@ mod staging_tests {
     }
 
     #[test]
+    fn xz_rewrite_preserves_spans_with_only_final_growth_reserved() {
+        let file = FileIdentity {
+            hash: [1; 32],
+            size: 1000,
+        };
+        let descriptor = file.descriptor(Compression::Zstd.media_type()).unwrap();
+        let url = nar_key(&descriptor);
+        let hash = nix_base32(&file.hash);
+        let old = nix_base32(&[2; 32]);
+        let prefix = format!("StorePath: /nix/store/{}-item\n", "a".repeat(32));
+        let tail = format!(
+            "NarHash: sha256:{old}\nNarSize: 00096\nReferences: \nSig: a:YQ==\nExtra: λ URL: old\nSig: b:Yg==\n"
+        );
+        let gap = "Extension: 日本語 FileSize: 123\n";
+        for (original, expected) in [
+            (
+                format!(
+                    "URL: nar/{old}.nar.xz\nCompression: xz\nFileHash: sha256:{old}\nFileSize: 996\n"
+                ),
+                format!("URL: {url}\nCompression: zstd\nFileHash: sha256:{hash}\nFileSize: 1000\n"),
+            ),
+            (
+                format!(
+                    "Compression: xz\n{gap}FileSize: {:030}\nURL: n\nFileHash: sha256:{old}\n",
+                    996
+                ),
+                format!(
+                    "Compression: zstd\n{gap}FileSize: 1000\nURL: {url}\nFileHash: sha256:{hash}\n"
+                ),
+            ),
+            (
+                format!(
+                    "URL: nar/{old}.nar.xz\n{gap}FileSize: {:030}\nCompression: xz\n",
+                    996
+                ),
+                format!("URL: {url}\n{gap}FileSize: 1000\nCompression: zstd\n"),
+            ),
+        ] {
+            let mut text = String::with_capacity(
+                prefix.len() + original.len().max(expected.len()) + tail.len(),
+            );
+            text.push_str(&prefix);
+            text.push_str(&original);
+            text.push_str(&tail);
+            narinfo_syntax::import_fields(&text).unwrap();
+            let buffer = text.as_ptr();
+            let capacity = text.capacity();
+            let rewritten = rewritten_metadata(text, &descriptor, Some(&file)).unwrap();
+            assert_eq!(rewritten.as_ptr(), buffer);
+            assert_eq!(rewritten.capacity(), capacity);
+            assert_eq!(rewritten, format!("{prefix}{expected}{tail}").as_bytes());
+        }
+    }
+
+    #[test]
     fn import_length_matches_each_rewrite() {
         let descriptor =
             artifact::config_descriptor(Compression::Zstd.media_type(), b"payload").unwrap();
@@ -4001,6 +4089,7 @@ mod staging_tests {
                 .unwrap();
                 assert_eq!(rewritten.as_ptr(), buffer);
                 assert_eq!(predicted, rewritten.len());
+                let rewritten = String::from_utf8(rewritten).unwrap();
                 assert!(rewritten.contains("Extra: retained λ\nCompression: zstd\n"));
                 assert!(
                     rewritten.ends_with(&format!("URL: {}\nSig: a:YQ\n", nar_key(&descriptor)))

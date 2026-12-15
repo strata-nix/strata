@@ -1042,6 +1042,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 (compression != Compression::Zstd).then_some(&proof.encoded),
             )
             .unwrap();
+            let normalized = String::from_utf8(normalized).unwrap();
             check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
             assert_oci_nar_key(fields(&normalized).unwrap()["URL"]);
             validate_cache_fields(&normalized, &proof).unwrap();
@@ -1094,6 +1095,7 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
         let rewritten = rewritten_metadata(original.clone(), &descriptor, None).unwrap();
+        let rewritten = String::from_utf8(rewritten).unwrap();
         check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
         assert_oci_nar_key(fields(&rewritten).unwrap()["URL"]);
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
@@ -1918,10 +1920,12 @@ fn rewrite_only_replaces_exact_fields_in_validated_records() {
     let descriptor = artifact::config_descriptor(NAR, b"nar").unwrap();
     assert_eq!(
         rewritten_metadata(original.to_owned(), &descriptor, None).unwrap(),
-        original.replace(
-            "\nURL: original\n",
-            &format!("\nURL: {}\n", nar_key(&descriptor))
-        )
+        original
+            .replace(
+                "\nURL: original\n",
+                &format!("\nURL: {}\n", nar_key(&descriptor))
+            )
+            .as_bytes()
     );
 }
 
