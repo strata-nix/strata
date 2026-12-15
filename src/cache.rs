@@ -261,32 +261,33 @@ fn validate_proof_fields(
 
 // Import preflight has validated framing, separators and unique fields.
 pub(super) fn rewritten_metadata(
-    text: &str,
+    mut text: String,
     descriptor: &OciDescriptor,
     transcoded: Option<&FileIdentity>,
 ) -> Result<String> {
-    let mut output = String::with_capacity(text.len() + 64);
-    for line in text.lines() {
-        match transcoded {
-            _ if line.starts_with("URL: ") => {
-                output.push_str("URL: ");
-                output.push_str(&nar_key(descriptor));
+    let mut start = 0;
+    while let Some(line) = text[start..].lines().next() {
+        let end = start + line.len();
+        let (key, old) = field(line)?;
+        let replacement = match (key, transcoded) {
+            ("URL", _) => nar_key(descriptor),
+            ("Compression", Some(_)) => "zstd".into(),
+            ("FileHash", Some(file)) => format!("sha256:{}", nix_base32(&file.hash)),
+            ("FileSize", Some(file)) => file.size.to_string(),
+            _ => {
+                start = end + 1;
+                continue;
             }
-            Some(_) if line.starts_with("Compression: ") => output.push_str("Compression: zstd"),
-            Some(file) if line.starts_with("FileHash: ") => {
-                output.push_str("FileHash: sha256:");
-                output.push_str(&nix_base32(&file.hash));
-            }
-            Some(file) if line.starts_with("FileSize: ") => {
-                output.push_str("FileSize: ");
-                output.push_str(&file.size.to_string());
-            }
-            _ => output.push_str(line),
+        };
+        let value = end - old.len();
+        text.replace_range(value..end, &replacement);
+        if transcoded.is_none() {
+            break;
         }
-        output.push('\n');
+        start = value + replacement.len() + 1;
     }
-    ensure_metadata_length(output.len() as u64)?;
-    Ok(output)
+    ensure_metadata_length(text.len() as u64)?;
+    Ok(text)
 }
 
 fn native_nar_name(value: &str) -> Result<([u8; 32], Compression)> {
@@ -1388,7 +1389,7 @@ enum NarinfoUse<'a> {
     Standalone,
     Receipt {
         path: &'a str,
-        size: u64,
+        expected: &'a NativePath,
     },
     Signing {
         fields: &'a BTreeMap<&'a str, &'a str>,
@@ -1414,11 +1415,28 @@ fn narinfo_minimum(layer: &OciDescriptor, usage: NarinfoUse<'_>) -> Result<usize
         Compression::Zstd => ("zstd", 96, 0),
         Compression::Xz => ("xz", 96, 0),
     };
+    // Equal opaque spellings pass signing unchanged. Different CA encodings
+    // must both parse, with text:md5: and padded base64 the shortest form.
+    let ca_minimum = |ca: &str| {
+        if ca.is_empty() {
+            0
+        } else {
+            "CA: \n".len() + ca.len().min("text:md5:".len() + 24)
+        }
+    };
     let mut extra = 0;
     let (path, hash, size) = match usage {
         NarinfoUse::Native => (PATH_PREFIX, bound_hash, decoded),
         NarinfoUse::Standalone => (PATH_PREFIX + 1, bound_hash.max(2), decoded),
-        NarinfoUse::Receipt { path, size } => (path.len(), SHA256, size),
+        NarinfoUse::Receipt { path, expected } => {
+            // NativeClosure already checked each distinct hash-name basename.
+            let count = expected.references.len();
+            if count != 0 {
+                extra += "References: \n".len() + count * (32 + "-x ".len()) - 1;
+            }
+            extra += ca_minimum(expected.ca.as_deref().unwrap_or(""));
+            (path.len(), SHA256, expected.nar_size)
+        }
         // An identical spelling needs no hash parse. A different spelling
         // must bind the same SHA-256 through equivalent_field.
         NarinfoUse::Signing { fields, size } => {
@@ -1428,6 +1446,25 @@ fn narinfo_minimum(layer: &OciDescriptor, usage: NarinfoUse<'_>) -> Result<usize
             }
             if fields.contains_key("FileHash") {
                 extra += "FileHash: \n".len() + SHA256;
+            }
+            // Native references start with a basename. Don't scan the set
+            // or count duplicates, padding or an all-space spelling.
+            if fields
+                .get("References")
+                .is_some_and(|s| !s.is_empty() && !s.starts_with(' '))
+            {
+                extra += "References: \n".len() + 1;
+            }
+            if let Some(&deriver) = fields.get("Deriver")
+                && deriver != "unknown-deriver"
+            {
+                extra += "Deriver: \n".len() + deriver.len();
+            }
+            if let Some(ca) = fields.get("CA") {
+                extra += ca_minimum(ca);
+            }
+            if let Some(value) = fields.get("Provenance") {
+                extra += "Provenance: \n".len() + usize::from(!value.is_empty());
             }
             (
                 fields["StorePath"].len(),
@@ -1661,7 +1698,7 @@ impl Registry<()> {
             layer,
             NarinfoUse::Receipt {
                 path: &path,
-                size: expected.nar_size,
+                expected: &expected,
             },
         )?;
         let decoded = if layer.media_type == NAR {
@@ -2215,12 +2252,20 @@ async fn publish_directory(
             transcoded,
             ..
         } = &entry;
-        let mut text = vec![0; (range.end - range.start) as usize];
-        metadata.seek(SeekFrom::Start(range.start))?;
-        metadata.read_exact(&mut text)?;
         let descriptor = &snapshot.descriptor;
+        let len = (range.end - range.start) as usize;
+        // Allow each replacement to grow before any later fields shrink.
+        let mut growth =
+            nar_key_len(descriptor.size as u64).saturating_sub(entry.path.as_os_str().len());
+        if *transcoded {
+            growth += "zstd".len() + "sha256:".len() + 52 + 20;
+        }
+        let mut bytes = Vec::with_capacity(len + growth);
+        bytes.resize(len, 0);
+        metadata.seek(SeekFrom::Start(range.start))?;
+        metadata.read_exact(&mut bytes)?;
         let text = rewritten_metadata(
-            std::str::from_utf8(&text)?,
+            String::from_utf8(bytes)?,
             descriptor,
             transcoded.then_some(&snapshot.normalized.encoded),
         )?
@@ -3446,6 +3491,21 @@ mod publication_tests {
         snapshot.write_paths(&mut input).unwrap();
         assert_eq!(input, format!("{path}\n").as_bytes());
         let info = &snapshot.0[&path];
+        let layer = artifact::config_descriptor(NAR, &[0; 96]).unwrap();
+        let minimum = narinfo_minimum(
+            &layer,
+            NarinfoUse::Receipt {
+                path: &path,
+                expected: info,
+            },
+        )
+        .unwrap();
+        let shortest = format!(
+            "StorePath: {path}\nURL: {}\nCompression: none\nNarSize: 96\nNarHash: {}\n",
+            nar_key(&layer),
+            raw.sri().trim_end_matches('=')
+        );
+        assert!(minimum >= shortest.len() + "References: \n".len() + 34 + "CA: x\n".len());
         let text = format!(
             "StorePath: {path}\nNarSize: 96\nNarHash: {}\nReferences: {name}\nCA: {ca}\n",
             raw.digest()
@@ -3458,6 +3518,7 @@ mod publication_tests {
             let record = text.replace(&ca, &alias);
             let receipt = narinfo_syntax::receipt(&record).unwrap();
             info.check(&path, &receipt, None).unwrap();
+            assert!(minimum <= shortest.len() + format!("References: {name}\nCA: {alias}\n").len());
         }
         for (key, value) in [
             ("StorePath", "other"),
@@ -3913,9 +3974,8 @@ mod staging_tests {
                 "FileSize: 0007\n",
                 "FileHash: sha256:old\nFileSize: 0007\n",
             ] {
-                let text = format!(
-                    "URL: old.nar\nCompression: {}\n{optional}Extra: retained\n",
-                    name
+                let mut text = format!(
+                    "{optional}Extra: retained λ\nCompression: {name}\nURL: old.nar\nSig: a:YQ\n"
                 );
                 let parsed = fields(&text).unwrap();
                 let predicted =
@@ -3924,13 +3984,20 @@ mod staging_tests {
                     hash: [1; 32],
                     size: descriptor.size as u64,
                 };
+                text.reserve(predicted - text.len());
+                let buffer = text.as_ptr();
                 let rewritten = rewritten_metadata(
-                    &text,
+                    text,
                     &descriptor,
                     (codec != Compression::Zstd).then_some(&encoded),
                 )
                 .unwrap();
+                assert_eq!(rewritten.as_ptr(), buffer);
                 assert_eq!(predicted, rewritten.len());
+                assert!(rewritten.contains("Extra: retained λ\nCompression: zstd\n"));
+                assert!(
+                    rewritten.ends_with(&format!("URL: {}\nSig: a:YQ\n", nar_key(&descriptor)))
+                );
             }
         }
     }
@@ -4162,15 +4229,27 @@ mod staging_tests {
         let size = format!("FileSize: {}\n", layer.size);
         let digest = format!("FileHash: {}\n", file.sri().trim_end_matches('='));
         let rt = runtime().unwrap();
-        for fields in [size.clone(), digest.clone(), format!("{size}{digest}")] {
+        for fields in [
+            size.clone(),
+            digest.clone(),
+            format!("{size}{digest}"),
+            format!("Deriver: {hash}-item.drv\nReferences: a\nProvenance: 0\n"),
+            "CA: x\nProvenance: \n".into(),
+            String::new(),
+        ] {
             let current = format!("{base}{fields}");
             let (manifest, _) =
                 artifact::encode_manifest(CACHE, NARINFO, layer.clone(), current.as_bytes())
                     .unwrap();
             let signed = format!("{current}Sig: new:bmV3\n");
-            let proposal = signed
+            let mut proposal = signed
+                .replace("References: a\n", "References: a a\n")
+                .replace("Provenance: 0\n", "Provenance:  0 \n")
                 .replace("FileSize: ", "FileSize: 00")
                 .replace(file.sri().trim_end_matches('='), &file.digest());
+            if fields.is_empty() {
+                proposal.push_str("References:    \nDeriver: unknown-deriver\nCA: \n");
+            }
             let success = vec![
                 ("GET", 200, manifest.clone()),
                 ("HEAD", 200, encoded.clone()),

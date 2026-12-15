@@ -1014,7 +1014,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
                 assert_eq!(proof.encoded, original.encoded);
             }
             let normalized = rewritten_metadata(
-                &text,
+                text.clone(),
                 &proof.descriptor().unwrap(),
                 (compression != Compression::Zstd).then_some(&proof.encoded),
             )
@@ -1070,7 +1070,7 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         narinfo_syntax::import_fields(&original).unwrap();
         validate_cache_fields(&original, &proof).unwrap();
         let descriptor = proof.descriptor().unwrap();
-        let rewritten = rewritten_metadata(&original, &descriptor, None).unwrap();
+        let rewritten = rewritten_metadata(original.clone(), &descriptor, None).unwrap();
         check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
         assert_oci_nar_key(fields(&rewritten).unwrap()["URL"]);
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
@@ -1681,19 +1681,29 @@ fn narinfo_config_minima_precede_inline_decode_and_external_fetch() {
 
 #[test]
 fn receipt_and_signing_use_the_known_path_before_config_consumption() {
+    check_receipt_and_signing_minimum(None);
+    // The shortest CA spelling accepted by the receipt syntax.
+    check_receipt_and_signing_minimum(Some("text:md5:AAAAAAAAAAAAAAAAAAAAAA=="));
+}
+
+fn check_receipt_and_signing_minimum(ca: Option<&str>) {
     let raw = nar::regular_file();
     let id = reader_identity(&mut raw.as_slice()).unwrap();
     let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
     let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
     let hash = "0".repeat(32);
     let path = format!("/nix/store/{hash}-fixture");
-    let local = serde_json::json!({&path:{"narSize":id.size,"narHash":id.sri(),"references":[]}});
-    let shortest = format!(
+    let local =
+        serde_json::json!({&path:{"narSize":id.size,"narHash":id.sri(),"references":[], "ca":ca}});
+    let mut shortest = format!(
         "StorePath: {path}\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
         nar_key(&layer),
         id.sri().trim_end_matches('='),
         id.size
     );
+    if let Some(ca) = ca {
+        shortest.push_str(&format!("CA: {ca}\n"));
+    }
     let (inline, _) =
         artifact::encode_manifest(CACHE, NARINFO, layer, shortest.as_bytes()).unwrap();
     let rt = runtime().unwrap();
@@ -1884,7 +1894,7 @@ fn rewrite_only_replaces_exact_fields_in_validated_records() {
     fields(original).unwrap();
     let descriptor = artifact::config_descriptor(NAR, b"nar").unwrap();
     assert_eq!(
-        rewritten_metadata(original, &descriptor, None).unwrap(),
+        rewritten_metadata(original.to_owned(), &descriptor, None).unwrap(),
         original.replace(
             "\nURL: original\n",
             &format!("\nURL: {}\n", nar_key(&descriptor))
