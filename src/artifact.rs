@@ -84,29 +84,37 @@ fn present_data<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<S
     String::deserialize(d).map(Some)
 }
 
-// The magic, parentheses, "type", root kind and their length words contain
-// at least 23 distinct bytes. Without a dictionary, matches can only copy
-// earlier output. Each new byte value must therefore come from a literal.
-const MIN_NAR_SYMBOLS: u64 = 23;
+// Necessary wire checks, never a claim that an encoding exists at the
+// bound. Count mandatory literals without predicting any compressor output.
+//
+// In the NAR prefix through the root kind no three-byte substring containing
+// a nonzero prefix byte occurs earlier (see the grammar test below). Zstd
+// matches copy at least three bytes and we supply no dictionary. Count those
+// nonzero bytes, the first zero and the first ')'. These literals have at
+// least 23 distinct values, no adjacent repeats and multiplicity at most 3.
+const NAR_LITERALS: u64 = 4 + b"nix-archive-1(typeregular".len() as u64 + 2;
+const NAR_SYMBOLS: u64 = 23;
 
-// Raw and RLE need at least a byte per new value. For Huffman literals,
-// count six bits per new value. A code of length n saves at most
-// 6 - n <= 32 * 2^-n bits. By Kraft's inequality the total saving per
-// table (including reuse) is at most 32 bits, covered by the initial
-// three-byte literals header and one-byte sequence count. The first
-// table also needs a description byte (legacy can encode weights in it).
-// A sequence needs a modes byte and a nonempty bitstream. Without one,
-// either another data block costs three bytes or all >= 96 output bytes
-// need literal codes. Legacy frames already pay those two bytes in the
-// five-byte header plus three-byte end block. Raw/RLE alone need at
-// least 23 literal bytes. Count only one frame and one data block.
-pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 6 + 3 + 1 + 2 + (6 * MIN_NAR_SYMBOLS).div_ceil(8);
+// Raw/RLE need a byte per counted literal. For k = 1..=3 occurrences
+// of a Huffman symbol of length n, k*n + 32*2^-n >= 3*(k+1). By Kraft,
+// the shortfall is at most 32 bits per table, covered by its first
+// literals header and sequence count (3+1 bytes). Splitting symbols
+// across tables only increases this bound. Count one frame, one block
+// and one table description byte. Legacy frames with end blocks cost
+// at least as much. No sequence, checksum or compression-ratio estimate.
+pub(crate) const ZSTD_WIRE_FLOOR: u64 = 6 + 3 + 1 + (3 * (NAR_LITERALS + NAR_SYMBOLS)).div_ceil(8);
 
-// A nonempty XZ stream needs a header, footer, one-record index, and
-// a padded block header with LZMA2 properties. The first compressed
-// chunk needs six header bytes, five range-init bytes and an LZMA2 end
-// marker. Stored chunks alone would need the entire NAR (>= 96 bytes).
-const MIN_NATIVE_XZ_NAR_SIZE: u64 = 12 + 12 + 8 + 12 + (6 + 5 + 1);
+// XZ header, footer, one-record index and padded LZMA2 block header.
+const XZ_CONTAINER: u64 = 12 + 12 + 8 + 12;
+// The first compressed chunk needs properties, range initialization,
+// coded data and an end marker. With a fresh dictionary even the first
+// literal takes nine unbiased decisions, forcing a refill before further
+// output. Stored chunks alone must carry the whole NAR.
+const NATIVE_XZ_FLOOR: u64 = (XZ_CONTAINER + 6 + 5 + 1 + 1).next_multiple_of(4);
+// Keep the existing nonempty XZ envelope policy for the auto decoder:
+// a stored chunk header, one byte and an end marker, with block padding.
+// It can also recognize LZMA-Alone, so the native proof does not apply.
+const AUTO_XZ_FLOOR: u64 = (XZ_CONTAINER + 3 + 1 + 1).next_multiple_of(4);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Decoder {
@@ -136,23 +144,24 @@ impl Compression {
             Self::Xz => "application/vnd.nix.nar+xz",
         }
     }
-    // Cheap size admission only. The decoder still owns frame validation.
-    pub(crate) fn possible_nar_size(self, size: u64, decoder: Decoder) -> bool {
+    // Passing this filter authorizes metadata work only. Payload validity
+    // belongs to the consuming decoder and archive reader.
+    pub(crate) fn admits_layer_size(self, size: u64, decoder: Decoder) -> bool {
         match self {
             Self::None => crate::nar::possible_size(size),
-            Self::Zstd => size >= MIN_ZSTD_NAR_SIZE,
-            Self::Xz if matches!(decoder, Decoder::Native) => {
-                size >= MIN_NATIVE_XZ_NAR_SIZE && size.is_multiple_of(4)
+            Self::Zstd => size >= ZSTD_WIRE_FLOOR,
+            Self::Xz => {
+                let floor = match decoder {
+                    Decoder::Native => NATIVE_XZ_FLOOR,
+                    Decoder::Auto => AUTO_XZ_FLOOR,
+                };
+                size >= floor && size.is_multiple_of(4)
             }
-            // Retain the existing XZ size policy. The multi-decoder also
-            // auto-detects LZMA-Alone, so XZ block overhead alone cannot
-            // justify a stricter bound for every accepted stream.
-            Self::Xz => size >= 52 && size.is_multiple_of(4),
         }
     }
     pub(crate) fn check_package_size(self, size: u64, decoder: Decoder) -> Result<()> {
         ensure!(
-            self.possible_nar_size(size, decoder),
+            self.admits_layer_size(size, decoder),
             "invalid cache NAR layer size"
         );
         Ok(())
@@ -368,27 +377,59 @@ mod tests {
     }
 
     #[test]
-    fn zstd_floor_counts_required_symbols_and_framing() {
-        for kind in ["directory", "regular", "symlink"] {
-            let mut symbols = std::collections::BTreeSet::new();
-            for tag in ["nix-archive-1", "(", "type", kind, ")"] {
-                symbols.extend((tag.len() as u64).to_le_bytes());
-                symbols.extend(tag.bytes());
+    fn nar_prefix_requires_distinct_literal_introductions() {
+        for (kind, next) in [
+            ("directory", ")"),
+            ("directory", "entry"),
+            ("regular", "contents"),
+            ("regular", "executable"),
+            ("symlink", "target"),
+        ] {
+            let mut prefix = Vec::new();
+            for tag in ["nix-archive-1", "(", "type", kind] {
+                prefix.extend((tag.len() as u64).to_le_bytes());
+                prefix.extend(tag.bytes());
+                prefix.resize(prefix.len().next_multiple_of(8), 0);
             }
-            assert!(symbols.len() as u64 >= MIN_NAR_SYMBOLS);
-        }
-        for decoder in [Decoder::Native, Decoder::Auto] {
-            assert!(!Compression::Zstd.possible_nar_size(27, decoder));
-            assert!(!Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE - 1, decoder));
-            assert!(Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE, decoder));
+            // Include enough lookahead to cover matches starting at the
+            // last byte of the root kind. No nonzero prefix byte can be
+            // part of a three-byte copy from earlier output.
+            let last = prefix.iter().rposition(|&b| b != 0).unwrap();
+            prefix.push(next.len() as u8);
+            let mut seen = std::collections::BTreeSet::new();
+            for triple in prefix.windows(3).take(last + 1) {
+                assert!(triple == [0; 3] || seen.insert(triple));
+            }
+            let mut literals = prefix[..=last].to_vec();
+            literals.retain(|&b| b != 0);
+            literals.insert(1, 0);
+            literals.push(b')');
+            assert!(literals.windows(2).all(|w| w[0] != w[1]));
+            assert!(literals.len() as u64 >= NAR_LITERALS);
+            literals.sort_unstable();
+            assert!(literals.windows(4).all(|w| w[0] != w[3]));
+            literals.dedup();
+            assert!(literals.len() as u64 >= NAR_SYMBOLS);
         }
     }
 
     #[test]
     fn native_xz_framing_is_not_an_auto_decoder_requirement() {
-        assert!(!Compression::Xz.possible_nar_size(52, Decoder::Native));
-        assert!(Compression::Xz.possible_nar_size(52, Decoder::Auto));
-        assert!(Compression::Xz.possible_nar_size(MIN_NATIVE_XZ_NAR_SIZE, Decoder::Native));
+        // This distinguishes metadata policies only, not decodability.
+        assert!(Compression::Xz.admits_layer_size(AUTO_XZ_FLOOR, Decoder::Auto));
+        assert!(!Compression::Xz.admits_layer_size(AUTO_XZ_FLOOR, Decoder::Native));
+    }
+
+    #[test]
+    fn compressed_size_checks_accept_real_archives() {
+        let raw = crate::nar::regular_file_with_contents("");
+        for codec in [Compression::Zstd, Compression::Xz] {
+            let file = oci_transport::spool(&mut raw.as_slice()).unwrap();
+            let encoded = crate::streaming::encode(file, codec).unwrap();
+            for decoder in [Decoder::Native, Decoder::Auto] {
+                assert!(codec.admits_layer_size(encoded.metadata().unwrap().len(), decoder));
+            }
+        }
     }
 
     #[test]
@@ -407,6 +448,7 @@ mod tests {
             (Compression::Zstd, 10),
             (Compression::Zstd, 11),
             (Compression::Zstd, 27),
+            (Compression::Zstd, 30),
             (Compression::Xz, 11),
             (Compression::Xz, 40),
             (Compression::Xz, 44),
@@ -414,6 +456,7 @@ mod tests {
             (Compression::Xz, 48),
             (Compression::Xz, 52),
             (Compression::Xz, 53),
+            (Compression::Xz, 56),
         ] {
             let media = codec.media_type();
             let layer = config_descriptor(media, &vec![0; size]).unwrap();

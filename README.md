@@ -175,6 +175,21 @@ Published configs up to 32 KiB are also embedded as standard Base64 OCI descript
 
 The OCI narinfo profile requires UTF-8, explicit supported compression, a canonical NAR key matching the descriptor, and unique fields except for `Sig`, including extension fields. The checked directory importer validates `Provenance` whenever present. Native interpretation of vendor fields depends on the SDK and enabled features.
 
+### What a cache hit proves
+
+Each package must contain one complete encoded NAR. A registered path can still have a missing or unusable payload. Both pinned Nix HTTP caches can answer an uncached validity query with a HEAD on the narinfo alone. Strata reads the manifest and narinfo on that lookup and lets Nix parse the record. Neither lookup reads the NAR.
+
+| Operation | What Strata checks |
+| --- | --- |
+| Narinfo lookup | Manifest and config identity, store hash, codec, canonical URL, declared sizes and any encoded hash. For plain layers the descriptor also binds `NarHash` and `NarSize`. Standalone reads require a valid store name and digest data. Nix parses the native name and compressed NAR hash on plugin reads. |
+| NAR key probe or standalone `cache get` | A probe checks blob availability. A read verifies the encoded digest and any known length through EOF and returns the encoded bytes. |
+| Copy receipt or signature update | The matching closure identity or equivalent signing metadata, plus blob availability. A successful check can still be followed by a decoding failure. |
+| Native substitution or checked directory import | The consuming path verifies the bytes and parses one complete archive. Nix owns trust and local store admission. |
+
+The size filter rejects decoded lengths outside the NAR grammar and applies conservative lower bounds to compressed layers. It counts mandatory literals for dictionary-free zstd and checks XZ framing and alignment. Rust's auto decoder also recognizes LZMA-Alone. Strata still requires four-byte alignment and at least the size of a nonempty XZ container on those routes, so some non-XZ inputs may fail before decoding. Passing these checks does not establish that a compressed length can encode the declared NAR. Only consuming the bytes can verify the payload.
+
+### Size limits
+
 Strata accepts up to 16 MiB per manifest, config, narinfo or auxiliary JSON file. This is an implementation limit for metadata. NAR payloads and build logs have no Strata size ceiling. When the encoded size is declared, Strata enforces it during transfer. A missing store-path tag signals a cache miss. A side-file manifest referencing a missing config or payload signals an incomplete artifact.
 
 Temporary disk can hold both encoded and decoded NARs, and native cache writes may have an additional Nix-owned spool. Provision scratch space for complete NARs and concurrent transfers. Checked import shares one normalized snapshot per unchanged input file and codec, spools the original admitted metadata, and rewrites each record at publication. It releases each snapshot after its last use. It budgets actual staging bytes against available space in `TMPDIR`, leaving 10% of initially free space up to 1 GiB in reserve. This budget excludes the native file-cache export and other processes. Filesystem quotas and concurrent writers can still exhaust storage. Streaming avoids payload-sized Strata byte buffers; codec working sets, HTTP/TLS buffers, metadata, native Nix behavior, and concurrency still consume memory. This is not a fixed total-process RSS guarantee.

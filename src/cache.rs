@@ -806,7 +806,14 @@ pub(super) async fn update_signatures(
         .await
         .context("cannot read current signing target")?;
     let layer = &manifest.layers[0];
-    let minimum = narinfo_minimum(layer, Decoder::Native, Some(raw_size))?;
+    let minimum = narinfo_minimum(
+        layer,
+        NarinfoUse::Signing {
+            path: f["StorePath"],
+            hash: f["NarHash"],
+            size: raw_size,
+        },
+    )?;
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
     ensure!(
@@ -910,7 +917,7 @@ async fn put_narinfo_text(
     let fixed = text.len() - url.len();
     // With no FileSize, admit the shortest possible URL first. Finish
     // admission when the proof supplies the actual decimal width.
-    let size = u64::try_from(n.size).unwrap_or(artifact::MIN_ZSTD_NAR_SIZE);
+    let size = u64::try_from(n.size).unwrap_or(artifact::ZSTD_WIRE_FLOOR);
     ensure_metadata_length((fixed + nar_key_len(size)) as u64)?;
     let deferred = (n.size < 0).then_some(fixed);
     let CacheDestination(repository, scope) = repository;
@@ -1250,12 +1257,12 @@ pub(super) async fn read_narinfo(
     pool: Option<&ReadPool>,
 ) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool).await?;
-    let decoder = if pool.is_some() {
-        Decoder::Native
+    let usage = if pool.is_some() {
+        NarinfoUse::Native
     } else {
-        Decoder::Auto
+        NarinfoUse::Standalone
     };
-    let minimum = narinfo_minimum(&m.layers[0], decoder, None)?;
+    let minimum = narinfo_minimum(&m.layers[0], usage)?;
     let bytes = r
         .config_bytes(&m, data, minimum)
         .await
@@ -1321,29 +1328,55 @@ fn check_transport_fields(
     Ok(())
 }
 
-// Bind the wire minimum to the admitted layer before consuming config.
-// FileSize and FileHash are optional. Leave the name and NarHash spelling
-// to their existing owners, including the native parser on pooled reads.
-fn narinfo_minimum(
-    layer: &OciDescriptor,
-    decoder: Decoder,
-    raw_size: Option<u64>,
-) -> Result<usize> {
+// Only count bytes that must be present for this consumer. The native
+// transport hands names and compressed hashes through to Nix unchanged.
+enum NarinfoUse<'a> {
+    Native,
+    Standalone,
+    Receipt {
+        path: &'a str,
+        size: u64,
+    },
+    Signing {
+        path: &'a str,
+        hash: &'a str,
+        size: u64,
+    },
+}
+
+fn narinfo_minimum(layer: &OciDescriptor, usage: NarinfoUse<'_>) -> Result<usize> {
+    const PATH_PREFIX: usize = "/nix/store/-".len() + 32;
+    // The shortest spelling accepted by sha256() is unpadded SRI.
+    const SHA256: usize = "sha256-".len() + (32_usize * 8).div_ceil(6);
+
     ensure!(layer.size > 0, "empty cache NAR layer");
     let encoded = layer.size as u64;
     let codec = Compression::from_media_type(&layer.media_type)?;
+    let decoder = match usage {
+        NarinfoUse::Standalone => Decoder::Auto,
+        _ => Decoder::Native,
+    };
     codec.check_package_size(encoded, decoder)?;
-    let (name, decoded) = match codec {
-        Compression::None => ("none", encoded),
-        Compression::Zstd => ("zstd", raw_size.unwrap_or(96)),
-        Compression::Xz => ("xz", raw_size.unwrap_or(96)),
+    let (name, decoded, bound_hash) = match codec {
+        Compression::None => ("none", encoded, SHA256),
+        Compression::Zstd => ("zstd", 96, 0),
+        Compression::Xz => ("xz", 96, 0),
+    };
+    let (path, hash, size) = match usage {
+        NarinfoUse::Native => (PATH_PREFIX, bound_hash, decoded),
+        NarinfoUse::Standalone => (PATH_PREFIX + 1, bound_hash.max(2), decoded),
+        NarinfoUse::Receipt { path, size } => (path.len(), SHA256, size),
+        // An identical spelling needs no hash parse. A different spelling
+        // must bind the same SHA-256 through equivalent_field.
+        NarinfoUse::Signing { path, hash, size } => (path.len(), hash.len().min(SHA256), size),
     };
     Ok(
-        b"StorePath: /nix/store/-\nURL: \nCompression: \nNarHash: \nNarSize: \n".len()
-            + 32
+        b"StorePath: \nURL: \nCompression: \nNarHash: \nNarSize: \n".len()
+            + path
             + nar_key_len(encoded)
             + name.len()
-            + decoded.ilog10() as usize
+            + hash
+            + size.ilog10() as usize
             + 1,
     )
 }
@@ -1557,7 +1590,13 @@ impl Registry {
         );
         let (manifest, digest, data) = self.manifest_at(&reference, CACHE, &[NARINFO]).await?;
         let layer = &manifest.layers[0];
-        let minimum = narinfo_minimum(layer, Decoder::Native, Some(expected.nar_size))?;
+        let minimum = narinfo_minimum(
+            layer,
+            NarinfoUse::Receipt {
+                path: &path,
+                size: expected.nar_size,
+            },
+        )?;
         let decoded = if layer.media_type == NAR {
             let decoded = sha256(&layer.digest)?;
             ensure!(
@@ -1785,7 +1824,7 @@ fn stage_entries(
         }
         declared
             .rewrite
-            .check(known.unwrap_or(artifact::MIN_ZSTD_NAR_SIZE))?;
+            .check(known.unwrap_or(artifact::ZSTD_WIRE_FLOOR))?;
         let end = offset
             .checked_add(text.len() as u64)
             .context("metadata staging offset overflow")?;
@@ -2793,6 +2832,7 @@ mod tempfile_followup_tests {
             (96, 10, "invalid cache NAR layer size"),
             (96, 11, "invalid cache NAR layer size"),
             (96, 27, "invalid cache NAR layer size"),
+            (96, 30, "invalid cache NAR layer size"),
         ] {
             let text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {raw}\nFileSize: {encoded}\nSig: new:bmV3\n",
@@ -3134,7 +3174,7 @@ mod publication_tests {
         let proof = NarProof {
             encoded: FileIdentity {
                 hash: [0; 32],
-                size: artifact::MIN_ZSTD_NAR_SIZE - 1,
+                size: artifact::ZSTD_WIRE_FLOOR - 1,
             },
             raw: oci_transport::reader_identity(&mut nar::regular_file().as_slice()).unwrap(),
             compression: Compression::Zstd,
@@ -3490,6 +3530,7 @@ mod staging_tests {
             ("zstd", 10),
             ("zstd", 11),
             ("zstd", 27),
+            ("zstd", 30),
             ("xz", 44),
             ("xz", 48),
             ("xz", 53),

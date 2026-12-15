@@ -1451,9 +1451,9 @@ fn compressed_receipts_require_possible_sizes_before_availability() {
             .read_to_end(&mut encoded)
             .unwrap();
         let impossible = if codec == Compression::Zstd {
-            &[5, 10, 11, 27][..]
+            &[5, 10, 11, 27, 30][..]
         } else {
-            &[5, 44, 48, 52, 53][..]
+            &[5, 44, 48, 52, 53, 56][..]
         };
         for len in impossible.iter().copied().chain([encoded.len()]) {
             let layer = artifact::config_descriptor(codec.media_type(), &encoded[..len]).unwrap();
@@ -1633,39 +1633,42 @@ fn narinfo_config_minima_precede_inline_decode_and_external_fetch() {
     let pool = ReadPool::default();
     let rt = runtime().unwrap();
     for (codec, name, encoded, decoded) in [
-        (Compression::Xz, "xz", 56, 96),
+        (Compression::Xz, "xz", 128, 96),
         (Compression::Zstd, "zstd", 96, 96),
         (Compression::Zstd, "zstd", 10000, 96),
         (Compression::None, "none", 112, 112),
     ] {
-        let layer = artifact::config_descriptor(codec.media_type(), &vec![0; encoded]).unwrap();
-        // The transport deliberately leaves name and hash interpretation to Nix.
-        let shortest = format!(
-            "StorePath: /nix/store/{hash}-\nURL: {}\nCompression: {name}\nNarHash: \nNarSize: {decoded}\n",
-            nar_key(&layer)
-        );
-        let (inline, _) =
-            artifact::encode_manifest(CACHE, NARINFO, layer, shortest.as_bytes()).unwrap();
-        if codec != Compression::None {
+        let id = reader_identity(&mut vec![0; encoded].as_slice()).unwrap();
+        let layer = id.descriptor(codec.media_type()).unwrap();
+        let sri = id.sri();
+        for session in [None, Some(&pool)] {
+            // Exercise the transport boundary itself. Nix parses the original
+            // bytes on pooled reads, including the name and compressed hash.
+            let suffix = if session.is_none() { "x" } else { "" };
+            let digest = match codec {
+                Compression::None => sri.trim_end_matches('='),
+                _ if session.is_none() => "AA",
+                _ => "",
+            };
+            let shortest = format!(
+                "StorePath: /nix/store/{hash}-{suffix}\nURL: {}\nCompression: {name}\nNarHash: {digest}\nNarSize: {decoded}\n",
+                nar_key(&layer)
+            );
+            let (inline, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer.clone(), shortest.as_bytes())
+                    .unwrap();
             let (repo, server) = registry_responses(vec![("GET", 200, inline.clone())]);
             let body = rt
-                .block_on(cache_get_read(
-                    &repo,
-                    &Default::default(),
-                    &key,
-                    Some(&pool),
-                ))
+                .block_on(cache_get_read(&repo, &Default::default(), &key, session))
                 .unwrap();
             let CacheContent::Metadata(bytes) = body else {
                 panic!("expected narinfo")
             };
             assert_eq!(bytes, shortest.as_bytes());
             server.join().unwrap();
-        }
 
-        for bytes in short_configs(&inline) {
-            for session in [None, Some(&pool)] {
-                let (repo, server) = registry_responses(vec![("GET", 200, bytes.clone())]);
+            for bytes in short_configs(&inline) {
+                let (repo, server) = registry_responses(vec![("GET", 200, bytes)]);
                 let error = rt
                     .block_on(cache_has_read(&repo, &Default::default(), &key, session))
                     .unwrap_err();
@@ -1673,6 +1676,68 @@ fn narinfo_config_minima_precede_inline_decode_and_external_fetch() {
                 server.join().unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn receipt_and_signing_use_the_known_path_before_config_consumption() {
+    let raw = nar::regular_file();
+    let id = reader_identity(&mut raw.as_slice()).unwrap();
+    let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+    let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+    let hash = "0".repeat(32);
+    let path = format!("/nix/store/{hash}-fixture");
+    let local = serde_json::json!({&path:{"narSize":id.size,"narHash":id.sri(),"references":[]}});
+    let shortest = format!(
+        "StorePath: {path}\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",
+        nar_key(&layer),
+        id.sri().trim_end_matches('='),
+        id.size
+    );
+    let (inline, _) =
+        artifact::encode_manifest(CACHE, NARINFO, layer, shortest.as_bytes()).unwrap();
+    let rt = runtime().unwrap();
+    let proposal = format!("{shortest}Sig: new:bmV3\n");
+    let replies = vec![
+        ("GET", 200, inline.clone()),
+        ("HEAD", 200, encoded.clone()),
+        ("GET", 200, inline.clone()),
+        ("HEAD", 200, encoded),
+        ("HEAD", 200, proposal.as_bytes().to_vec()),
+        ("PUT", 201, vec![]),
+    ];
+    for (valid, transcript) in short_configs(&inline)
+        .into_iter()
+        .map(|bytes| (false, vec![("GET", 200, bytes); 2]))
+        .chain([(true, replies)])
+    {
+        let (repo, server) = registry_responses(transcript);
+        let closure = NativeClosure::parse(
+            &serde_json::to_vec(&local).unwrap(),
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        let receipt = rt.block_on(
+            CacheDestination::parse(&repo)
+                .unwrap()
+                .cache_references(&Default::default(), closure),
+        );
+        let signing = rt.block_on(update_signatures(
+            CacheDestination::parse(&repo).unwrap(),
+            &Default::default(),
+            &hash,
+            proposal.as_bytes().to_vec(),
+            None,
+        ));
+        if valid {
+            assert_eq!(receipt.unwrap(), [format!("{repo}@{}", digest(&inline))]);
+            signing.unwrap();
+        } else {
+            for error in [receipt.unwrap_err(), signing.unwrap_err()] {
+                assert_eq!(error.root_cause().to_string(), "undersized Strata config");
+            }
+        }
+        server.join().unwrap();
     }
 }
 

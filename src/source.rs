@@ -276,7 +276,7 @@ impl ResolvedSource {
         );
         ensure!(layer.size > 0, "empty source layer");
         ensure!(
-            compression.possible_nar_size(layer.size as u64, artifact::Decoder::Auto),
+            compression.admits_layer_size(layer.size as u64, artifact::Decoder::Auto),
             "invalid source NAR layer size"
         );
         // A declaration may disprove a lock. Only Nix can accept the fetched object.
@@ -681,6 +681,7 @@ mod tests {
             (Compression::Zstd, 10),
             (Compression::Zstd, 11),
             (Compression::Zstd, 27),
+            (Compression::Zstd, 30),
             (Compression::Xz, 44),
             (Compression::Xz, 48),
             (Compression::Xz, 53),
