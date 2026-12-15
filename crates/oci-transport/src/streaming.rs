@@ -1,4 +1,4 @@
-use crate::{OciDescriptor, Reference, Transport};
+use crate::{ExpectedDigest, Reference, Transport};
 use anyhow::Result;
 
 impl Transport {
@@ -6,11 +6,12 @@ impl Transport {
     pub(super) async fn pull_once(
         &self,
         reference: &Reference,
-        d: &OciDescriptor,
+        digest: ExpectedDigest<'_>,
+        size: Option<u64>,
         writer: impl tokio::io::AsyncWrite,
     ) -> Result<()> {
         self.client
-            .pull_blob_once(reference, &d.digest, u64::try_from(d.size).ok(), writer)
+            .pull_blob_once_with_digest(reference, digest, size, writer)
             .await?;
         Ok(())
     }
@@ -40,8 +41,13 @@ mod tests {
         for (size, succeeds) in [(0, false), (2, false), (3, true), (4, false), (-1, true)] {
             descriptor.size = size;
             let mut output = Vec::new();
-            let result =
-                runtime.block_on(transport.pull_once(&reference, &descriptor, &mut output));
+            let digest = crate::descriptor_digest(&descriptor, true).unwrap();
+            let result = runtime.block_on(transport.pull_once(
+                &reference,
+                digest,
+                u64::try_from(size).ok(),
+                &mut output,
+            ));
             assert_eq!(result.is_ok(), succeeds);
             if matches!(size, 0 | 2) {
                 assert!(output.is_empty());
@@ -112,6 +118,41 @@ mod tests {
             });
             assert_eq!(reads.load(Ordering::Relaxed), bodies);
         }
+    }
+
+    #[test]
+    fn manifest_reads_use_the_selected_config_and_layer_identities() {
+        use crate::{ManifestDescriptors, OciImageManifest};
+        let manifest = ManifestDescriptors::new(OciImageManifest {
+            config: config_descriptor("application/json", b"{}").unwrap(),
+            layers: vec![
+                config_descriptor("text/plain", b"").unwrap(),
+                config_descriptor("text/plain", b"abc").unwrap(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let service = tower::service_fn(|request: oci_client::transport::Request| {
+            let body = if request.uri().path().ends_with(&digest(b"{}")) {
+                "{}"
+            } else {
+                "abc"
+            };
+            std::future::ready(Ok::<_, Infallible>(http::Response::new(Body::from(body))))
+        });
+        let transport = Transport {
+            client: Client::new_with_transport(Default::default(), service),
+        };
+        let reference = "registry.example/cache:fixture".parse().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let config = manifest.config_blob(2).unwrap();
+                let layer = manifest.layer_blob(1, 3).unwrap();
+                assert_eq!(config.pull(&transport, &reference).await.unwrap(), b"{}");
+                assert_eq!(layer.pull(&transport, &reference).await.unwrap(), b"abc");
+            });
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Generic SHA-256 content identity, OCI descriptors and file spools.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::Engine;
-use oci_client::manifest::OciDescriptor;
+use oci_client::{client::ExpectedDigest, manifest::OciDescriptor};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -13,16 +13,18 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 pub fn validate_descriptor(d: &OciDescriptor, unknown_size: bool) -> Result<()> {
-    let hex = d.digest.strip_prefix("sha256:").unwrap_or("");
+    descriptor_digest(d, unknown_size).map(|_| ())
+}
+
+pub(super) fn descriptor_digest(
+    d: &OciDescriptor,
+    unknown_size: bool,
+) -> Result<ExpectedDigest<'_>> {
     ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            && (d.size >= 0 || (unknown_size && d.size == -1)),
+        d.size >= 0 || (unknown_size && d.size == -1),
         "unsupported OCI blob descriptor"
     );
-    Ok(())
+    ExpectedDigest::sha256(&d.digest).context("unsupported OCI blob descriptor")
 }
 
 /// Validate the received manifest identity before interpreting its artifact payload.

@@ -7,11 +7,12 @@ mod streaming;
 use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
 pub use http_transport::{PoolPolicy, ReadPool, RequestOptions, read_attempt};
+use identity::descriptor_digest;
 pub use identity::{
     FileIdentity, IdentityWriter, config_descriptor, copy_identity, digest, file_identity,
     inspect_identity, reader_identity, spool, validate_descriptor, verify_manifest_digest,
 };
-use oci_client::client::Client;
+use oci_client::client::{Client, ExpectedDigest, Sha256Manifest};
 pub use oci_client::{
     Reference,
     client::ClientConfig,
@@ -30,28 +31,26 @@ pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 /// An image manifest whose config and layer descriptors have known sizes and
 /// canonical SHA-256 digests. Taking the manifest back consumes this guarantee.
 #[derive(Debug)]
-pub struct ManifestDescriptors(OciImageManifest);
+pub struct ManifestDescriptors(Sha256Manifest);
 
 impl ManifestDescriptors {
     pub fn new(manifest: OciImageManifest) -> Result<Self> {
-        validate_descriptor(&manifest.config, false)?;
-        for layer in &manifest.layers {
-            validate_descriptor(layer, false)?;
-        }
-        Ok(Self(manifest))
+        Sha256Manifest::new(manifest)
+            .map(Self)
+            .context("unsupported OCI blob descriptor")
     }
 
     pub fn config_blob(&self, limit: u64) -> Result<BoundedBlob<'_>> {
-        BoundedBlob::from_validated(&self.config, limit)
+        BoundedBlob::from_validated(self.0.config(), limit)
     }
 
     pub fn layer_blob(&self, index: usize, limit: u64) -> Result<BoundedBlob<'_>> {
-        let layer = self.layers.get(index).context("missing OCI layer")?;
+        let layer = self.0.layer(index).context("missing OCI layer")?;
         BoundedBlob::from_validated(layer, limit)
     }
 
     pub fn into_inner(self) -> OciImageManifest {
-        self.0
+        self.0.into_inner()
     }
 }
 
@@ -59,28 +58,32 @@ impl std::ops::Deref for ManifestDescriptors {
     type Target = OciImageManifest;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.0.manifest()
     }
 }
 
-/// A descriptor admitted for an in-memory read. Borrow it so the size and
-/// digest cannot change between admission and transfer (including retries).
-pub struct BoundedBlob<'a>(&'a OciDescriptor);
+/// A descriptor admitted for an in-memory read, including retries.
+pub struct BoundedBlob<'a> {
+    digest: ExpectedDigest<'a>,
+    size: u64,
+}
 
 impl<'a> BoundedBlob<'a> {
     pub fn new(d: &'a OciDescriptor, limit: u64) -> Result<Self> {
-        crate::validate_descriptor(d, false)?;
-        Self::from_validated(d, limit)
+        let digest = descriptor_digest(d, false)?;
+        Self::from_validated((digest, d.size as u64), limit)
     }
 
-    fn from_validated(d: &'a OciDescriptor, limit: u64) -> Result<Self> {
-        ensure!(d.size as u64 <= limit, "blob exceeds memory limit");
-        Ok(Self(d))
+    fn from_validated((digest, size): (ExpectedDigest<'a>, u64), limit: u64) -> Result<Self> {
+        ensure!(size <= limit, "blob exceeds memory limit");
+        Ok(Self { digest, size })
     }
 
     pub async fn pull(&self, transport: &Transport, reference: &Reference) -> Result<Vec<u8>> {
         let mut output = Vec::new();
-        transport.pull_once(reference, self.0, &mut output).await?;
+        transport
+            .pull_once(reference, self.digest, Some(self.size), &mut output)
+            .await?;
         Ok(output)
     }
 }
@@ -187,14 +190,16 @@ impl Transport {
     /// Verify a complete known-size blob without retaining its payload.
     /// Success still requires the pinned client's digest check at transfer EOF.
     pub async fn pull_blob_discard(&self, reference: &Reference, d: &OciDescriptor) -> Result<()> {
-        crate::validate_descriptor(d, false)?;
-        self.pull_once(reference, d, tokio::io::sink()).await
+        let digest = descriptor_digest(d, false)?;
+        self.pull_once(reference, digest, Some(d.size as u64), tokio::io::sink())
+            .await
     }
 
     pub async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
-        crate::validate_descriptor(d, true)?;
+        let digest = descriptor_digest(d, true)?;
         let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
-        self.pull_once(reference, d, &mut output).await?;
+        self.pull_once(reference, digest, u64::try_from(d.size).ok(), &mut output)
+            .await?;
         let mut file = output.into_std().await;
         file.seek(SeekFrom::Start(0))?;
         Ok(file)
@@ -214,13 +219,13 @@ impl Transport {
         Waiting: std::future::Future<Output = ()>,
     {
         // Only a native Nix32 key without FileSize can carry the -1 sentinel.
-        crate::validate_descriptor(d, true)?;
+        let digest = descriptor_digest(d, true)?;
         let size = u64::try_from(d.size).ok();
         let written = self
             .client
-            .pull_blob_with_recovery(
+            .pull_blob_with_recovery_and_digest(
                 reference,
-                &d.digest,
+                digest,
                 size,
                 writer,
                 recovery,
