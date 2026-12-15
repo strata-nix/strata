@@ -813,20 +813,17 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Get { repository, key },
         } => {
-            if strata::bounded_cache_key(&key) {
-                let bytes = runtime()?.block_on(policy.read(strata::cache_get_bytes(
-                    &repository,
-                    &settings,
-                    &key,
-                )))?;
-                std::io::stdout().lock().write_all(&bytes)?;
-            } else {
-                let mut file = runtime()?.block_on(policy.read(strata::cache_get(
-                    &repository,
-                    &settings,
-                    &key,
-                )))?;
-                std::io::copy(&mut file, &mut std::io::stdout().lock())?;
+            let content = runtime()?.block_on(policy.read(strata::cache_read(
+                &repository,
+                &settings,
+                &key,
+            )))?;
+            let mut stdout = std::io::stdout().lock();
+            match content {
+                strata::CacheContent::Metadata(bytes) => stdout.write_all(&bytes)?,
+                strata::CacheContent::File(mut file) => {
+                    std::io::copy(&mut file, &mut stdout)?;
+                }
             }
         }
         Commands::Registry {

@@ -5,6 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 
+const METADATA: &str = "application/json";
+const LOG: &str = "text/plain";
 const ARTIFACT: &str = "application/vnd.strata.cache-file.v1";
 const CONFIG: &str = "application/vnd.strata.cache-file.config.v1+json";
 
@@ -18,13 +20,6 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn media_type(self) -> &'static str {
-        match self {
-            Self::BuildLog => "text/plain",
-            _ => "application/json",
-        }
-    }
-
     pub(crate) fn is_metadata(self) -> bool {
         self != Self::BuildLog
     }
@@ -106,14 +101,20 @@ pub(crate) async fn put(
     encoded: Option<crate::FileIdentity>,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    let identity = match encoded {
-        Some(identity) => identity,
-        None => crate::interrupt::identity(&mut file)?,
+    let descriptor = match encoded {
+        // Of the auxiliary keys, only build logs reach the native spool.
+        Some(identity) => identity.descriptor(LOG)?,
+        None => {
+            let identity = crate::interrupt::identity(&mut file)?;
+            let media_type = if kind.is_metadata() {
+                crate::ensure_metadata_length(identity.size)?;
+                METADATA
+            } else {
+                LOG
+            };
+            identity.descriptor(media_type)?
+        }
     };
-    if kind.is_metadata() {
-        crate::ensure_metadata_length(identity.size)?;
-    }
-    let descriptor = identity.descriptor(kind.media_type())?;
     let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     r.upload_blob(file, &descriptor).await?;
     r.publish_metadata(
@@ -134,9 +135,8 @@ pub(crate) async fn put_bytes(
     bytes: Vec<u8>,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    ensure!(kind.is_metadata(), "build logs require streaming upload");
     // Both native adapters admit these bytes through read_metadata_upload.
-    let descriptor = artifact::config_descriptor(kind.media_type(), &bytes)?;
+    let descriptor = artifact::config_descriptor(METADATA, &bytes)?;
     let r = repository.tagged(tag(key))?.open(settings, pool).await?;
     if !r.available(&descriptor).await? {
         r.transport
@@ -157,12 +157,12 @@ async fn object_manifest(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
-    kind: Kind,
+    media_type: &str,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, oci_transport::OciImageManifest, Option<String>)> {
     let r = Registry::open(&reference(repository, key), settings, pool).await?;
     let (manifest, _, data) = r
-        .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[kind.media_type()])
+        .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[media_type])
         .await?;
     Ok((r, manifest, data))
 }
@@ -195,8 +195,7 @@ pub(crate) async fn get_bytes(
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<Vec<u8>> {
-    ensure!(kind.is_metadata(), "cache file is not bounded metadata");
-    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
+    let (r, manifest, data) = object_manifest(repository, settings, key, METADATA, pool).await?;
     // Reject an oversized layer before fetching even an external side-file config.
     let payload = crate::metadata_blob(&manifest.layers[0])?;
     check_config(&r, &manifest.config, data, key, kind).await?;
@@ -212,9 +211,11 @@ pub(crate) async fn exists_verified(
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
+    let metadata = kind.is_metadata();
+    let media_type = if metadata { METADATA } else { LOG };
+    let (r, manifest, data) = object_manifest(repository, settings, key, media_type, pool).await?;
     let payload = &manifest.layers[0];
-    if kind.is_metadata() {
+    if metadata {
         crate::ensure_metadata_size(payload)?;
     }
     check_config(&r, &manifest.config, data, key, kind).await?;
@@ -225,19 +226,14 @@ pub(crate) async fn exists_verified(
     Ok(())
 }
 
-pub(crate) async fn get(
+pub(crate) async fn get_build_log(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
-    kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<File> {
-    if kind.is_metadata() {
-        let bytes = get_bytes(repository, settings, key, kind, pool).await?;
-        return oci_transport::spool(&mut bytes.as_slice());
-    }
-    let (r, manifest, data) = object_manifest(repository, settings, key, kind, pool).await?;
-    check_config(&r, &manifest.config, data, key, kind).await?;
+    let (r, manifest, data) = object_manifest(repository, settings, key, LOG, pool).await?;
+    check_config(&r, &manifest.config, data, key, Kind::BuildLog).await?;
     r.blob(&manifest.layers[0])
         .await
         .context(ExistingCacheArtifact)
@@ -248,10 +244,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auxiliary_reads_preserve_file_and_metadata_routes() {
+        use std::io::Read;
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let settings = TransportSettings::default();
+        let rt = crate::runtime().unwrap();
+        for (key, kind) in [
+            (format!("{hash}.ls"), Kind::NarListing),
+            (
+                format!("build-trace-v2/{hash}-test.drv/out.doi"),
+                Kind::Realisation,
+            ),
+            (
+                "debuginfo/0123456789abcdef0123456789abcdef01234567.debug".into(),
+                Kind::DebugInfo,
+            ),
+            (format!("log/{hash}-test.narinfo"), Kind::BuildLog),
+            (format!("log/{hash}-test.ls"), Kind::BuildLog),
+        ] {
+            let body = b"native bytes";
+            let media_type = if kind == Kind::BuildLog {
+                LOG
+            } else {
+                METADATA
+            };
+            let layer = artifact::config_descriptor(media_type, body).unwrap();
+            let metadata = serde_json::to_vec(&config(&key, kind)).unwrap();
+            let (manifest, _) =
+                artifact::encode_manifest(ARTIFACT, CONFIG, layer, &metadata).unwrap();
+            let mut responses = vec![("GET", 200, manifest.clone()), ("GET", 200, body.to_vec())];
+            if kind != Kind::BuildLog {
+                responses.extend([("GET", 200, manifest), ("GET", 200, body.to_vec())]);
+            }
+            let (repo, server) = crate::tests::registry_responses(responses);
+            let mut file = rt
+                .block_on(crate::cache_get(&repo, &settings, &key))
+                .unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, body);
+            let read = rt.block_on(crate::cache_get_bytes(&repo, &settings, &key));
+            if kind == Kind::BuildLog {
+                assert_eq!(
+                    read.unwrap_err().to_string(),
+                    "unbounded cache payload requires a file"
+                );
+            } else {
+                assert_eq!(read.unwrap(), body);
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn auxiliary_dispatch_rejects_unknown_keys_and_mismatched_manifests() {
+        let settings = TransportSettings::default();
+        let rt = crate::runtime().unwrap();
+        let repo = "oci+http://127.0.0.1:1/cache";
+        for key in [
+            "bad.ls",
+            "log/bad",
+            "debuginfo/bad.debug",
+            "build-trace-v2/bad/out.doi",
+        ] {
+            assert!(crate::WriteKey::parse(key).is_err());
+            for err in [
+                rt.block_on(crate::cache_has(repo, &settings, key))
+                    .unwrap_err(),
+                rt.block_on(crate::cache_get(repo, &settings, key))
+                    .unwrap_err(),
+                rt.block_on(crate::cache_get_bytes(repo, &settings, key))
+                    .unwrap_err(),
+            ] {
+                assert_eq!(err.to_string(), "unsupported cache key");
+            }
+        }
+        let key = "00000000000000000000000000000000.ls";
+        for actual in [
+            config(key, Kind::DebugInfo),
+            config("11111111111111111111111111111111.ls", Kind::NarListing),
+        ] {
+            let layer = artifact::config_descriptor("application/json", b"{}").unwrap();
+            let metadata = serde_json::to_vec(&actual).unwrap();
+            let (manifest, _) =
+                artifact::encode_manifest(ARTIFACT, CONFIG, layer, &metadata).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
+            let err = rt
+                .block_on(crate::cache_get(&repo, &settings, key))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "native cache-file key or kind mismatch");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn oversized_metadata_layer_fails_before_external_config_lookup() {
         let key = "00000000000000000000000000000000.ls";
         let kind = Kind::NarListing;
-        let mut layer = artifact::config_descriptor(kind.media_type(), b"{}").unwrap();
+        let mut layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
         layer.size = crate::MAX_METADATA_BYTES as i64 + 1;
         let (manifest, _) =
             artifact::encode_manifest(ARTIFACT, CONFIG, layer, &vec![b' '; 65536]).unwrap();
@@ -278,7 +368,7 @@ mod tests {
     fn repeated_existence_checks_require_fresh_payload_availability() {
         let key = "debuginfo/0000000000000000000000000000000000000000.debug";
         let kind = Kind::DebugInfo;
-        let layer = artifact::config_descriptor(kind.media_type(), b"{}").unwrap();
+        let layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
         let config = serde_json::to_vec(&config(key, kind)).unwrap();
         let (manifest, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
         let (repo, server) = crate::tests::registry_responses(vec![

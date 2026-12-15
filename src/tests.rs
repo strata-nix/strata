@@ -787,7 +787,7 @@ fn package_transcoding_preserves_native_identity_and_optional_metadata() {
             )
             .unwrap();
             check_narinfo(&fields(&normalized).unwrap(), h).unwrap();
-            parse_nar_key(fields(&normalized).unwrap()["URL"]).unwrap();
+            assert_oci_nar_key(fields(&normalized).unwrap()["URL"]);
             validate_cache_fields(&normalized, &proof).unwrap();
             let fields = fields(&normalized).unwrap();
             assert_eq!(fields["Compression"], "zstd");
@@ -839,7 +839,7 @@ fn optional_native_fields_preserve_metadata_and_derive_oci_identity() {
         let descriptor = proof.descriptor().unwrap();
         let rewritten = rewritten_metadata(&original, &descriptor, None).unwrap();
         check_narinfo(&fields(&rewritten).unwrap(), h).unwrap();
-        parse_nar_key(fields(&rewritten).unwrap()["URL"]).unwrap();
+        assert_oci_nar_key(fields(&rewritten).unwrap()["URL"]);
         validate_cache_descriptor(&fields(&rewritten).unwrap(), &descriptor).unwrap();
         assert_eq!(
             original
@@ -903,9 +903,35 @@ fn native_metadata() {
         "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
     );
     check_narinfo(&fields(&text).unwrap(), h).unwrap();
-    parse_nar_key(fields(&text).unwrap()["URL"]).unwrap();
+    assert_oci_nar_key(fields(&text).unwrap()["URL"]);
     assert_eq!(store_hash(h).unwrap(), h);
 }
+fn assert_oci_nar_key(key: &str) {
+    assert_eq!(nar_key(&any_nar_descriptor(key).unwrap()), key);
+}
+
+#[test]
+fn nar_dispatch_requires_the_prefix_codec_and_canonical_size() {
+    let name = format!("{}.nar.zst", "0".repeat(52));
+    assert!(WriteKey::parse(&name).is_err());
+    assert!(any_nar_descriptor(&name).is_err());
+    assert!(matches!(
+        WriteKey::parse(&format!("nar/{name}")),
+        Ok(WriteKey::Nar(_))
+    ));
+    assert!(WriteKey::parse(&format!("nar/{}.nar.xz", "0".repeat(52))).is_err());
+    let hash = "0".repeat(64);
+    for key in [
+        format!("{hash}-1.nar"),
+        format!("nar/{hash}-01.nar"),
+        format!("nar/{hash}-+1.nar"),
+        format!("nar/{hash}--0.nar"),
+    ] {
+        assert!(any_nar_descriptor(&key).is_err(), "{key}");
+    }
+    assert_oci_nar_key(&format!("nar/{hash}-1.nar"));
+}
+
 #[test]
 fn native_nix_base32() {
     assert_eq!(
@@ -1024,15 +1050,13 @@ fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
     let pool = ReadPool::default();
     for session in [None, Some(&pool)] {
         let (repo, server) = registry_responses(vec![("GET", 200, manifest.clone())]);
-        let bytes = runtime()
+        let CacheContent::Metadata(bytes) = runtime()
             .unwrap()
-            .block_on(cache_get_bytes_read(
-                &repo,
-                &Default::default(),
-                &key,
-                session,
-            ))
-            .unwrap();
+            .block_on(cache_get_read(&repo, &Default::default(), &key, session))
+            .unwrap()
+        else {
+            panic!("narinfo must stay in memory")
+        };
         assert_eq!(bytes, text.as_bytes());
         server.join().unwrap();
     }

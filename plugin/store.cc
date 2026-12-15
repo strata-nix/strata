@@ -217,8 +217,9 @@ struct OCIStore final : virtual BinaryCacheStore {
 
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override
     {
-        if ((path.starts_with("nar/") || (path.ends_with(".narinfo") && path.find('/') == std::string::npos))
-            && config->compression != CompressionAlgo::zstd)
+        const bool nar = path.starts_with("nar/");
+        const bool narinfo = !nar && path.ends_with(".narinfo") && path.find('/') == std::string::npos;
+        if ((nar || narinfo) && config->compression != CompressionAlgo::zstd)
             throw Error("Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches");
         // Rust validates the native key and binds it to the OCI artifact.
         // BinaryCacheStore owns the optional metadata formats and their writers.
@@ -231,7 +232,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         // backing file. Rust verifies both identities from its actual bytes.
         auto file = dynamic_cast<FdSource *>(&source);
         struct stat st{};
-        bool spool = path.starts_with("nar/") && file && typeid(source) == typeid(FdSource)
+        bool spool = nar && file && typeid(source) == typeid(FdSource)
             && file->isSeekable && file->read == 0 && fstat(file->fd, &st) == 0
             && S_ISREG(st.st_mode) && st.st_nlink == 0 && lseek(file->fd, 0, SEEK_CUR) == 0;
         if (spool && (st.st_size < 0 || static_cast<uint64_t>(st.st_size) != sizeHint))
@@ -249,7 +250,7 @@ struct OCIStore final : virtual BinaryCacheStore {
             throw Error("Strata OCI upload failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
         // writeNarInfo updates the real path after upsertFile returns.
         // A previous hash-only query may have cached a different key.
-        if (path.ends_with(".narinfo") && path.find('/') == std::string::npos)
+        if (narinfo)
             invalidatePathInfoCacheFor(StorePath(path.substr(0, path.size() - 8) + "-" + MissingName));
     }
     void checkEnabled() const

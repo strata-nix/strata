@@ -12,7 +12,16 @@ unsafe fn set_string(p: *mut *mut c_char, s: String) {
         }
     }
 }
-pub(super) fn transfer(mut file: File, mut sink: impl FnMut(&[u8]) -> i32) -> Result<()> {
+pub(super) fn transfer(content: CacheContent, mut sink: impl FnMut(&[u8]) -> i32) -> Result<()> {
+    let mut file = match content {
+        CacheContent::Metadata(bytes) => {
+            for chunk in bytes.chunks(65536) {
+                ensure!(sink(chunk) == 0, "Nix sink rejected bytes");
+            }
+            return Ok(());
+        }
+        CacheContent::File(file) => file,
+    };
     let mut b = [0; 65536];
     loop {
         let n = file.read(&mut b)?;
@@ -188,27 +197,12 @@ pub unsafe extern "C" fn strata_cache_get(
     ffi(error, || {
         let sink = sink.context("null sink")?;
         let key = unsafe { input(key)? };
-        if cache::bounded_cache_key(key) {
-            let bytes = runtime()?.block_on(cache::cache_get_bytes_read(
-                unsafe { input(repository)? },
-                &unsafe { transport_settings(settings)? },
-                key,
-                None,
-            ))?;
-            for chunk in bytes.chunks(65536) {
-                ensure!(
-                    sink(ctx, chunk.as_ptr(), chunk.len()) == 0,
-                    "Nix sink rejected bytes"
-                );
-            }
-            return Ok(());
-        }
-        let file = runtime()?.block_on(cache_get(
+        let content = runtime()?.block_on(cache_read(
             unsafe { input(repository)? },
             &unsafe { transport_settings(settings)? },
             key,
         ))?;
-        transfer(file, |data| sink(ctx, data.as_ptr(), data.len()))
+        transfer(content, |data| sink(ctx, data.as_ptr(), data.len()))
     })
 }
 type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;

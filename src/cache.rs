@@ -230,8 +230,7 @@ pub(super) fn rewritten_metadata(
     Ok(output)
 }
 
-fn native_nar_key(key: &str) -> Result<([u8; 32], Compression)> {
-    let value = key.strip_prefix("nar/").context("invalid native NAR key")?;
+fn native_nar_name(value: &str) -> Result<([u8; 32], Compression)> {
     let (value, compression) = if let Some(v) = value.strip_suffix(".nar.zst") {
         (v, Compression::Zstd)
     } else if let Some(v) = value.strip_suffix(".nar.xz") {
@@ -249,11 +248,12 @@ pub(super) fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
 // Native URLs already supply the binary proof key. OCI URLs need only
 // their canonical text unless a publication proof is requested.
 fn parse_any_nar_key(key: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
-    if key
-        .strip_prefix("nar/")
-        .is_some_and(|s| s.get(..52).is_some() && s.as_bytes().get(52) == Some(&b'.'))
-    {
-        let (hash, compression) = native_nar_key(key)?;
+    parse_nar_name(key.strip_prefix("nar/").context("invalid NAR blob key")?)
+}
+
+fn parse_nar_name(name: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
+    if name.as_bytes().get(52) == Some(&b'.') {
+        let (hash, compression) = native_nar_name(name)?;
         let descriptor = OciDescriptor {
             media_type: compression.media_type().into(),
             digest: FileIdentity::format_digest(&hash),
@@ -262,7 +262,7 @@ fn parse_any_nar_key(key: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
         };
         Ok((descriptor, Some(hash)))
     } else {
-        Ok((parse_nar_key(key)?, None))
+        Ok((parse_oci_nar_name(name)?, None))
     }
 }
 pub(super) fn nar_key(d: &OciDescriptor) -> String {
@@ -272,10 +272,9 @@ pub(super) fn nar_key(d: &OciDescriptor) -> String {
         d.size
     )
 }
-pub(super) fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
-    let (hex, size) = key
-        .strip_prefix("nar/")
-        .and_then(|s| s.strip_suffix(".nar"))
+fn parse_oci_nar_name(name: &str) -> Result<OciDescriptor> {
+    let (hex, size_text) = name
+        .strip_suffix(".nar")
         .and_then(|s| s.split_once('-'))
         .context("invalid NAR blob key")?;
     ensure!(
@@ -285,16 +284,15 @@ pub(super) fn parse_nar_key(key: &str) -> Result<OciDescriptor> {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
         "invalid NAR digest"
     );
-    let size: i64 = size.parse()?;
+    let size: i64 = size_text.parse()?;
     ensure!(size >= 0, "invalid NAR size");
-    let d = OciDescriptor {
+    ensure!(size.to_string() == size_text, "noncanonical NAR key");
+    Ok(OciDescriptor {
         media_type: NAR.into(),
         digest: format!("sha256:{hex}"),
         size,
         ..Default::default()
-    };
-    ensure!(nar_key(&d) == key, "noncanonical NAR key");
-    Ok(d)
+    })
 }
 // Content proofs are separate from availability. A store retains one
 // credential scope and a bounded number of completed or in-flight proofs.
@@ -486,16 +484,16 @@ pub(super) enum WriteKey<'a> {
 
 impl<'a> WriteKey<'a> {
     pub(super) fn parse(key: &'a str) -> Result<Self> {
-        if let Some(kind) = cache_objects::kind(key) {
-            return Ok(Self::Auxiliary(key, kind));
-        }
-        if key.starts_with("nar/") {
-            let (hash, compression) = native_nar_key(key)?;
+        if let Some(name) = key.strip_prefix("nar/") {
+            let (hash, compression) = native_nar_name(name)?;
             ensure!(
                 compression == Compression::Zstd,
                 "package OCI writes require zstd; use native nix copy to transcode the input cache"
             );
             return Ok(Self::Nar(hash));
+        }
+        if let Some(kind) = cache_objects::kind(key) {
+            return Ok(Self::Auxiliary(key, kind));
         }
         let hash = store_hash(
             key.strip_suffix(".narinfo")
@@ -890,8 +888,8 @@ pub(super) async fn cache_has_read(
     key: &str,
     pool: Option<&ReadPool>,
 ) -> Result<bool> {
-    if key.starts_with("nar/") {
-        let d = any_nar_descriptor(key)?;
+    if let Some(name) = key.strip_prefix("nar/") {
+        let (d, _) = parse_nar_name(name)?;
         let r = Registry::open(repository, settings, pool).await?;
         return match r.available(&d).await {
             Err(error) if is_missing(&error) => Ok(false),
@@ -912,14 +910,33 @@ pub(super) async fn cache_has_read(
             Err(error) => Err(error),
         };
     }
-    match cache_get_read(repository, settings, key, pool).await {
-        Ok(_) => Ok(true),
-        Err(error) if is_missing(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    bail!("unsupported cache key")
 }
-pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str) -> Result<File> {
+
+/// Bounded metadata stays in memory. NARs and build logs stay file-backed.
+pub enum CacheContent {
+    Metadata(Vec<u8>),
+    File(File),
+}
+
+pub async fn cache_read(
+    repository: &str,
+    settings: &TransportSettings,
+    key: &str,
+) -> Result<CacheContent> {
     cache_get_read(repository, settings, key, None).await
+}
+
+pub async fn cache_get(repository: &str, settings: &TransportSettings, key: &str) -> Result<File> {
+    match cache_read(repository, settings, key).await? {
+        CacheContent::File(file) => Ok(file),
+        CacheContent::Metadata(bytes) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            Ok(file)
+        }
+    }
 }
 
 pub fn bounded_cache_key(key: &str) -> bool {
@@ -934,20 +951,22 @@ pub async fn cache_get_bytes(
     settings: &TransportSettings,
     key: &str,
 ) -> Result<Vec<u8>> {
-    cache_get_bytes_read(repository, settings, key, None).await
+    let kind = cache_objects::kind(key);
+    ensure!(
+        kind != Some(cache_objects::Kind::BuildLog),
+        "unbounded cache payload requires a file"
+    );
+    metadata_bytes(repository, settings, key, kind, None).await
 }
 
-pub(super) async fn cache_get_bytes_read(
+async fn metadata_bytes(
     repository: &str,
     settings: &TransportSettings,
     key: &str,
+    kind: Option<cache_objects::Kind>,
     pool: Option<&ReadPool>,
 ) -> Result<Vec<u8>> {
-    if let Some(kind) = cache_objects::kind(key) {
-        ensure!(
-            kind.is_metadata(),
-            "unbounded cache payload requires a file"
-        );
+    if let Some(kind) = kind {
         return cache_objects::get_bytes(repository, settings, key, kind, pool).await;
     }
     let hash = key
@@ -963,23 +982,20 @@ pub(super) async fn cache_get_read(
     settings: &TransportSettings,
     key: &str,
     pool: Option<&ReadPool>,
-) -> Result<File> {
-    if let Some(kind) = cache_objects::kind(key) {
-        return cache_objects::get(repository, settings, key, kind, pool).await;
-    }
-    if key.starts_with("nar/") {
-        let d = any_nar_descriptor(key)?;
+) -> Result<CacheContent> {
+    if let Some(name) = key.strip_prefix("nar/") {
+        let (d, _) = parse_nar_name(name)?;
         let r = Registry::open(repository, settings, pool).await?;
-        return r.blob_optional_size(&d).await;
+        return Ok(CacheContent::File(r.blob_optional_size(&d).await?));
     }
-    let hash = key
-        .strip_suffix(".narinfo")
-        .context("unsupported cache key")?;
-    let text = narinfo_text(repository, settings, store_hash(hash)?, pool).await?;
-    let mut config = tempfile::tempfile()?;
-    config.write_all(text.as_bytes())?;
-    config.seek(SeekFrom::Start(0))?;
-    Ok(config)
+    match cache_objects::kind(key) {
+        Some(cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
+            cache_objects::get_build_log(repository, settings, key, pool).await?,
+        )),
+        kind => Ok(CacheContent::Metadata(
+            metadata_bytes(repository, settings, key, kind, pool).await?,
+        )),
+    }
 }
 
 pub(super) async fn narinfo_text(

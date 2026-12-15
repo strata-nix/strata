@@ -317,22 +317,7 @@ fn cache_get(
 ) -> Status {
     call(|| {
         let key = text(key)?;
-        if crate::cache::bounded_cache_key(key) {
-            let bytes = session.run_sync(
-                Some(probe),
-                session.recovery.run(crate::cache::cache_get_bytes_read(
-                    text(repository)?,
-                    &settings.owned(session)?,
-                    key,
-                    Some(&session.pool),
-                )),
-            )?;
-            for chunk in bytes.chunks(65536) {
-                ensure!(sink.as_mut().write(chunk) == 0, "Nix sink rejected bytes");
-            }
-            return Ok(());
-        }
-        let file = session.run_sync(
+        let content = session.run_sync(
             Some(probe),
             session.recovery.run(cache_get_read(
                 text(repository)?,
@@ -341,7 +326,7 @@ fn cache_get(
                 Some(&session.pool),
             )),
         )?;
-        native::transfer(file, |data| sink.as_mut().write(data))
+        native::transfer(content, |data| sink.as_mut().write(data))
     })
 }
 
