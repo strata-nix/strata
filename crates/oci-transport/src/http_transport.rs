@@ -75,6 +75,9 @@ fn paced_response(
 ) -> http::Response<Body> {
     use tokio::time::{Duration, Instant, sleep_until};
 
+    if let Ok(uri) = http::Uri::try_from(response.url().as_str()) {
+        response.extensions_mut().insert(EffectiveUrl(uri));
+    }
     if kib == 0 {
         return http::Response::from(response).map(Body::wrap);
     }
@@ -191,12 +194,7 @@ fn with_http(
                     .get(http::header::RETRY_AFTER)
                     .map(|v| v.to_str().unwrap_or_default().to_owned());
             });
-            let effective_url = response.url().clone();
-            let mut response = paced_response(response, options.download_kib, timeout);
-            if let Ok(uri) = http::Uri::try_from(effective_url.as_str()) {
-                response.extensions_mut().insert(EffectiveUrl(uri));
-            }
-            Ok::<_, BoxError>(response)
+            Ok::<_, BoxError>(paced_response(response, options.download_kib, timeout))
         }
     });
     Client::new_with_transport(config, service)
@@ -337,6 +335,23 @@ pub(crate) fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn effective_url_survives_both_response_modes() {
+        use reqwest::ResponseBuilderExt;
+
+        let url = "https://cdn.example:8443/blob%2Fpart?version=2";
+        for kib in [0, 128] {
+            let response = http::Response::builder()
+                .url(url.parse().unwrap())
+                .status(206)
+                .body("part")
+                .unwrap();
+            let response = paced_response(response.into(), kib, None);
+            assert_eq!(response.status(), 206);
+            assert_eq!(response.extensions().get::<EffectiveUrl>().unwrap().0, url);
+        }
+    }
 
     #[test]
     fn credential_origin_includes_scheme_and_port() {

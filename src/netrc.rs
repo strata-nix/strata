@@ -540,6 +540,16 @@ impl RegistryHost {
     }
 }
 
+/// A login name checked before acquiring a password.
+pub struct LoginUsername<'a>(&'a str);
+
+impl<'a> LoginUsername<'a> {
+    pub fn parse(username: &'a str) -> Result<Self> {
+        NetrcEdit::validate_username(username)?;
+        Ok(Self(username))
+    }
+}
+
 impl NetrcEdit<'_> {
     /// Check that a login name can be stored and used for HTTP Basic authentication.
     pub fn validate_username(username: &str) -> Result<()> {
@@ -548,7 +558,12 @@ impl NetrcEdit<'_> {
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<()> {
-        Self::validate_username(username)?;
+        self.login_as(LoginUsername::parse(username)?, password)
+    }
+
+    /// Save credentials for a username checked before prompting for the password.
+    pub fn login_as(&self, username: LoginUsername<'_>, password: &str) -> Result<()> {
+        let username = username.0;
         ensure!(
             !password.is_empty() && !password.contains('\0'),
             "registry password must be nonempty and contain no NUL bytes"
@@ -703,8 +718,13 @@ mod tests {
         for name in ["", "user:name", "user\0name"] {
             assert!(edit.login(name, "password").is_err());
         }
+        for password in ["", "a\0b"] {
+            let name = LoginUsername::parse("user name").unwrap();
+            assert!(edit.login_as(name, password).is_err());
+        }
         assert!(!file.exists());
-        edit.login("user name", "a:b:c").unwrap();
+        edit.login_as(LoginUsername::parse("user name").unwrap(), "a:b:c")
+            .unwrap();
         assert_eq!(
             registry_auth("registry.example", file.to_str().unwrap()).unwrap(),
             RegistryAuth::Basic("user name".into(), "a:b:c".into())

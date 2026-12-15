@@ -424,6 +424,35 @@ mod tests {
     }
 
     #[test]
+    fn source_resolution_binds_the_manifest_bytes_to_the_requested_pin() {
+        use oci_client::errors::{DigestError, OciDistributionError};
+
+        let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
+        let (bytes, _) =
+            artifact::encode_manifest(SOURCE, SOURCE_CONFIG, layer, br#"{"version":1}"#).unwrap();
+        let actual = digest(&bytes);
+        let rt = runtime().unwrap();
+        let resolve = |pin: &str| {
+            let (repo, server) =
+                crate::tests::registry_responses(vec![("GET", 200, bytes.clone())]);
+            let reference = format!("{repo}@{pin}");
+            let request = SourceRequest::parse(&reference, None).unwrap();
+            let result = rt.block_on(request.resolve(&Default::default()));
+            server.join().unwrap();
+            result.map(|(_, id)| id)
+        };
+        assert_eq!(resolve(&actual).unwrap(), actual);
+        let other = digest(b"another manifest");
+        let error = resolve(&other).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<OciDistributionError>(),
+            Some(OciDistributionError::DigestError(DigestError::VerificationError {
+                expected, actual: received
+            })) if expected == &other && received == &actual
+        ));
+    }
+
+    #[test]
     fn source_pins_require_lowercase_sha256_hex() {
         for tag in ["", ":fixture"] {
             let reference = format!(

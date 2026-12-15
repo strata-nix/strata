@@ -87,7 +87,13 @@ struct OCIInputScheme final : InputScheme {
         auto hash = input.getNarHash();
         if (!pinned(reference) || !hash)
             return std::nullopt;
-        auto fingerprint = "source-v4:" + reference + ":" + hash->to_string(HashFormat::SRI, true);
+        return sourceFingerprint(input, reference, hash->to_string(HashFormat::SRI, true));
+    }
+
+    static std::string sourceFingerprint(
+        const Input & input, const std::string & reference, const std::string & narHash)
+    {
+        auto fingerprint = "source-v4:" + reference + ":" + narHash;
         // The native flake fingerprint also includes dir, revCount and
         // lastModified; revision identity belongs to this fetcher.
         if (auto rev = input.getRev())
@@ -115,8 +121,13 @@ struct OCIInputScheme final : InputScheme {
             input.attrs["narHash"] = narHash;
             if (expected && *expected != hash)
                 Input::checkLocks(original, input);
-            input.cachedFingerprint.reset();
-            accessor->fingerprint = input.getFingerprint(store);
+            // Both hosts cache the accessor's fingerprint on the returned input.
+            // Only upstream prefixes scheme fingerprints in Input::getFingerprint.
+            auto fingerprint = sourceFingerprint(input, reference, narHash);
+#ifndef STRATA_DETERMINATE
+            fingerprint.insert(0, "oci:");
+#endif
+            accessor->fingerprint = std::move(fingerprint);
             auto key = makeSourcePathToHashCacheKey(
                 *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root);
             auto cache = settings.getCache();

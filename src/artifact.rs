@@ -144,20 +144,14 @@ impl Compression {
         }
     }
 }
-// pull_manifest_raw verifies the response header and the reference against
-// these exact bytes, or computes SHA-256 when neither claim is present.
+// pull_bound_manifest has already verified the reference and response claims
+// against these exact bytes, or computed SHA-256 when neither was present.
 pub(crate) fn decode_verified_manifest(
     bytes: &[u8],
-    actual: String,
-    pin: Option<&str>,
     kind: &str,
     configs: &[&str],
     layers: &[&str],
-) -> Result<(ManifestDescriptors, String, Option<String>)> {
-    ensure!(
-        actual.starts_with("sha256:") && pin.is_none_or(|p| p == actual),
-        "expected matching SHA-256 manifest digest"
-    );
+) -> Result<(ManifestDescriptors, Option<String>)> {
     let wire: WireManifest = serde_json::from_slice(bytes)?;
     let m = OciImageManifest {
         schema_version: wire.schema_version,
@@ -187,7 +181,7 @@ pub(crate) fn decode_verified_manifest(
         ensure!(layer.size > 0, "empty cache NAR layer");
         Compression::from_media_type(&layer.media_type)?.check_package_size(layer.size as u64)?;
     }
-    Ok((m, actual, wire.config.data))
+    Ok((m, wire.config.data))
 }
 
 pub(crate) fn encode_manifest(
@@ -274,7 +268,8 @@ mod tests {
         layers: &[&str],
     ) -> Result<(ManifestDescriptors, String, Option<String>)> {
         let id = oci_transport::verify_manifest_digest(bytes, claimed, pin)?;
-        decode_verified_manifest(bytes, id, pin, kind, configs, layers)
+        let (manifest, data) = decode_verified_manifest(bytes, kind, configs, layers)?;
+        Ok((manifest, id, data))
     }
 
     fn check_embedded_roundtrip(
@@ -318,9 +313,7 @@ mod tests {
     fn signing_serialization_keeps_the_subject_and_annotations() {
         let layer = config_descriptor(NAR, &crate::nar::regular_file()).unwrap();
         let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"prior").unwrap();
-        let (m, _, _) =
-            decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
-                .unwrap();
+        let (m, _) = decode_verified_manifest(&bytes, CACHE, &[NARINFO], &[NAR]).unwrap();
         let mut m = m.into_inner();
         let annotations =
             std::collections::BTreeMap::from([("fixture".into(), "preserved".into())]);
@@ -334,9 +327,7 @@ mod tests {
         let expected = legacy_embedded(&m, b"signed");
         let (bytes, _) = serialize_manifest(m, b"signed").unwrap();
         assert_eq!(bytes, expected);
-        let (m, _, data) =
-            decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
-                .unwrap();
+        let (m, data) = decode_verified_manifest(&bytes, CACHE, &[NARINFO], &[NAR]).unwrap();
         assert_eq!(m.subject.as_ref().unwrap().digest, digest(b"subject"));
         assert_eq!(m.annotations, Some(annotations.clone()));
         assert_eq!(m.config.annotations, Some(annotations));
@@ -488,13 +479,13 @@ mod tests {
     }
 
     #[test]
-    fn verified_manifest_still_requires_the_pin_and_unique_descriptor_fields() {
+    fn independent_manifest_pins_and_unique_descriptor_fields_are_required() {
         let layer = config_descriptor(NAR, &crate::nar::regular_file()).unwrap();
         let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"config").unwrap();
         assert!(
-            decode_verified_manifest(
+            decode_manifest(
                 &bytes,
-                digest(&bytes),
+                &digest(&bytes),
                 Some(&digest(b"other")),
                 CACHE,
                 &[NARINFO],
@@ -506,10 +497,7 @@ mod tests {
         for duplicate in [r#""data":"","#, r#""size":0,"#, r#""digest":"other","#] {
             let invalid = json.replacen(r#""config":{"#, &format!(r#""config":{{{duplicate}"#), 1);
             let bytes = invalid.as_bytes();
-            assert!(
-                decode_verified_manifest(bytes, digest(bytes), None, CACHE, &[NARINFO], &[NAR])
-                    .is_err()
-            );
+            assert!(decode_verified_manifest(bytes, CACHE, &[NARINFO], &[NAR]).is_err());
         }
     }
 

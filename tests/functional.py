@@ -174,7 +174,7 @@ for command in [(), ("unknown-command",), ("publish-source",), ("source", "publi
     result = subprocess.run([cli, *command], env=help_env, text=True, capture_output=True)
     assert result.returncode == 2
     assert "Usage:" in result.stderr
-for options in [("--password-stdin",), ("--username", "client")]:
+for options in [("--password-stdin",), ("--username", "client"), ("--username", "client:name", "--password-stdin")]:
     result = subprocess.run([cli, "registry", "login", "oci+http://127.0.0.1:15000", "--netrc-file", str(client_netrc), *options], env=help_env, input="", text=True, capture_output=True)
     assert result.returncode == 1
     assert result.stderr
@@ -491,6 +491,10 @@ else:
         assert metadata["locked"]["narHash"] == source_hash
         receipts.append({"native_snapshot_publish": {"snapshot": str(snapshot_path), "reference": source_ref, "narHash": source_hash, "locks_preserved": True}})
         assert "@sha256:" in metadata["locked"]["url"]
+        # The accessor from tag resolution and the locked native input must
+        # agree on the scheme prefix and the canonical NAR hash.
+        replay = json.loads(run("nix", "flake", "metadata", "--json", metadata["url"]))
+        assert metadata["fingerprint"] and replay["fingerprint"] == metadata["fingerprint"]
         assert run("nix", "eval", "--raw", source_uri + "#value") == "nested:nested"
         output = run("nix", "build", "--no-link", "--print-out-paths", source_uri)
         assert Path(output).read_text().splitlines()[0] == "OCI_SOURCE_OK:FOD_OK"

@@ -30,7 +30,7 @@ mod nar;
 mod narinfo_syntax;
 mod netrc;
 pub use netrc::{
-    NetrcEdit, RegistryHost, login as registry_login, logout as registry_logout,
+    LoginUsername, NetrcEdit, RegistryHost, login as registry_login, logout as registry_logout,
     status as registry_status,
 };
 use oci_client::{Reference, manifest::OciDescriptor, secrets::RegistryAuth};
@@ -403,16 +403,11 @@ impl Registry {
         configs: &[&str],
         layers: &[&str],
     ) -> Result<(ManifestDescriptors, String, Option<String>)> {
-        let (bytes, claimed) =
+        let (bytes, verified) =
             recovery::read(|| self.transport.pull_bound_manifest(reference, &[MANIFEST])).await?;
-        artifact::decode_verified_manifest(
-            bytes.as_ref(),
-            claimed,
-            reference.digest(),
-            kind,
-            configs,
-            layers,
-        )
+        let (manifest, data) =
+            artifact::decode_verified_manifest(bytes.as_ref(), kind, configs, layers)?;
+        Ok((manifest, verified, data))
     }
     async fn config_bytes(
         &self,
