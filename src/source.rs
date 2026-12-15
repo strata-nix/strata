@@ -128,8 +128,10 @@ impl Registry {
         let config = serde_json::to_vec(
             &serde_json::json!({"version":2,"narHash":source.nar_hash,"narSize":source.proof.raw.size}),
         )?;
-        self.publish_metadata(SOURCE, SOURCE_CONFIG_V2, config, descriptor)
-            .await
+        let digest = self
+            .publish_metadata(SOURCE, SOURCE_CONFIG_V2, config, descriptor)
+            .await?;
+        Ok(self.immutable_uri(&digest))
     }
 }
 
@@ -227,7 +229,7 @@ pub(super) enum SourceRead<'a> {
 
 pub(super) struct ResolvedSource {
     registry: Registry,
-    manifest: OciImageManifest,
+    manifest: ManifestDescriptors,
     data: Option<String>,
 }
 
@@ -269,8 +271,7 @@ impl ResolvedSource {
                 bail!(URI_MISMATCH);
             }
         }
-        let config: serde_json::Value =
-            serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
+        let config: serde_json::Value = serde_json::from_slice(&r.config_bytes(&m, data).await?)?;
         let identity = if legacy {
             ensure!(
                 config == serde_json::json!({"version":1}),
@@ -434,6 +435,26 @@ mod tests {
             SourceRequest::parse(&reference, None).unwrap();
             let mixed = reference.replacen("a1", "A1", 1);
             assert!(SourceRequest::parse(&mixed, None).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_source_config_is_rejected_only_when_consumed() {
+        let rt = runtime().unwrap();
+        for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
+            let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
+            let (inline, _) = artifact::encode_manifest(SOURCE, kind, layer, b"").unwrap();
+            let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
+            let bytes = serde_json::to_vec(&external).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, bytes)]);
+            let reference = format!("{repo}:fixture");
+            let request = SourceRequest::parse(&reference, None).unwrap();
+            let (resolved, _) = rt.block_on(request.resolve(&Default::default())).unwrap();
+            server.join().unwrap();
+            let error = rt
+                .block_on(resolved.fetch(SourceRead::Standalone(None)))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "empty Strata config");
         }
     }
 

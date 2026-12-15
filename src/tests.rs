@@ -800,7 +800,7 @@ fn registry_source_codec_roundtrips_and_legacy_raw() {
     let descriptor = expected.descriptor(Compression::None.media_type()).unwrap();
     rt.block_on(registry.upload_blob(File::open(path).unwrap(), &descriptor))
         .unwrap();
-    let reference = rt
+    let digest = rt
         .block_on(registry.publish_metadata(
             SOURCE,
             SOURCE_CONFIG,
@@ -808,6 +808,7 @@ fn registry_source_codec_roundtrips_and_legacy_raw() {
             descriptor,
         ))
         .unwrap();
+    let reference = registry.immutable_uri(&digest);
     check_hash(&reference);
     let (mut received, _) = rt.block_on(source_get(&reference, &netrc)).unwrap();
     assert_eq!(file_identity(&mut received).unwrap(), expected);
@@ -1273,6 +1274,32 @@ fn check_plain_receipts(external: bool) {
 }
 
 #[test]
+fn source_publication_returns_the_immutable_manifest_uri() {
+    let raw = nar::regular_file();
+    let source =
+        PreparedSource::new(spool(&mut raw.as_slice()).unwrap(), Compression::None).unwrap();
+    let config = serde_json::to_vec(&serde_json::json!({
+        "version": 2, "narHash": source.nar_hash(), "narSize": raw.len()
+    }))
+    .unwrap();
+    let layer = artifact::config_descriptor(NAR, &raw).unwrap();
+    let (manifest, _) =
+        artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer, &config).unwrap();
+    let (repo, server) = registry_responses(vec![
+        ("HEAD", 200, raw),
+        ("HEAD", 200, config),
+        ("PUT", 201, vec![]),
+    ]);
+    let r = Registry::new(&format!("{repo}:latest"), &Default::default()).unwrap();
+    let uri = runtime()
+        .unwrap()
+        .block_on(r.publish_source(source))
+        .unwrap();
+    assert_eq!(uri, format!("{repo}@{}", digest(&manifest)));
+    server.join().unwrap();
+}
+
+#[test]
 fn metadata_config_limit_applies_before_decode_or_fetch() {
     let body = vec![b'x'; MAX_METADATA_BYTES as usize];
     let mut descriptor = artifact::config_descriptor(NARINFO, &body).unwrap();
@@ -1280,15 +1307,19 @@ fn metadata_config_limit_applies_before_decode_or_fetch() {
     let registry = Registry::new(&repo, &Default::default()).unwrap();
     runtime().unwrap().block_on(async {
         descriptor.size += 1;
+        let manifest = ManifestDescriptors::new(OciImageManifest {
+            config: descriptor,
+            ..Default::default()
+        })
+        .unwrap();
         for data in [None, Some(String::new())] {
-            let error = registry.config_bytes(&descriptor, data).await.unwrap_err();
+            let error = registry.config_bytes(&manifest, data).await.unwrap_err();
             assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
         }
-        descriptor.size -= 1;
-        assert_eq!(
-            registry.config_bytes(&descriptor, None).await.unwrap(),
-            body
-        );
+        let mut m = manifest.into_inner();
+        m.config.size -= 1;
+        let manifest = ManifestDescriptors::new(m).unwrap();
+        assert_eq!(registry.config_bytes(&manifest, None).await.unwrap(), body);
     });
     server.join().unwrap();
 }

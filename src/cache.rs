@@ -764,7 +764,7 @@ pub(super) async fn update_signatures(
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, mut manifest, data) =
+    let (r, manifest, data) =
         narinfo_manifest(repository.0.tagged(hash.into()), settings, pool)
             .await
             .context("cannot read current signing target")?;
@@ -783,7 +783,7 @@ pub(super) async fn update_signatures(
         manifest.config.urls.is_none(),
         "signing cannot update external config URLs"
     );
-    let previous = String::from_utf8(r.config_bytes(&manifest.config, data).await?)?;
+    let previous = String::from_utf8(r.config_bytes(&manifest, data).await?)?;
     let (old, existing) = signing_fields(&previous)?;
     let compression = check_narinfo(&old, hash)?;
     check_narinfo_layer(&old, compression, layer, None)?;
@@ -796,6 +796,7 @@ pub(super) async fn update_signatures(
         "native NAR blob must be uploaded before narinfo"
     );
     // Keep the verified subject, annotations, and layer descriptors.
+    let mut manifest = manifest.into_inner();
     manifest.config.digest = digest(&rewritten);
     manifest.config.size = rewritten.len().try_into()?;
     let (bytes, config) = artifact::serialize_manifest(manifest, &rewritten)?;
@@ -1177,13 +1178,13 @@ pub(super) async fn read_narinfo(
 
 async fn checked_narinfo(
     r: &Registry,
-    m: &OciImageManifest,
+    m: &ManifestDescriptors,
     data: Option<String>,
     hash: &str,
     native: bool,
 ) -> Result<String> {
     let bytes = r
-        .config_bytes(&m.config, data)
+        .config_bytes(m, data)
         .await
         .context(ExistingCacheArtifact)?;
     let text = String::from_utf8(bytes)?;
@@ -1235,7 +1236,7 @@ async fn narinfo_manifest(
     target: RegistryEndpoint,
     settings: &TransportSettings,
     pool: Option<&ReadPool>,
-) -> Result<(Registry, OciImageManifest, Option<String>)> {
+) -> Result<(Registry, ManifestDescriptors, Option<String>)> {
     let r = target.open(settings, pool).await?;
     let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
     Ok((r, m, data))
@@ -1277,11 +1278,6 @@ fn check_layer(
 
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-pub(super) fn metadata_blob(d: &OciDescriptor) -> Result<oci_transport::BoundedBlob<'_>> {
-    // Typed manifest decoding has already validated the descriptor.
-    oci_transport::BoundedBlob::new(d, MAX_METADATA_BYTES)
-        .context("Strata metadata exceeds 16 MiB limit")
-}
 pub(super) fn ensure_metadata_size(descriptor: &OciDescriptor) -> Result<()> {
     // Typed manifest decoding has already validated the descriptor.
     ensure_metadata_length(descriptor.size as u64)
@@ -1442,7 +1438,7 @@ impl Registry {
         } else {
             None
         };
-        let text = String::from_utf8(self.config_bytes(&manifest.config, data).await?)?;
+        let text = String::from_utf8(self.config_bytes(&manifest, data).await?)?;
         let f = narinfo_syntax::receipt_fields(&text)?;
         expected.check(&path, &f)?;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
@@ -1451,12 +1447,7 @@ impl Registry {
             self.available(layer).await?,
             "published NAR unavailable for {path}"
         );
-        Ok(format!(
-            "{}://{}/{}@{digest}",
-            self.protocol,
-            self.reference.registry(),
-            self.reference.repository()
-        ))
+        Ok(self.immutable_uri(&digest))
     }
 }
 
@@ -2006,10 +1997,10 @@ async fn publish_directory(
                 .push_positioned_blob_file(&r.reference, file, descriptor)
                 .await?;
         }
-        published.push(
-            r.publish_admitted_metadata(CACHE, NARINFO, text, descriptor.clone())
-                .await?,
-        );
+        let digest = r
+            .publish_admitted_metadata(CACHE, NARINFO, text, descriptor.clone())
+            .await?;
+        published.push(r.immutable_uri(&digest));
     }
     Ok(published)
 }

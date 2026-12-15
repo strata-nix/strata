@@ -11,6 +11,7 @@ use std::{
 const METADATA: &str = "application/json";
 const LOG: &str = "text/plain";
 const ARTIFACT: &str = "application/vnd.strata.cache-file.v1";
+const CONFIG_VERSION: u32 = 1;
 const CONFIG: &str = "application/vnd.strata.cache-file.config.v1+json";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -28,7 +29,7 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u32,
@@ -80,7 +81,7 @@ pub(crate) fn kind(key: &str) -> Option<Kind> {
 
 fn config(key: &str, kind: Kind) -> Config {
     Config {
-        version: 1,
+        version: CONFIG_VERSION,
         key: key.into(),
         kind,
     }
@@ -164,7 +165,7 @@ async fn object_manifest(
     key: &str,
     media_type: &str,
     pool: Option<&ReadPool>,
-) -> Result<(Registry, oci_transport::OciImageManifest, Option<String>)> {
+) -> Result<(Registry, oci_transport::ManifestDescriptors, Option<String>)> {
     let r = repository.tagged(tag(key)).open(settings, pool).await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[media_type])
@@ -174,7 +175,7 @@ async fn object_manifest(
 
 async fn check_config(
     r: &Registry,
-    descriptor: &oci_transport::OciDescriptor,
+    manifest: &oci_transport::ManifestDescriptors,
     data: Option<String>,
     key: &str,
     kind: Kind,
@@ -182,12 +183,12 @@ async fn check_config(
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
     let metadata = r
-        .config_bytes(descriptor, data)
+        .config_bytes(manifest, data)
         .await
         .context(ExistingCacheArtifact)?;
     let actual: Config = serde_json::from_slice(&metadata)?;
     ensure!(
-        actual == config(key, kind),
+        actual.version == CONFIG_VERSION && actual.kind == kind && actual.key == key,
         "native cache-file key or kind mismatch"
     );
     Ok(())
@@ -202,8 +203,10 @@ pub(crate) async fn get_bytes(
 ) -> Result<Vec<u8>> {
     let (r, manifest, data) = object_manifest(repository, settings, key, METADATA, pool).await?;
     // Reject an oversized layer before fetching even an external side-file config.
-    let payload = crate::metadata_blob(&manifest.layers[0])?;
-    check_config(&r, &manifest.config, data, key, kind).await?;
+    let payload = manifest
+        .layer_blob(0, crate::MAX_METADATA_BYTES)
+        .context("Strata metadata exceeds 16 MiB limit")?;
+    check_config(&r, &manifest, data, key, kind).await?;
     crate::recovery::read(|| payload.pull(&r.transport, &r.reference))
         .await
         .context(ExistingCacheArtifact)
@@ -223,7 +226,7 @@ pub(crate) async fn exists_verified(
     if metadata {
         crate::ensure_metadata_size(payload)?;
     }
-    check_config(&r, &manifest.config, data, key, kind).await?;
+    check_config(&r, &manifest, data, key, kind).await?;
     // Existence is a fresh availability observation. A consuming read
     // separately authenticates the complete payload.
     let present = r.available(payload).await.context(ExistingCacheArtifact)?;
@@ -238,7 +241,7 @@ pub(crate) async fn get_build_log(
     pool: Option<&ReadPool>,
 ) -> Result<File> {
     let (r, manifest, data) = object_manifest(repository, settings, key, LOG, pool).await?;
-    check_config(&r, &manifest.config, data, key, Kind::BuildLog).await?;
+    check_config(&r, &manifest, data, key, Kind::BuildLog).await?;
     r.blob(&manifest.layers[0])
         .await
         .context(ExistingCacheArtifact)
@@ -267,7 +270,11 @@ mod tests {
             (format!("log/{hash}-test.narinfo"), Kind::BuildLog),
             (format!("log/{hash}-test.ls"), Kind::BuildLog),
         ] {
-            let body = b"native bytes";
+            let body = if key.starts_with("log/") && key.ends_with(".ls") {
+                b"".as_slice()
+            } else {
+                b"native bytes".as_slice()
+            };
             let media_type = if kind == Kind::BuildLog {
                 LOG
             } else {
@@ -326,6 +333,10 @@ mod tests {
         }
         let key = "00000000000000000000000000000000.ls";
         for actual in [
+            Config {
+                version: 2,
+                ..config(key, Kind::NarListing)
+            },
             config(key, Kind::DebugInfo),
             config("11111111111111111111111111111111.ls", Kind::NarListing),
         ] {
@@ -340,6 +351,31 @@ mod tests {
             assert_eq!(err.to_string(), "native cache-file key or kind mismatch");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn empty_external_config_is_an_incomplete_artifact_on_read_and_probe() {
+        let key = "00000000000000000000000000000000.ls";
+        let layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
+        let (inline, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, b"").unwrap();
+        let manifest: oci_transport::OciImageManifest = serde_json::from_slice(&inline).unwrap();
+        let external = serde_json::to_vec(&manifest).unwrap();
+        let settings = TransportSettings::default();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, external.clone()),
+            ("GET", 200, external),
+        ]);
+        crate::runtime().unwrap().block_on(async {
+            let read = crate::cache_get_bytes(&repo, &settings, key)
+                .await
+                .unwrap_err();
+            let exists = crate::cache_has(&repo, &settings, key).await.unwrap_err();
+            for error in [read, exists] {
+                assert!(error.is::<ExistingCacheArtifact>());
+                assert_eq!(error.root_cause().to_string(), "empty Strata config");
+            }
+        });
+        server.join().unwrap();
     }
 
     #[test]

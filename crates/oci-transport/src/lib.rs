@@ -4,7 +4,7 @@
 mod http_transport;
 mod identity;
 mod streaming;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
 pub use http_transport::{PoolPolicy, ReadPool, RequestOptions, read_attempt};
 pub use identity::{
@@ -27,6 +27,42 @@ use tokio_util::io::ReaderStream;
 
 pub const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+/// An image manifest whose config and layer descriptors have known sizes and
+/// canonical SHA-256 digests. Taking the manifest back consumes this guarantee.
+#[derive(Debug)]
+pub struct ManifestDescriptors(OciImageManifest);
+
+impl ManifestDescriptors {
+    pub fn new(manifest: OciImageManifest) -> Result<Self> {
+        validate_descriptor(&manifest.config, false)?;
+        for layer in &manifest.layers {
+            validate_descriptor(layer, false)?;
+        }
+        Ok(Self(manifest))
+    }
+
+    pub fn config_blob(&self, limit: u64) -> Result<BoundedBlob<'_>> {
+        BoundedBlob::from_validated(&self.config, limit)
+    }
+
+    pub fn layer_blob(&self, index: usize, limit: u64) -> Result<BoundedBlob<'_>> {
+        let layer = self.layers.get(index).context("missing OCI layer")?;
+        BoundedBlob::from_validated(layer, limit)
+    }
+
+    pub fn into_inner(self) -> OciImageManifest {
+        self.0
+    }
+}
+
+impl std::ops::Deref for ManifestDescriptors {
+    type Target = OciImageManifest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// A descriptor admitted for an in-memory read. Borrow it so the size and
 /// digest cannot change between admission and transfer (including retries).
 pub struct BoundedBlob<'a>(&'a OciDescriptor);
@@ -34,6 +70,10 @@ pub struct BoundedBlob<'a>(&'a OciDescriptor);
 impl<'a> BoundedBlob<'a> {
     pub fn new(d: &'a OciDescriptor, limit: u64) -> Result<Self> {
         crate::validate_descriptor(d, false)?;
+        Self::from_validated(d, limit)
+    }
+
+    fn from_validated(d: &'a OciDescriptor, limit: u64) -> Result<Self> {
         ensure!(d.size as u64 <= limit, "blob exceeds memory limit");
         Ok(Self(d))
     }
@@ -360,6 +400,36 @@ mod tests {
             });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn bounded_blobs_require_a_known_size_and_canonical_digest_even_when_empty() {
+        let mut d = config_descriptor("text/plain", b"").unwrap();
+        assert!(BoundedBlob::new(&d, 0).is_ok());
+        d.size = -1;
+        assert!(BoundedBlob::new(&d, u64::MAX).is_err());
+        d.size = 0;
+        d.digest.make_ascii_uppercase();
+        assert!(BoundedBlob::new(&d, 0).is_err());
+    }
+
+    #[test]
+    fn manifest_blob_reads_keep_descriptor_and_budget_checks() {
+        let mut m = OciImageManifest {
+            config: config_descriptor("application/json", b"{}").unwrap(),
+            layers: vec![config_descriptor("text/plain", b"").unwrap()],
+            ..Default::default()
+        };
+        m.config.size = -1;
+        assert!(ManifestDescriptors::new(m.clone()).is_err());
+        m.config.size = 2;
+        let checked = ManifestDescriptors::new(m).unwrap();
+        assert!(checked.config_blob(1).is_err());
+        assert!(checked.config_blob(2).is_ok());
+        assert!(checked.layer_blob(0, 0).is_ok());
+        let mut m = checked.into_inner();
+        m.layers[0].digest.clear();
+        assert!(ManifestDescriptors::new(m).is_err());
     }
 
     #[test]

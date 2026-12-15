@@ -13,8 +13,8 @@ mod transport;
 pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
-use oci_transport::Transport;
 pub use oci_transport::{FileIdentity, file_identity};
+use oci_transport::{ManifestDescriptors, Transport};
 use streaming::NarProof;
 #[cfg(test)]
 use streaming::encode;
@@ -33,13 +33,9 @@ pub use netrc::{
     NetrcEdit, RegistryHost, login as registry_login, logout as registry_logout,
     status as registry_status,
 };
+use oci_client::{Reference, manifest::OciDescriptor, secrets::RegistryAuth};
 #[cfg(test)]
-use oci_client::token_cache::RegistryOperation;
-use oci_client::{
-    Reference,
-    manifest::{OciDescriptor, OciImageManifest},
-    secrets::RegistryAuth,
-};
+use oci_client::{manifest::OciImageManifest, token_cache::RegistryOperation};
 use std::{
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -377,7 +373,7 @@ impl Registry {
         &self,
         kind: &str,
         configs: &[&str],
-    ) -> Result<(OciImageManifest, String, Option<String>)> {
+    ) -> Result<(ManifestDescriptors, String, Option<String>)> {
         self.manifest_at(&self.reference, kind, configs).await
     }
 
@@ -386,7 +382,7 @@ impl Registry {
         reference: &Reference,
         kind: &str,
         configs: &[&str],
-    ) -> Result<(OciImageManifest, String, Option<String>)> {
+    ) -> Result<(ManifestDescriptors, String, Option<String>)> {
         self.manifest_with_layer_types(
             reference,
             kind,
@@ -405,7 +401,7 @@ impl Registry {
         kind: &str,
         configs: &[&str],
         layers: &[&str],
-    ) -> Result<(OciImageManifest, String, Option<String>)> {
+    ) -> Result<(ManifestDescriptors, String, Option<String>)> {
         let (bytes, claimed) =
             recovery::read(|| self.transport.pull_bound_manifest(reference, &[MANIFEST])).await?;
         artifact::decode_verified_manifest(
@@ -417,12 +413,21 @@ impl Registry {
             layers,
         )
     }
-    async fn config_bytes(&self, d: &OciDescriptor, data: Option<String>) -> Result<Vec<u8>> {
+    async fn config_bytes(
+        &self,
+        manifest: &ManifestDescriptors,
+        data: Option<String>,
+    ) -> Result<Vec<u8>> {
+        // Native source resolution may finish without consuming the config.
+        let d = &manifest.config;
+        ensure!(d.size != 0, "empty Strata config");
         if let Some(data) = data {
             ensure_metadata_size(d)?;
             artifact::verify_embedded_config(d, &data)
         } else {
-            let blob = metadata_blob(d)?;
+            let blob = manifest
+                .config_blob(MAX_METADATA_BYTES)
+                .context("Strata metadata exceeds 16 MiB limit")?;
             recovery::read(|| blob.pull(&self.transport, &self.reference)).await
         }
     }
@@ -484,17 +489,18 @@ impl Registry {
                 .await?;
         }
         interrupt::check()?;
-        let id = self
-            .transport
+        self.transport
             .push_manifest_raw(&self.reference, bytes)
-            .await?;
-        Ok(format!(
-            "{}://{}/{}@{}",
+            .await
+    }
+
+    fn immutable_uri(&self, digest: &str) -> String {
+        format!(
+            "{}://{}/{}@{digest}",
             self.protocol,
             self.reference.registry(),
             self.reference.repository(),
-            id
-        ))
+        )
     }
 }
 

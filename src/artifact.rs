@@ -4,8 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use oci_client::manifest::{OciDescriptor, OciImageManifest};
 #[cfg(test)]
 use oci_spec::image::Descriptor;
+use oci_transport::ManifestDescriptors;
+pub(crate) use oci_transport::config_descriptor;
+#[cfg(test)]
+pub(crate) use oci_transport::validate_descriptor;
 pub use oci_transport::{MANIFEST, digest};
-pub(crate) use oci_transport::{config_descriptor, validate_descriptor};
 use serde::{Deserialize, Deserializer};
 
 pub const SOURCE: &str = "application/vnd.strata.source.v1";
@@ -121,7 +124,7 @@ pub(crate) fn decode_verified_manifest(
     kind: &str,
     configs: &[&str],
     layers: &[&str],
-) -> Result<(OciImageManifest, String, Option<String>)> {
+) -> Result<(ManifestDescriptors, String, Option<String>)> {
     ensure!(
         actual.starts_with("sha256:") && pin.is_none_or(|p| p == actual),
         "expected matching SHA-256 manifest digest"
@@ -145,8 +148,7 @@ pub(crate) fn decode_verified_manifest(
         "unexpected Strata artifact type"
     );
     ensure!(m.layers.len() == 1, "expected one artifact layer");
-    validate_descriptor(&m.config, false)?;
-    validate_descriptor(&m.layers[0], false)?;
+    let m = ManifestDescriptors::new(m)?;
     ensure!(
         layers.contains(&m.layers[0].media_type.as_str()),
         "unexpected artifact layer media type"
@@ -239,7 +241,7 @@ mod tests {
         kind: &str,
         configs: &[&str],
         layers: &[&str],
-    ) -> Result<(OciImageManifest, String, Option<String>)> {
+    ) -> Result<(ManifestDescriptors, String, Option<String>)> {
         let id = oci_transport::verify_manifest_digest(bytes, claimed, pin)?;
         decode_verified_manifest(bytes, id, pin, kind, configs, layers)
     }
@@ -285,9 +287,10 @@ mod tests {
     fn signing_serialization_keeps_the_subject_and_annotations() {
         let layer = config_descriptor(NAR, b"nar").unwrap();
         let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"prior").unwrap();
-        let (mut m, _, _) =
+        let (m, _, _) =
             decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
                 .unwrap();
+        let mut m = m.into_inner();
         let annotations =
             std::collections::BTreeMap::from([("fixture".into(), "preserved".into())]);
         m.subject = Some(config_descriptor(MANIFEST, b"subject").unwrap());
@@ -303,7 +306,7 @@ mod tests {
         let (m, _, data) =
             decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
                 .unwrap();
-        assert_eq!(m.subject.unwrap().digest, digest(b"subject"));
+        assert_eq!(m.subject.as_ref().unwrap().digest, digest(b"subject"));
         assert_eq!(m.annotations, Some(annotations.clone()));
         assert_eq!(m.config.annotations, Some(annotations));
         assert_eq!(
