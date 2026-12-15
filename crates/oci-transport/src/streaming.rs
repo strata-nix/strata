@@ -1,10 +1,8 @@
 use crate::{OciDescriptor, Reference, Transport};
 use anyhow::Result;
-use oci_client::client::BlobRecovery;
 
 impl Transport {
     // The caller has admitted the descriptor and owns whole-read retries.
-    // Use the same header, size and EOF checks as a recovering stream.
     pub(super) async fn pull_once(
         &self,
         reference: &Reference,
@@ -12,18 +10,7 @@ impl Transport {
         writer: impl tokio::io::AsyncWrite,
     ) -> Result<()> {
         self.client
-            .pull_blob_with_recovery(
-                reference,
-                &d.digest,
-                u64::try_from(d.size).ok(),
-                writer,
-                BlobRecovery {
-                    max_attempts: 1,
-                    replay_without_ranges: false,
-                    retry_timeouts: false,
-                },
-                |_| std::future::ready(()),
-            )
+            .pull_blob_once(reference, &d.digest, u64::try_from(d.size).ok(), writer)
             .await?;
         Ok(())
     }

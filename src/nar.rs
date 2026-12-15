@@ -3,6 +3,11 @@
 use anyhow::{Result, ensure};
 use std::io::{self, BufReader, Read};
 
+// The smallest NAR is an empty directory. Every field is padded to eight bytes.
+pub(crate) fn possible_size(size: u64) -> bool {
+    size >= 96 && size.is_multiple_of(8)
+}
+
 struct Archive<'a>(BufReader<&'a mut dyn Read>);
 
 impl Archive<'_> {

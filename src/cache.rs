@@ -1631,9 +1631,8 @@ fn stage_entries(
             .collect::<Result<Vec<_>>>()?;
         let declared = ImportFields::parse(&text, &f, compression)?;
         if staging.is_some() {
-            // The smallest standalone NAR is an empty directory. Every field is padded to 8 bytes.
             ensure!(
-                declared.raw.size >= 96 && declared.raw.size.is_multiple_of(8),
+                nar::possible_size(declared.raw.size),
                 "invalid standalone NarSize"
             );
         }

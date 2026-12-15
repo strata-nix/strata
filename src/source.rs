@@ -231,16 +231,6 @@ pub(super) struct ResolvedSource {
     data: Option<String>,
 }
 
-fn check_source_nar_size(size: u64) -> Result<()> {
-    // The smallest NAR is an empty directory: magic, "(", "type", "directory", ")".
-    // Each field has an eight-byte length and an eight-byte-aligned body.
-    ensure!(
-        size >= 96 && size.is_multiple_of(8),
-        "invalid source narSize"
-    );
-    Ok(())
-}
-
 impl ResolvedSource {
     pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
         let standalone = !matches!(mode, SourceRead::Native { .. });
@@ -264,7 +254,10 @@ impl ResolvedSource {
         );
         ensure!(layer.size > 0, "empty source layer");
         if compression == Compression::None {
-            check_source_nar_size(layer.size as u64)?;
+            ensure!(
+                nar::possible_size(layer.size as u64),
+                "invalid source narSize"
+            );
         }
         // A declaration may disprove a lock. Only Nix can accept the fetched object.
         if let (Compression::None, Some(hash)) = (compression, uri_hash) {
@@ -315,7 +308,7 @@ impl ResolvedSource {
             }
             if compression != Compression::None {
                 let size = streaming::SourceSize::new(expected_size)?;
-                check_source_nar_size(expected_size)?;
+                ensure!(nar::possible_size(expected_size), "invalid source narSize");
                 let expected_hash =
                     expected_hash.context("decoded source NAR identity mismatch")?;
                 let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
