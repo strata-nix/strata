@@ -158,13 +158,6 @@ impl ReadPool {
     ) -> Result<(Transport, Arc<RegistryAuth>)> {
         let resolved = settings.credential_helpers.resolve(reference, plaintext);
         let helper = matches!(resolved, Ok(Some(_)));
-        let new_transport = |config| {
-            if helper {
-                Transport::for_credential_origin(config, reference.registry())
-            } else {
-                Transport::new(config)
-            }
-        };
         let mut state = self
             .state
             .lock()
@@ -182,15 +175,22 @@ impl ReadPool {
         };
         // Bind while the client is private. Concurrent waiters on the same
         // resolution must never race to insert the first auth-store entry.
-        let bound_reader = |client: &Transport| {
-            client
-                .try_clone_for_read(reference, &auth)
-                .context("bind fresh OCI reader")
+        let bound_reader = |config| -> Result<Transport> {
+            let client = if helper {
+                Transport::for_credential_origin(config, reference.registry())?
+            } else {
+                Transport::new(config)?
+            };
+            ensure!(
+                client.try_bind_shared(reference, auth.clone()),
+                "bind fresh OCI reader"
+            );
+            Ok(client)
         };
         let mut config = base_config(plaintext, settings);
         if !plaintext && settings.ca_file.is_empty() {
             state.bundle = Vec::new();
-            return Ok((bound_reader(&new_transport(config)?)?, auth));
+            return Ok((bound_reader(config)?, auth));
         }
 
         let mut bundle = std::mem::take(&mut state.bundle);
@@ -207,7 +207,7 @@ impl ReadPool {
             if !plaintext {
                 config.tls_certs_only = bundle_certificates(&bundle)?;
             }
-            return Ok((bound_reader(&new_transport(config)?)?, auth));
+            return Ok((bound_reader(config)?, auth));
         };
         let key = ReadPolicy {
             transport,
@@ -229,9 +229,8 @@ impl ReadPool {
         if !plaintext {
             config.tls_certs_only = bundle_certificates(&key.bundle)?;
         }
-        let client = new_transport(config)?;
-        let reader = bound_reader(&client)?;
-        state.entry = Some((key, client));
+        let reader = bound_reader(config)?;
+        state.entry = Some((key, reader.clone()));
         Ok((reader, auth))
     }
 }
@@ -393,7 +392,10 @@ mod policy_tests {
                     format!("machine registry.example login fixture password {password}"),
                 )
                 .unwrap();
-                let (_, auth) = pool.resolve(false, &settings, &reference).await.unwrap();
+                let (reader, auth) = pool.resolve(false, &settings, &reference).await.unwrap();
+                assert_eq!(Arc::strong_count(&auth), 2);
+                drop(reader);
+                assert_eq!(Arc::strong_count(&auth), 1);
                 assert_eq!(
                     *auth,
                     RegistryAuth::Basic("fixture".into(), password.into())

@@ -23,6 +23,7 @@ pub use oci_client::{
 use std::{
     fs::File,
     io::{Seek, SeekFrom},
+    sync::Arc,
 };
 use tokio_util::io::ReaderStream;
 
@@ -230,6 +231,13 @@ impl Transport {
             "cannot bind OCI client"
         );
         Ok(())
+    }
+
+    /// Install a snapshot or check an existing binding without replacing it.
+    /// A mismatch or lock contention returns false.
+    pub fn try_bind_shared(&self, reference: &Reference, auth: Arc<RegistryAuth>) -> bool {
+        self.client
+            .try_bind_shared_auth(reference.resolve_registry(), auth)
     }
 
     /// Read a manifest for a Strata descriptor, which requires a verified SHA-256 digest.

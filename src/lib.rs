@@ -379,7 +379,7 @@ impl RegistryEndpoint {
         let Some(pool) = pool else {
             let settings = settings.clone();
             return interrupt::blocking(move || {
-                SharedRegistry::connect_with(plaintext, reference, &settings, |_| None, |_| None)
+                SharedRegistry::connect_with(plaintext, reference, &settings, |_| None)
             })
             .await;
         };
@@ -409,13 +409,7 @@ impl Registry {
         settings: &TransportSettings,
     ) -> Result<Self> {
         // Public callers own the credentials and can move them out of Registry.
-        Self::connect_with(
-            plaintext,
-            reference,
-            settings,
-            Arc::unwrap_or_clone,
-            std::convert::identity,
-        )
+        Self::connect_with(plaintext, reference, settings, RegistryAuth::clone)
     }
 
     #[cfg(test)]
@@ -436,21 +430,21 @@ impl<A> Registry<A> {
         plaintext: bool,
         reference: Reference,
         settings: &TransportSettings,
-        from_helper: impl FnOnce(Arc<RegistryAuth>) -> A,
-        from_netrc: impl FnOnce(RegistryAuth) -> A,
+        retain: impl FnOnce(&RegistryAuth) -> A,
     ) -> Result<Self> {
         let authority = reference.registry();
-        let (transport, auth) =
+        let (transport, snapshot) =
             if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
-                let transport = transport::for_helper(authority, settings)?;
-                transport.bind(&reference, &auth)?;
-                (transport, from_helper(auth))
+                (transport::for_helper(authority, settings)?, auth)
             } else {
                 let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-                let transport = transport::new(plaintext, settings)?;
-                transport.bind(&reference, &auth)?;
-                (transport, from_netrc(auth))
+                (transport::new(plaintext, settings)?, Arc::new(auth))
             };
+        let auth = retain(&snapshot);
+        ensure!(
+            transport.try_bind_shared(&reference, snapshot),
+            "cannot bind OCI client"
+        );
         Ok(Self {
             transport,
             reference,

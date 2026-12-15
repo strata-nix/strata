@@ -370,6 +370,15 @@ mod tests {
         let snapshot = pooled();
         assert_eq!(*snapshot, initial.auth);
         assert!(Arc::ptr_eq(&snapshot, &pooled()));
+        let owners = Arc::strong_count(&snapshot);
+        let reader = crate::runtime()
+            .unwrap()
+            .block_on(Registry::open(url, &settings, None))
+            .unwrap();
+        assert!(reader.auth.is_none());
+        assert_eq!(Arc::strong_count(&snapshot), owners + 1);
+        drop(reader);
+        assert_eq!(Arc::strong_count(&snapshot), owners);
         std::fs::write(&ticket, "second\n").unwrap();
         assert_eq!(Registry::new(url, &settings).unwrap().auth, initial.auth);
         assert_eq!(
