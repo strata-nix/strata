@@ -287,13 +287,15 @@ impl RegistryEndpoint {
         Ok(RegistryTarget::parse(value, true)?.repository()?.0)
     }
 
-    fn tagged(mut self, tag: String) -> Self {
-        self.reference = Reference::with_tag(
-            self.reference.registry().into(),
-            self.reference.repository().into(),
-            tag,
-        );
-        self
+    fn tagged(&self, tag: String) -> Self {
+        Self {
+            plaintext: self.plaintext,
+            reference: Reference::with_tag(
+                self.reference.registry().into(),
+                self.reference.repository().into(),
+                tag,
+            ),
+        }
     }
 }
 
@@ -648,7 +650,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
 #[derive(Default)]
 pub struct CacheReadSession {
     uploads: cache::UploadProofs,
-    destination: std::sync::OnceLock<(String, Result<RegistryEndpoint>)>,
+    destination: std::sync::OnceLock<(String, Result<Arc<RegistryEndpoint>>)>,
     helpers: CredentialHelpers,
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,

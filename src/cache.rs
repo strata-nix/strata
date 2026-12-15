@@ -718,15 +718,13 @@ pub(super) async fn cache_put_file(
     Ok(())
 }
 
-fn equivalent_field(key: &str, left: &str, right: &str) -> bool {
+fn equivalent_field(key: &str, left: &str, right: &str, raw_size: u64) -> bool {
     if left == right {
         return true;
     }
     match key {
         "NarHash" | "FileHash" => sha256(left).is_ok_and(|h| sha256(right).ok() == Some(h)),
-        "NarSize" | "FileSize" => left
-            .parse::<u64>()
-            .is_ok_and(|n| right.parse::<u64>().ok() == Some(n)),
+        "NarSize" => left.parse::<u64>().ok() == Some(raw_size),
         "References" => reference_set(left) == reference_set(right),
         "CA" => narinfo_syntax::same_content_address(left, right),
         "Provenance" => serde_json::from_str::<serde_json::Value>(left)
@@ -753,6 +751,7 @@ fn signature_update<'a>(
     previous: &str,
     (mut old, existing): SigningFields<'a>,
     (mut new, proposed): SigningFields<'a>,
+    raw_size: u64,
 ) -> Result<String> {
     for map in [&mut old, &mut new] {
         if map.get("Deriver") == Some(&"unknown-deriver") {
@@ -767,7 +766,7 @@ fn signature_update<'a>(
         old.len() == new.len()
             && old.iter().all(|(k, v)| new
                 .get(k)
-                .is_some_and(|other| equivalent_field(k, v, other)))
+                .is_some_and(|other| equivalent_field(k, v, other, raw_size)))
             && !proposed.is_empty()
             && existing.keys().all(|sig| proposed.contains_key(sig)),
         "signing conflict: current narinfo fields or signatures differ"
@@ -844,8 +843,15 @@ pub(super) async fn update_signatures(
         );
         *proposal = old["FileHash"];
     }
+    // Both declared sizes have independently matched this layer. Reuse the
+    // stored spelling only when both records actually include FileSize.
+    if let Some(&stored) = old.get("FileSize")
+        && let Some(proposal) = candidate.get_mut("FileSize")
+    {
+        *proposal = stored;
+    }
     let rewritten =
-        signature_update(&previous, (old, existing), (candidate, proposed))?.into_bytes();
+        signature_update(&previous, (old, existing), (candidate, proposed), raw_size)?.into_bytes();
     ensure!(
         r.available(layer).await?,
         "native NAR blob must be uploaded before narinfo"
@@ -1147,7 +1153,7 @@ impl<'a> CacheRead<'a> {
                     .await
                     .map(|()| true)
             }
-            ReadKey::Narinfo(hash) => read_narinfo(self.repository, settings, hash, pool)
+            ReadKey::Narinfo(hash) => read_narinfo(&self.repository, settings, hash, pool)
                 .await
                 .map(|_| true),
         }
@@ -1170,10 +1176,10 @@ impl<'a> CacheRead<'a> {
                 cache_objects::get_build_log(self.repository, settings, key, pool).await?,
             )),
             ReadKey::SideFile(key, kind) => Ok(CacheContent::Metadata(
-                cache_objects::get_bytes(self.repository, settings, key, kind, pool).await?,
+                cache_objects::get_bytes(&self.repository, settings, key, kind, pool).await?,
             )),
             ReadKey::Narinfo(hash) => Ok(CacheContent::Metadata(
-                read_narinfo(self.repository, settings, hash, pool)
+                read_narinfo(&self.repository, settings, hash, pool)
                     .await?
                     .into_bytes(),
             )),
@@ -1220,7 +1226,7 @@ pub async fn cache_get_bytes(
     );
     if let Some(kind) = kind {
         return cache_objects::get_bytes(
-            CacheDestination::parse(repository)?.0,
+            &CacheDestination::parse(repository)?.0,
             settings,
             key,
             kind,
@@ -1232,11 +1238,10 @@ pub async fn cache_get_bytes(
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
     let hash = store_hash(hash)?;
-    Ok(
-        read_narinfo(CacheDestination::parse(repository)?.0, settings, hash, None)
-            .await?
-            .into_bytes(),
-    )
+    let repository = CacheDestination::parse(repository)?;
+    Ok(read_narinfo(&repository.0, settings, hash, None)
+        .await?
+        .into_bytes())
 }
 
 pub(super) async fn cache_get_read(
@@ -1251,7 +1256,7 @@ pub(super) async fn cache_get_read(
 }
 
 pub(super) async fn read_narinfo(
-    repository: RegistryEndpoint,
+    repository: &RegistryEndpoint,
     settings: &TransportSettings,
     hash: &str,
     pool: Option<&ReadPool>,
@@ -3003,7 +3008,12 @@ mod tempfile_followup_tests {
     #[test]
     fn signature_only_requires_exact_fields_and_retains_existing_signatures() {
         fn signature_only(a: &str, b: &str) -> Result<bool> {
-            Ok(signature_update(a, signing_fields(a)?, signing_fields(b)?).is_ok())
+            let old = signing_fields(a)?;
+            let proposed = signing_fields(b)?;
+            let Ok(size) = nar_size(&proposed.0) else {
+                return Ok(false);
+            };
+            Ok(signature_update(a, old, proposed, size).is_ok())
         }
         let original = "StorePath: /nix/store/example\nURL: nar/a\nNarHash: raw\nNarSize: 12\nFileHash: encoded\nFileSize: 8\nCompression: zstd\nReferences: ref\nExtension: value\nSig: original:b25l\n";
         let signed = format!("{original}Sig: new:bmV3\n");
@@ -4044,6 +4054,66 @@ mod staging_tests {
     }
 
     #[test]
+    fn signing_preserves_imported_sizes_and_requires_matching_presence() {
+        let hash = "0".repeat(32);
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let original = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: 00{}\n",
+            nar_key(&layer),
+            digest(&raw),
+            raw.len(),
+        );
+        let canonical = original.replace("NarSize: 00", "NarSize: ");
+        for (stored_size, proposed_size, accepted) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut current = original.clone();
+            let mut proposal = canonical.clone();
+            if stored_size {
+                current.push_str(&format!("FileSize: 00{}\n", layer.size));
+            }
+            if proposed_size {
+                proposal.push_str(&format!("FileSize: {}\n", layer.size));
+            }
+            let signature = "Sig: new:bmV3\n";
+            proposal.push_str(signature);
+            let (manifest, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer.clone(), current.as_bytes())
+                    .unwrap();
+            let mut replies = vec![("GET", 200, manifest)];
+            if accepted {
+                replies.extend([
+                    ("HEAD", 200, encoded.clone()),
+                    ("HEAD", 200, format!("{current}{signature}").into_bytes()),
+                    ("PUT", 201, vec![]),
+                ]);
+            }
+            let (repo, server) = crate::tests::registry_responses(replies);
+            let result = runtime().unwrap().block_on(update_signatures(
+                CacheDestination::parse(&repo).unwrap(),
+                &Default::default(),
+                &hash,
+                proposal.into_bytes(),
+                None,
+            ));
+            if accepted {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "signing conflict: current narinfo fields or signatures differ"
+                );
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn signing_retains_equivalent_imported_values() {
         let raw = FileIdentity {
             hash: [42; 32],
@@ -4063,10 +4133,11 @@ mod staging_tests {
             &original,
             signing_fields(&original).unwrap(),
             signing_fields(&candidate).unwrap(),
+            raw.size,
         )
         .unwrap();
         assert_eq!(updated, format!("{original}Sig: new:bmV3\n"));
-        assert!(equivalent_field("References", "b a", "a b"));
-        assert!(!equivalent_field("References", "b a", "a"));
+        assert!(equivalent_field("References", "b a", "a b", raw.size));
+        assert!(!equivalent_field("References", "b a", "a", raw.size));
     }
 }

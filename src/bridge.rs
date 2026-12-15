@@ -156,19 +156,46 @@ unsafe impl Send for ffi::Completion {}
 impl CacheReadSession {
     // A native store has one immutable repository. The first read or producer
     // admits it lazily. Settings and credentials still belong to each operation.
-    fn admitted(&self, value: &str) -> &(String, Result<RegistryEndpoint>) {
-        self.destination
-            .get_or_init(|| (value.to_owned(), RegistryEndpoint::native_read(value)))
+    fn admitted(&self, value: &str) -> &(String, Result<Arc<RegistryEndpoint>>) {
+        self.destination.get_or_init(|| {
+            (
+                value.to_owned(),
+                RegistryEndpoint::native_read(value).map(Arc::new),
+            )
+        })
+    }
+
+    // Reuse the validated bytes only for the session's exact spelling.
+    fn cached_destination(&self, repository: &[u8]) -> Option<(&str, &Arc<RegistryEndpoint>)> {
+        match self.destination.get() {
+            Some((scope, Ok(endpoint))) if scope.as_bytes() == repository => {
+                Some((scope, endpoint))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn metadata_endpoint(&self, repository: &[u8]) -> Result<Arc<RegistryEndpoint>> {
+        if let Some((_, endpoint)) = self.cached_destination(repository) {
+            return Ok(endpoint.clone());
+        }
+        let value = text(repository)?;
+        let (scope, endpoint) = self.admitted(value);
+        if scope != value {
+            return RegistryEndpoint::native_read(value).map(Arc::new);
+        }
+        endpoint
+            .as_ref()
+            .cloned()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
     }
 
     pub(super) fn destination<'a>(
         &'a self,
         repository: &'a [u8],
     ) -> Result<crate::CacheDestination<'a>> {
-        if let Some((scope, Ok(endpoint))) = self.destination.get()
-            && scope.as_bytes() == repository
-        {
-            return Ok(crate::CacheDestination(endpoint.clone(), scope));
+        if let Some((scope, endpoint)) = self.cached_destination(repository) {
+            return Ok(crate::CacheDestination(endpoint.as_ref().clone(), scope));
         }
         self.checked_destination(text(repository)?)
     }
@@ -180,7 +207,7 @@ impl CacheReadSession {
             return crate::RegistryTarget::parse(value, true)?.repository();
         }
         let endpoint = endpoint.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        Ok(crate::CacheDestination(endpoint.clone(), scope))
+        Ok(crate::CacheDestination(endpoint.as_ref().clone(), scope))
     }
 
     fn configure_helpers(&mut self, mappings: &[u8]) -> Result<()> {

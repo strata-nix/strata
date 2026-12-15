@@ -53,7 +53,7 @@ pub(super) enum Key {
 }
 
 struct Request {
-    repository: RegistryEndpoint,
+    repository: Arc<RegistryEndpoint>,
     settings: TransportSettings,
     key: Key,
     interrupt: tokio::sync::watch::Receiver<()>,
@@ -68,13 +68,13 @@ impl Request {
             // A signal also reaches requests still queued at the time.
             // Closing the sender without a signal drains normally.
             Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
-            result = self.recovery.run(callback_text(self.repository, &self.settings, &self.key, &pool)) => result,
+            result = self.recovery.run(callback_text(&self.repository, &self.settings, &self.key, &pool)) => result,
         }}).await
     }
 }
 
 async fn callback_text(
-    repository: RegistryEndpoint,
+    repository: &RegistryEndpoint,
     settings: &TransportSettings,
     key: &Key,
     pool: &ReadPool,
@@ -227,7 +227,7 @@ pub(super) fn submit(
             let key = bridge::text(key)?;
             let key = validate_key(key)?;
             let request = Request {
-                repository: session.destination(repository)?.0,
+                repository: session.metadata_endpoint(repository)?,
                 settings: settings.owned(session)?,
                 key,
                 interrupt: session.interrupt.subscribe(),
@@ -336,7 +336,7 @@ mod tests {
         for _ in 0..2 {
             let result = runtime
                 .block_on(recovery.run(callback_text(
-                    RegistryEndpoint::native_read(&repo).unwrap(),
+                    &RegistryEndpoint::native_read(&repo).unwrap(),
                     &TransportSettings {
                         stalled_download_timeout: 1,
                         ..Default::default()
@@ -355,11 +355,9 @@ mod tests {
     fn metadata_uses_the_producer_endpoint_only_for_its_exact_scope() {
         let session = CacheReadSession::default();
         let scope = "oci://example.invalid/cache";
-        // A marker on the queued endpoint distinguishes reuse from reparsing.
-        let marker = RegistryEndpoint::native_read(scope)
-            .unwrap()
-            .tagged("admitted".into());
-        assert!(session.destination.set((scope.into(), Ok(marker))).is_ok());
+        session.destination(scope.as_bytes()).unwrap();
+        let (_, endpoint) = session.destination.get().unwrap();
+        let admitted = endpoint.as_ref().unwrap();
         let (sender, mut receiver) = mpsc::channel(1);
         *session.metadata.lock().unwrap() = Some(Runner {
             sender: Some(sender),
@@ -382,10 +380,7 @@ mod tests {
         for (repo, reused) in [(scope, true), ("oci://example.invalid/other", false)] {
             enqueue(repo, b"00000000000000000000000000000000.narinfo");
             let (request, completion) = receiver.try_recv().unwrap();
-            assert_eq!(
-                request.repository.reference.tag() == Some("admitted"),
-                reused
-            );
+            assert_eq!(Arc::ptr_eq(&request.repository, admitted), reused);
             completion.finish(Ok(String::new()));
             assert_eq!(rx.try_recv().unwrap().0, 0);
         }
@@ -560,6 +555,8 @@ mod tests {
         assert!(
             matches!(&request.key,Key::Realisation(key) if key.as_bytes()==accepted.to_bytes())
         );
+        let (_, endpoint) = session.destination.get().unwrap();
+        assert!(Arc::ptr_eq(&request.repository, endpoint.as_ref().unwrap()));
         assert!(receiver.try_recv().is_err());
         completion.finish(Ok(String::new()));
 
@@ -583,7 +580,9 @@ mod tests {
                 bridge::interrupt(&session);
             }
             let request = Request {
-                repository: RegistryEndpoint::native_read("oci://example.invalid/cache").unwrap(),
+                repository: session
+                    .metadata_endpoint(b"oci://example.invalid/cache")
+                    .unwrap(),
                 settings: TransportSettings {
                     netrc_file: ".".into(),
                     ..Default::default()

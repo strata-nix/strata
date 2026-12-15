@@ -172,7 +172,7 @@ pub(crate) async fn put_bytes(
 }
 
 async fn object_manifest(
-    repository: crate::RegistryEndpoint,
+    repository: &crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     media_type: &str,
@@ -211,7 +211,7 @@ async fn check_config(
 }
 
 pub(crate) async fn get_bytes(
-    repository: crate::RegistryEndpoint,
+    repository: &crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -237,7 +237,7 @@ pub(crate) async fn exists_verified(
 ) -> Result<()> {
     let metadata = kind.is_metadata();
     let media_type = if metadata { METADATA } else { LOG };
-    let (r, manifest, data) = object_manifest(repository, settings, key, media_type, pool).await?;
+    let (r, manifest, data) = object_manifest(&repository, settings, key, media_type, pool).await?;
     let payload = &manifest.layers[0];
     if metadata {
         crate::ensure_metadata_size(payload)?;
@@ -256,7 +256,7 @@ pub(crate) async fn get_build_log(
     key: &str,
     pool: Option<&ReadPool>,
 ) -> Result<File> {
-    let (r, manifest, data) = object_manifest(repository, settings, key, LOG, pool).await?;
+    let (r, manifest, data) = object_manifest(&repository, settings, key, LOG, pool).await?;
     check_config(&r, &manifest, data, key, Kind::BuildLog).await?;
     r.checked_file(manifest.layer_transfer(0)?)
         .await
@@ -454,7 +454,7 @@ mod tests {
         let settings = TransportSettings::default();
         crate::runtime().unwrap().block_on(async {
             let read = get_bytes(
-                crate::CacheDestination::parse(&repo).unwrap().0,
+                &crate::CacheDestination::parse(&repo).unwrap().0,
                 &settings,
                 key,
                 kind,
