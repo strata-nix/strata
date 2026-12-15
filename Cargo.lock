@@ -1154,7 +1154,7 @@ dependencies = [
 [[package]]
 name = "oci-client"
 version = "0.19.0"
-source = "git+https://github.com/strata-nix/rust-oci-client.git?rev=fe14887bc9716f93111f0e7e55f787a2523af2d4#fe14887bc9716f93111f0e7e55f787a2523af2d4"
+source = "git+https://github.com/strata-nix/rust-oci-client.git?rev=f98c9b245f7ffbb858628ae24de5af1b403adf2c#f98c9b245f7ffbb858628ae24de5af1b403adf2c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
