@@ -2,6 +2,23 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, path::Path};
 
+pub(crate) fn payload_path(url: &str) -> Result<&Path> {
+    ensure!(!url.is_empty(), "missing NAR URL");
+    // Linux copies the entire relative name, including the NUL, for openat2.
+    #[cfg(target_os = "linux")]
+    ensure!(url.len() < libc::PATH_MAX as usize, "cache path too long");
+    let path = Path::new(url);
+    ensure!(
+        !url.ends_with('/')
+            && !url.ends_with("/.")
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "cache path must be relative without traversal"
+    );
+    Ok(path)
+}
+
 #[cfg(target_os = "linux")]
 fn retry_confined<T>(mut open: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
     // openat2 can return EAGAIN when it cannot prove rooted resolution.
@@ -105,6 +122,19 @@ fn regular(file: File) -> Result<(File, std::fs::Metadata)> {
 mod tests {
     use super::*;
     use std::{io::Read, os::unix::fs::symlink};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn payload_path_reserves_the_terminator_for_openat2() {
+        let mut url = "a/".repeat(libc::PATH_MAX as usize / 2 - 1);
+        url.push('a');
+        assert_eq!(payload_path(&url).unwrap(), Path::new(&url));
+        url.push('b');
+        assert_eq!(
+            payload_path(&url).unwrap_err().to_string(),
+            "cache path too long"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn confined_open_retries_only_temporary_resolution_failures() {

@@ -151,6 +151,9 @@ pub(crate) fn decode_verified_manifest(
         layers.contains(&m.layers[0].media_type.as_str()),
         "unexpected artifact layer media type"
     );
+    if kind == CACHE {
+        ensure!(m.layers[0].size > 0, "empty cache NAR layer");
+    }
     Ok((m, actual, wire.config.data))
 }
 
@@ -317,9 +320,22 @@ mod tests {
     }
 
     #[test]
+    fn cache_nar_layers_require_nonempty_payloads() {
+        for codec in [Compression::None, Compression::Zstd, Compression::Xz] {
+            let media = codec.media_type();
+            let layer = config_descriptor(media, b"").unwrap();
+            let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"metadata").unwrap();
+            let err = decode_manifest(&bytes, &digest(&bytes), None, CACHE, &[NARINFO], &[media])
+                .unwrap_err();
+            assert_eq!(err.to_string(), "empty cache NAR layer");
+        }
+    }
+
+    #[test]
     fn cache_side_files_use_the_same_typed_manifest_checks() {
         let kind = "application/vnd.strata.cache-file.v1";
         let config_type = "application/vnd.strata.cache-file.config.v1+json";
+        check_embedded_roundtrip(kind, config_type, b"metadata", "text/plain", b"");
         let (bytes, id) = check_embedded_roundtrip(
             kind,
             config_type,

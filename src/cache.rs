@@ -212,7 +212,7 @@ impl ImportFields {
 
     fn check_size(&self, size: u64) -> Result<()> {
         ensure!(
-            self.file_size.is_none_or(|n| n == size),
+            size > 0 && self.file_size.is_none_or(|n| n == size),
             "native FileSize does not match encoded NAR"
         );
         Ok(())
@@ -1608,19 +1608,7 @@ fn stage_entries(
             narinfo_syntax::receipt_fields(&text)?
         };
         let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-        let url = f
-            .get("URL")
-            .filter(|url| !url.is_empty())
-            .context("missing NAR URL")?;
-        let path = Path::new(url);
-        ensure!(
-            !url.ends_with('/')
-                && !url.ends_with("/.")
-                && path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "cache path must be relative without traversal"
-        );
+        let path = cache_files::payload_path(f.get("URL").context("missing NAR URL")?)?;
         let basename = f
             .get("StorePath")
             .context("missing StorePath")?
@@ -1643,6 +1631,13 @@ fn stage_entries(
             })
             .collect::<Result<Vec<_>>>()?;
         let declared = ImportFields::parse(&text, &f, compression)?;
+        if staging.is_some() {
+            // The smallest standalone NAR is an empty directory. Every field is padded to 8 bytes.
+            ensure!(
+                declared.raw.size >= 96 && declared.raw.size.is_multiple_of(8),
+                "invalid standalone NarSize"
+            );
+        }
         // A zstd input keeps its declared size. Otherwise apply the
         // minimum possible width before writing to the metadata spool.
         let known = declared
@@ -1844,6 +1839,7 @@ impl CacheDestination<'_> {
         settings: &TransportSettings,
         paths: &[String],
     ) -> Result<Vec<String>> {
+        ensure!(!paths.is_empty(), "missing native closure root");
         let repository = self.0;
         let directory = private_directory()?;
         let files = cache_files::CacheFiles::new(directory.path())?;
@@ -2031,16 +2027,25 @@ pub(super) fn snapshot_import(
 
 // validate consumes through decoded EOF, including its own read-ahead.
 // Hash exactly that stream without a second decoder EOF probe.
-fn validated_identity(input: &mut dyn Read) -> Result<FileIdentity> {
+fn validated_identity(input: &mut dyn Read, limit: u64) -> Result<FileIdentity> {
+    let mut input = input.take(limit);
     let mut writer = oci_transport::IdentityWriter::new(std::io::sink());
-    nar::validate(&mut nar::Tee(input, &mut writer))?;
+    let result = nar::validate(&mut nar::Tee(&mut input, &mut writer));
+    ensure!(
+        input.limit() > 0,
+        "native NarSize does not match decoded NAR"
+    );
+    result?;
     Ok(writer.finish().1)
 }
 
-fn verify_zstd(input: &mut File, output: impl Write) -> Result<NarProof> {
+fn verify_zstd(input: &mut File, output: impl Write, limit: u64) -> Result<NarProof> {
     let mut writer = oci_transport::IdentityWriter::new(output);
     let mut encoded = nar::Tee(input, &mut writer);
-    let raw = validated_identity(&mut streaming::decoder(&mut encoded, Compression::Zstd)?)?;
+    let raw = validated_identity(
+        &mut streaming::decoder(&mut encoded, Compression::Zstd)?,
+        limit,
+    )?;
     std::io::copy(&mut encoded, &mut std::io::sink())?;
     Ok(NarProof {
         encoded: writer.finish().1,
@@ -2055,8 +2060,10 @@ fn snapshot_import_bounded(
     output: StagingWriter<'_>,
     declared: Option<&ImportFields>,
 ) -> Result<(NarProof, NarProof)> {
+    // One byte of lookahead distinguishes true decoder EOF from an overrun.
+    let limit = declared.map_or(u64::MAX, |d| d.raw.size.saturating_add(1));
     if compression == Compression::Zstd {
-        let proof = verify_zstd(input, output)?;
+        let proof = verify_zstd(input, output, limit)?;
         if let Some(declared) = declared {
             declared.validate(compression, &proof)?;
         }
@@ -2065,7 +2072,7 @@ fn snapshot_import_bounded(
     let writer = oci_transport::IdentityWriter::new(output);
     let mut encoder = zstd::stream::write::Encoder::new(writer, 3)?;
     let mut transcode =
-        |reader: &mut dyn Read| validated_identity(&mut nar::Tee(reader, &mut encoder));
+        |reader: &mut dyn Read| validated_identity(&mut nar::Tee(reader, &mut encoder), limit);
     let (encoded, raw) = if compression == Compression::None {
         let raw = transcode(input)?;
         (raw.clone(), raw)
@@ -2845,7 +2852,7 @@ mod staging_tests {
             let dir = tempfile::tempdir().unwrap();
             for (hash, url) in [("a".repeat(32), "absent.nar.zst"), ("b".repeat(32), url)] {
                 let text = format!(
-                    "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nNarHash: {}\nNarSize: 1\nReferences: \n",
+                    "StorePath: /nix/store/{hash}-item\nURL: {url}\nCompression: zstd\nNarHash: {}\nNarSize: 96\nReferences: \n",
                     digest(b"a")
                 );
                 std::fs::write(dir.path().join(format!("{hash}.narinfo")), text).unwrap();
@@ -2858,6 +2865,64 @@ mod staging_tests {
                     .err()
                     .unwrap();
                 assert_eq!(error.to_string(), expected, "{url:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_import_checks_lengths_before_staging_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let hash = "a".repeat(32);
+        let record = dir.path().join(format!("{hash}.narinfo"));
+        let payload = dir.path().join("nar");
+        for (codec, size, expected) in [
+            ("none", 88, "invalid standalone NarSize"),
+            ("zstd", 97, "invalid standalone NarSize"),
+            ("zstd", 96, "native FileSize does not match encoded NAR"),
+            ("xz", 96, "native FileSize does not match encoded NAR"),
+        ] {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: nar\nCompression: {codec}\nNarHash: {}\nNarSize: {size}\n",
+                digest(b"nar")
+            );
+            std::fs::write(&record, &text).unwrap();
+            // Only the boundary-sized records should reach the empty file.
+            if size == 96 {
+                File::create(&payload).unwrap();
+            }
+            let mut metadata = tempfile::tempfile().unwrap();
+            let mut budget = StagingBudget::new(&metadata).unwrap();
+            let error = stage_entries(&files, Some(dir.path()), &mut metadata, &mut budget)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(budget.used, if size == 96 { text.len() as u64 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn checked_decoders_stop_at_one_byte_of_lookahead() {
+        let raw = nar::regular_file();
+        for codec in [Compression::Zstd, Compression::Xz] {
+            let mut input =
+                encode(oci_transport::spool(&mut raw.as_slice()).unwrap(), codec).unwrap();
+            let proof = NarProof::inspect(&mut input, codec).unwrap();
+            for size in [96, proof.raw.size] {
+                input.rewind().unwrap();
+                let mut decoded = streaming::decoder(&mut input, codec).unwrap();
+                let result = validated_identity(&mut decoded, size + 1);
+                if size == proof.raw.size {
+                    assert_eq!(result.unwrap(), proof.raw);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "native NarSize does not match decoded NAR"
+                    );
+                    let mut remaining = Vec::new();
+                    decoded.read_to_end(&mut remaining).unwrap();
+                    assert_eq!(remaining, &raw[size as usize + 1..]);
+                }
             }
         }
     }
