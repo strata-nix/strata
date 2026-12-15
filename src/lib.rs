@@ -146,6 +146,9 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
         !authority.contains('@') && !authority.is_empty() && !path.is_empty(),
         "invalid registry authority"
     );
+    if let Some((_, port)) = authority.split_once(':') {
+        port.parse::<u16>().context("invalid registry port")?;
+    }
     let reference = if !authority.contains(['.', ':']) && authority != "localhost" {
         // A bare DNS label in an explicitly qualified URI is a registry, not
         // a Docker Hub repository prefix. Validate the host and have the OCI
@@ -182,6 +185,21 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
         "registry authority was normalized unexpectedly"
     );
     Ok((authority, reference))
+}
+
+#[test]
+fn registry_ports_must_fit_the_transport() {
+    for native_read in [false, true] {
+        for port in ["0", "65535", "00065535"] {
+            let value = format!("registry.example:{port}/cache");
+            let (_, reference) = parse_explicit_reference(&value, native_read).unwrap();
+            assert_eq!(reference.registry(), format!("registry.example:{port}"));
+        }
+        for port in ["65536", "99999999999999999999"] {
+            let value = format!("registry.example:{port}/cache");
+            assert!(parse_explicit_reference(&value, native_read).is_err());
+        }
+    }
 }
 
 /// A checked cache repository with credentials resolved only when connecting.

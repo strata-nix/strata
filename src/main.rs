@@ -264,11 +264,11 @@ fn dump_nar(command: &mut Command, compression: Compression) -> Result<PreparedS
     ensure!(status.success(), "native source NAR export failed");
     Ok(source)
 }
-fn dump_tree(path: &Path, compression: Compression) -> Result<PreparedSource> {
-    dump_nar(
-        Command::new("nix-store").arg("--dump").arg(path),
-        compression,
-    )
+fn tree_dump_command(path: &Path) -> Command {
+    // Legacy nix-store classifies positional arguments again after option parsing.
+    let mut command = Command::new("nix-store");
+    command.arg("--dump").arg(Path::new(".").join(path));
+    command
 }
 fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSource> {
     dump_nar(
@@ -278,6 +278,7 @@ fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSour
                 "nix-command",
                 "store",
                 "dump-path",
+                "--",
             ])
             .arg(path),
         compression,
@@ -288,17 +289,22 @@ fn source_destination(reference: &str) -> Result<(Registry, Option<bool>)> {
     let (settings, _, _, compat) = transport_settings()?;
     Ok((target.connect(&settings)?, compat))
 }
+fn flake_command(operation: &str, flake: &str) -> Command {
+    let mut command = Command::new("nix");
+    command.args([
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "flake",
+        operation,
+        "--json",
+        "--no-update-lock-file",
+        "--",
+        flake,
+    ]);
+    command
+}
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
-    let output = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "flake",
-            operation,
-            "--json",
-            "--no-update-lock-file",
-            flake,
-        ])
+    let output = flake_command(operation, flake)
         .stderr(Stdio::inherit())
         .output()
         .context("run native flake snapshot command")?;
@@ -683,7 +689,7 @@ fn main() -> Result<()> {
                 },
         } => {
             let (registry, _) = source_destination(&to)?;
-            let source = dump_tree(&path, compression)?;
+            let source = dump_nar(&mut tree_dump_command(&path), compression)?;
             println!("{}", runtime()?.block_on(registry.publish_source(source))?);
         }
         Commands::Source {
@@ -852,6 +858,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_source_operands_preserve_the_selection() {
+        for (path, operand) in [("my tree", "./my tree"), ("/tmp/my tree", "/tmp/my tree")] {
+            let command = tree_dump_command(Path::new(path));
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--dump", operand]);
+        }
+        for operation in ["metadata", "prefetch"] {
+            let flake = "path:./project?dir=app";
+            let command = flake_command(operation, flake);
+            let args = command.get_args().collect::<Vec<_>>();
+            assert_eq!(
+                &args[3..],
+                [operation, "--json", "--no-update-lock-file", "--", flake]
+            );
+        }
+    }
+
     #[test]
     fn source_destination_is_rejected_before_native_dump() {
         let netrc = tempfile::NamedTempFile::new().unwrap();

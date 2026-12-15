@@ -171,13 +171,13 @@ impl<'a> SourceRequest<'a> {
             .map(|s| source_hash(s).context(URI_MISMATCH))
             .transpose()?;
         let target = RegistryTarget::parse(reference, false)?;
-        ensure!(
-            target
-                .reference
-                .digest()
-                .is_none_or(|pin| pin.starts_with("sha256:")),
-            "expected matching SHA-256 manifest digest"
-        );
+        if let Some(pin) = target.reference.digest() {
+            // The OCI parser already checks hex syntax and length.
+            ensure!(
+                pin.starts_with("sha256:") && !pin.bytes().any(|b| b.is_ascii_uppercase()),
+                "expected matching SHA-256 manifest digest"
+            );
+        }
         Ok(Self { target, hash })
     }
 
@@ -231,6 +231,16 @@ pub(super) struct ResolvedSource {
     data: Option<String>,
 }
 
+fn check_source_nar_size(size: u64) -> Result<()> {
+    // The smallest NAR is an empty directory: magic, "(", "type", "directory", ")".
+    // Each field has an eight-byte length and an eight-byte-aligned body.
+    ensure!(
+        size >= 96 && size.is_multiple_of(8),
+        "invalid source narSize"
+    );
+    Ok(())
+}
+
 impl ResolvedSource {
     pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
         let standalone = !matches!(mode, SourceRead::Native { .. });
@@ -253,6 +263,9 @@ impl ResolvedSource {
             "unsupported legacy source config"
         );
         ensure!(layer.size > 0, "empty source layer");
+        if compression == Compression::None {
+            check_source_nar_size(layer.size as u64)?;
+        }
         // A declaration may disprove a lock. Only Nix can accept the fetched object.
         if let (Compression::None, Some(hash)) = (compression, uri_hash) {
             let declared = descriptor_identity(layer, None)?;
@@ -302,6 +315,7 @@ impl ResolvedSource {
             }
             if compression != Compression::None {
                 let size = streaming::SourceSize::new(expected_size)?;
+                check_source_nar_size(expected_size)?;
                 let expected_hash =
                     expected_hash.context("decoded source NAR identity mismatch")?;
                 let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
@@ -418,12 +432,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_source_declarations_stop_before_payloads() {
+    fn source_pins_require_lowercase_sha256_hex() {
+        for tag in ["", ":fixture"] {
+            let reference = format!(
+                "oci://registry.example/source{tag}@sha256:{}",
+                "a1".repeat(32)
+            );
+            SourceRequest::parse(&reference, None).unwrap();
+            let mixed = reference.replacen("a1", "A1", 1);
+            assert!(SourceRequest::parse(&mixed, None).is_err());
+        }
+    }
+
+    #[test]
+    fn impossible_layer_sizes_stop_before_external_config() {
         let rt = runtime().unwrap();
-        for compression in [Compression::None, Compression::Xz, Compression::Zstd] {
-            let layer = artifact::config_descriptor(compression.media_type(), b"").unwrap();
-            let (inline, _) =
-                artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer, b"unused").unwrap();
+        let check = |kind, media_type, size, expected: &str| {
+            let layer = artifact::config_descriptor(media_type, &vec![0; size]).unwrap();
+            let (inline, _) = artifact::encode_manifest(SOURCE, kind, layer, b"unused").unwrap();
             let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
             let (repo, server) = crate::tests::registry_responses(vec![(
                 "GET",
@@ -433,8 +459,21 @@ mod tests {
             let error = rt
                 .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
                 .unwrap_err();
-            assert_eq!(error.to_string(), "empty source layer");
+            assert_eq!(error.to_string(), expected);
             server.join().unwrap();
+        };
+        for compression in [Compression::None, Compression::Xz, Compression::Zstd] {
+            check(
+                SOURCE_CONFIG_V2,
+                compression.media_type(),
+                0,
+                "empty source layer",
+            );
+        }
+        for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
+            for size in [88, 97] {
+                check(kind, NAR, size, "invalid source narSize");
+            }
         }
     }
 
@@ -499,6 +538,8 @@ mod tests {
             let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
             for (size, expected) in [
                 (0, "invalid source narSize"),
+                (88, "invalid source narSize"),
+                (97, "invalid source narSize"),
                 (u64::MAX, "source narSize is too large"),
             ] {
                 let config = serde_json::json!({"version":2,"narSize":size,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="});
