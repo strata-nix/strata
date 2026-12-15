@@ -607,18 +607,6 @@ fn source_reference(reference: &str) -> Result<(&str, Option<String>)> {
     }
     Ok((transport, nar_hash))
 }
-fn fetched_source(
-    policy: strata::NarRecoverySettings,
-    reference: &str,
-    settings: &TransportSettings,
-) -> Result<(std::fs::File, String)> {
-    let (transport, expected) = source_reference(reference)?;
-    runtime()?.block_on(policy.read(strata::source_get_checked(
-        transport,
-        settings,
-        expected.as_deref(),
-    )))
-}
 fn login_username(value: Option<String>) -> Result<String> {
     if let Some(value) = value {
         ensure!(!value.is_empty(), "username is required");
@@ -704,8 +692,10 @@ fn main() -> Result<()> {
         Commands::Source {
             command: SourceCommand::Fetch { reference },
         } => {
+            let (transport, expected) = source_reference(&reference)?;
+            let request = strata::SourceRequest::parse(transport, expected.as_deref())?;
             let (settings, policy, _, _) = transport_settings()?;
-            let (mut file, digest) = fetched_source(policy, &reference, &settings)?;
+            let (mut file, digest) = runtime()?.block_on(policy.read(request.read(&settings)))?;
             std::io::copy(&mut file, &mut std::io::stdout().lock())?;
             eprintln!("{digest}");
         }
@@ -806,12 +796,9 @@ fn main() -> Result<()> {
         Commands::Cache {
             command: CacheCommand::Get { repository, key },
         } => {
+            let request = strata::CacheRead::parse(&repository, &key)?;
             let (settings, policy, _, _) = transport_settings()?;
-            let content = runtime()?.block_on(policy.read(strata::cache_read(
-                &repository,
-                &settings,
-                &key,
-            )))?;
+            let content = runtime()?.block_on(policy.read(request.read(&settings)))?;
             let mut stdout = std::io::stdout().lock();
             match content {
                 strata::CacheContent::Metadata(bytes) => stdout.write_all(&bytes)?,
@@ -1038,6 +1025,20 @@ mod tests {
         let credentials = ["--username", "user", "--password-stdin"];
         let cli = Cli::try_parse_from(login.into_iter().chain(credentials)).unwrap();
         validate_login_input(&cli.command, false).unwrap();
+    }
+    #[test]
+    fn invalid_source_attributes_are_rejected_locally() {
+        for query in [
+            "unsupported=value",
+            "narHash=one&narHash=two",
+            "narHash",
+            "%ff=value",
+            "narHash=%ff",
+        ] {
+            assert!(
+                source_reference(&format!("oci://registry.example/source:tag?{query}")).is_err()
+            );
+        }
     }
     #[test]
     fn returned_source_uri_attributes() {

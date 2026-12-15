@@ -52,7 +52,9 @@ mod native;
 mod source;
 pub use cache::*;
 pub use native::*;
-pub use source::{PreparedSource, source_get, source_get_checked, source_get_with_identity};
+pub use source::{
+    PreparedSource, SourceRequest, source_get, source_get_checked, source_get_with_identity,
+};
 
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
@@ -262,10 +264,6 @@ impl<'a> RegistryTarget<'a> {
             "cache access requires a repository without a tag or digest"
         );
         Ok(CacheDestination(self))
-    }
-
-    fn tagged(self, tag: String) -> Result<Self> {
-        Ok(self.repository()?.tagged(tag))
     }
 
     async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {

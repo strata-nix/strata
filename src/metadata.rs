@@ -83,7 +83,7 @@ async fn callback_text(
         Key::NarInfo(hash) => narinfo_text(repository, settings, hash, Some(pool)).await,
         Key::Realisation(key) => Ok(String::from_utf8(
             cache_objects::get_bytes(
-                repository,
+                crate::RegistryTarget::parse(repository, true)?.repository()?,
                 settings,
                 key,
                 cache_objects::Kind::Realisation,

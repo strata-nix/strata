@@ -677,6 +677,33 @@ fn registry_native_cache_write() {
         .read_to_end(&mut read)
         .unwrap();
     assert_eq!(read, nar);
+    for (side_key, bytes) in [
+        (key.replace(".narinfo", ".ls"), b"listing".as_slice()),
+        (
+            format!(
+                "log/{}",
+                f["StorePath"].strip_prefix("/nix/store/").unwrap()
+            ),
+            b"build log",
+        ),
+    ] {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(bytes).unwrap();
+        rt.block_on(cache_put(
+            &repository,
+            &netrc_file,
+            &side_key,
+            file,
+            bytes.len(),
+        ))
+        .unwrap();
+        let mut actual = Vec::new();
+        rt.block_on(cache_get(&repository, &netrc_file, &side_key))
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(actual, bytes);
+    }
     let mut stored = String::new();
     rt.block_on(cache_get(&repository, &netrc_file, key))
         .unwrap()
@@ -1033,6 +1060,34 @@ pub(crate) fn registry_responses(
 }
 
 #[test]
+fn cache_reads_are_admitted_before_configuration_or_credentials() {
+    let repository = "oci://registry.example/cache";
+    for (repo, key, error) in [
+        (repository, "unsupported", "unsupported cache key"),
+        (repository, "invalid.narinfo", "invalid Nix store hash"),
+        (repository, "nar/invalid.nar", "invalid NAR blob key"),
+        (
+            "oci://registry.example/cache:tag",
+            "00000000000000000000000000000000.narinfo",
+            "cache access requires a repository without a tag or digest",
+        ),
+    ] {
+        assert_eq!(
+            CacheRead::parse(repo, key).err().unwrap().to_string(),
+            error
+        );
+    }
+    for key in [
+        "00000000000000000000000000000000.narinfo",
+        "00000000000000000000000000000000.ls",
+        "log/00000000000000000000000000000000-fixture",
+        "nar/0000000000000000000000000000000000000000000000000000000000000000-1.nar",
+    ] {
+        CacheRead::parse(repository, key).unwrap();
+    }
+}
+
+#[test]
 fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_failure() {
     let raw = nar::regular_file();
     let layer = artifact::config_descriptor(NAR, &raw).unwrap();
@@ -1112,6 +1167,11 @@ fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
 
 #[test]
 fn plain_receipt_checks_both_native_identities_before_availability() {
+    check_plain_receipts(false);
+    check_plain_receipts(true);
+}
+
+fn check_plain_receipts(external: bool) {
     for (hash_matches, size, file_matches, ending, status) in [
         (false, 7, None, "\n", None),
         (true, 8, None, "\n", None),
@@ -1148,7 +1208,16 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
         let closure = NativeClosure::parse(&serde_json::to_vec(&local).unwrap(), &[path]).unwrap();
         let (manifest, _) =
             artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
-        let mut replies = vec![("GET", 200, manifest)];
+        let mut replies = if external {
+            let parsed: OciImageManifest = serde_json::from_slice(&manifest).unwrap();
+            let mut replies = vec![("GET", 200, serde_json::to_vec(&parsed).unwrap())];
+            if hash_matches && size == 7 {
+                replies.push(("GET", 200, text.into_bytes()));
+            }
+            replies
+        } else {
+            vec![("GET", 200, manifest)]
+        };
         if let Some(status) = status {
             replies.push(("HEAD", status, b"fixture".to_vec()));
         }

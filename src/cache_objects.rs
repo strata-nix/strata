@@ -109,14 +109,23 @@ pub(crate) async fn put(
     encoded: Option<crate::FileIdentity>,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    let descriptor = match encoded {
+    let descriptor = match &encoded {
         // Of the auxiliary keys, only build logs reach the native spool.
         Some(identity) => identity.descriptor(LOG)?,
         None if kind.is_metadata() => metadata_identity(&mut file)?.descriptor(METADATA)?,
         None => crate::interrupt::identity(&mut file)?.descriptor(LOG)?,
     };
     let r = repository.tagged(tag(key)).open(settings, pool).await?;
-    r.upload_blob(file, &descriptor).await?;
+    crate::interrupt::check()?;
+    if !r.available(&descriptor).await? {
+        // Inspected files were rewound. Callback spools are still at EOF.
+        if encoded.is_some() {
+            file.rewind()?;
+        }
+        r.transport
+            .push_positioned_blob_file(&r.reference, file, &descriptor)
+            .await?;
+    }
     r.publish_metadata(
         ARTIFACT,
         CONFIG,
@@ -154,16 +163,13 @@ pub(crate) async fn put_bytes(
 }
 
 async fn object_manifest(
-    repository: &str,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     media_type: &str,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, oci_transport::OciImageManifest, Option<String>)> {
-    let r = crate::RegistryTarget::parse(repository, pool.is_some())?
-        .tagged(tag(key))?
-        .open(settings, pool)
-        .await?;
+    let r = repository.tagged(tag(key)).open(settings, pool).await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[media_type])
         .await?;
@@ -192,7 +198,7 @@ async fn check_config(
 }
 
 pub(crate) async fn get_bytes(
-    repository: &str,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -214,6 +220,7 @@ pub(crate) async fn exists_verified(
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
+    let repository = crate::RegistryTarget::parse(repository, pool.is_some())?.repository()?;
     let metadata = kind.is_metadata();
     let media_type = if metadata { METADATA } else { LOG };
     let (r, manifest, data) = object_manifest(repository, settings, key, media_type, pool).await?;
@@ -230,7 +237,7 @@ pub(crate) async fn exists_verified(
 }
 
 pub(crate) async fn get_build_log(
-    repository: &str,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     pool: Option<&ReadPool>,
@@ -354,9 +361,15 @@ mod tests {
         ]);
         let settings = TransportSettings::default();
         crate::runtime().unwrap().block_on(async {
-            let read = get_bytes(&repo, &settings, key, kind, None)
-                .await
-                .unwrap_err();
+            let read = get_bytes(
+                crate::CacheDestination::parse(&repo).unwrap(),
+                &settings,
+                key,
+                kind,
+                None,
+            )
+            .await
+            .unwrap_err();
             let exists = exists_verified(&repo, &settings, key, kind, None)
                 .await
                 .unwrap_err();
@@ -448,13 +461,16 @@ mod tests {
                         crate::RegistryTarget::parse(&format!("{repository}:{tag}"), false)
                             .unwrap()
                             .reference;
-                    assert_eq!(target().tagged(tag).unwrap().reference, expected);
+                    assert_eq!(
+                        target().repository().unwrap().tagged(tag).reference,
+                        expected
+                    );
                 }
                 for suffix in [":latest".into(), format!("@sha256:{}", "0".repeat(64))] {
                     assert!(
                         crate::RegistryTarget::parse(&format!("{repository}{suffix}"), native)
                             .unwrap()
-                            .tagged("0".repeat(32))
+                            .repository()
                             .is_err()
                     );
                 }

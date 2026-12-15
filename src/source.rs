@@ -143,9 +143,45 @@ pub async fn source_get_checked(
     settings: &TransportSettings,
     uri_hash: Option<&str>,
 ) -> Result<(File, String)> {
-    let (source, id) = resolve(reference, settings).await?;
-    let (file, _) = source.fetch(SourceRead::Standalone(uri_hash)).await?;
-    Ok((file, id))
+    SourceRequest::parse(reference, uri_hash)?
+        .read(settings)
+        .await
+}
+
+const URI_MISMATCH: &str = "source narHash does not match fetched native NAR";
+
+// Standalone source declarations must match FileIdentity::sri() exactly.
+fn source_hash(value: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    let mut hash = [0; 32];
+    let n = base64::engine::general_purpose::STANDARD
+        .decode_slice(value.strip_prefix("sha256-")?, &mut hash)
+        .ok()?;
+    (n == hash.len()).then_some(hash)
+}
+
+pub struct SourceRequest<'a> {
+    target: RegistryTarget<'a>,
+    hash: Option<[u8; 32]>,
+}
+
+impl<'a> SourceRequest<'a> {
+    pub fn parse(reference: &'a str, uri_hash: Option<&str>) -> Result<Self> {
+        let hash = uri_hash
+            .map(|s| source_hash(s).context(URI_MISMATCH))
+            .transpose()?;
+        Ok(Self {
+            target: RegistryTarget::parse(reference, false)?,
+            hash,
+        })
+    }
+
+    pub async fn read(self, settings: &TransportSettings) -> Result<(File, String)> {
+        let registry = self.target.open(settings, None).await?;
+        let (source, id) = resolve_registry(registry).await?;
+        let (file, _) = source.fetch(SourceRead::Standalone(self.hash)).await?;
+        Ok((file, id))
+    }
 }
 
 pub async fn source_get_with_identity(
@@ -157,9 +193,9 @@ pub async fn source_get_with_identity(
     Ok((file, id, identity.context("missing source identity")?))
 }
 
-pub(super) enum SourceRead<'a> {
+pub(super) enum SourceRead {
     Native,
-    Standalone(Option<&'a str>),
+    Standalone(Option<[u8; 32]>),
     WithIdentity,
 }
 
@@ -173,7 +209,10 @@ pub(super) async fn resolve(
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<(ResolvedSource, String)> {
-    let r = Registry::open(reference, settings, None).await?;
+    resolve_registry(Registry::open(reference, settings, None).await?).await
+}
+
+async fn resolve_registry(r: Registry) -> Result<(ResolvedSource, String)> {
     let (m, id, data) = r
         .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
         .await?;
@@ -186,7 +225,7 @@ pub(super) async fn resolve(
 }
 
 impl ResolvedSource {
-    pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
+    pub(super) async fn fetch(self, mode: SourceRead) -> Result<(File, Option<FileIdentity>)> {
         let (standalone, uri_hash, return_identity) = match mode {
             SourceRead::Native => (false, None, false),
             SourceRead::Standalone(hash) => (true, hash, false),
@@ -204,11 +243,10 @@ impl ResolvedSource {
             !legacy || compression == Compression::None,
             "unsupported legacy source config"
         );
-        const URI_MISMATCH: &str = "source narHash does not match fetched native NAR";
         // Only raw layers can bind a URI before config retrieval.
         if let (Compression::None, Some(hash)) = (compression, uri_hash) {
             let declared = descriptor_identity(layer, None)?;
-            ensure!(hash == declared.sri(), URI_MISMATCH);
+            ensure!(hash == declared.hash, URI_MISMATCH);
         }
         let config: serde_json::Value =
             serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
@@ -234,17 +272,20 @@ impl ResolvedSource {
                 .get("narHash")
                 .and_then(|v| v.as_str())
                 .context("missing source narHash")?;
-            if let Some(hash) = uri_hash {
-                ensure!(hash == expected_hash, URI_MISMATCH);
+            let expected_hash = source_hash(expected_hash);
+            if uri_hash.is_some() {
+                ensure!(uri_hash == expected_hash, URI_MISMATCH);
             }
             if compression != Compression::None {
                 let size = streaming::SourceSize::new(expected_size)?;
+                let expected_hash =
+                    expected_hash.context("decoded source NAR identity mismatch")?;
                 let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
                     crate::streaming::decode_source_reader(reader, compression, size, standalone)
                 })
                 .await?;
                 ensure!(
-                    expected_hash == identity.sri(),
+                    expected_hash == identity.hash,
                     "decoded source NAR identity mismatch"
                 );
                 return Ok((raw, Some(identity)));
@@ -254,7 +295,7 @@ impl ResolvedSource {
             if uri_hash.is_none() {
                 let declared = descriptor_identity(layer, None)?;
                 ensure!(
-                    expected_hash == declared.sri(),
+                    expected_hash == Some(declared.hash),
                     "decoded source NAR identity mismatch"
                 );
                 Some(declared)
@@ -296,6 +337,67 @@ impl ResolvedSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_uri_hashes_stop_before_manifest_or_credentials() {
+        let rt = runtime().unwrap();
+        let settings = TransportSettings {
+            netrc_file: "/missing/source-test-netrc".into(),
+            ..Default::default()
+        };
+        for hash in [
+            "different",
+            "sha256-",
+            "sha256-YQ==",
+            "sha512-AAAA",
+            "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=",
+        ] {
+            let error = rt
+                .block_on(source_get_checked(
+                    "oci://registry.example/source:fixture",
+                    &settings,
+                    Some(hash),
+                ))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "source narHash does not match fetched native NAR"
+            );
+        }
+    }
+
+    #[test]
+    fn impossible_compressed_source_hash_stops_before_body() {
+        let rt = runtime().unwrap();
+        for compression in [Compression::Xz, Compression::Zstd] {
+            let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
+            let config = serde_json::json!({"version":2,"narSize":144,"narHash":"different"});
+            let config = serde_json::to_vec(&config).unwrap();
+            let (inline, _) =
+                artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer, &config).unwrap();
+            let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
+            for external_config in [false, true] {
+                let mut replies = vec![(
+                    "GET",
+                    200,
+                    if external_config {
+                        serde_json::to_vec(&external).unwrap()
+                    } else {
+                        inline.clone()
+                    },
+                )];
+                if external_config {
+                    replies.push(("GET", 200, config.clone()));
+                }
+                let (repo, server) = crate::tests::registry_responses(replies);
+                let error = rt
+                    .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "decoded source NAR identity mismatch");
+                server.join().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn legacy_compressed_source_stops_at_the_manifest() {

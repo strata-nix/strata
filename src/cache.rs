@@ -758,11 +758,7 @@ pub(super) async fn update_signatures(
     let (r, mut manifest, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool)
         .await
         .context("cannot read current signing target")?;
-    let previous = String::from_utf8(r.config_bytes(&manifest.config, data).await?)?;
-    let (old, existing) = signing_fields(&previous)?;
-    let compression = check_narinfo(&old, hash)?;
     let layer = &manifest.layers[0];
-    check_narinfo_layer(&old, compression, layer)?;
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
     ensure!(
@@ -774,14 +770,18 @@ pub(super) async fn update_signatures(
             },
         "signing conflict: current NAR layer differs"
     );
-    let mut candidate = f;
-    candidate.insert("URL", old["URL"]);
-    let rewritten =
-        signature_update(&previous, (old, existing), (candidate, proposed))?.into_bytes();
     ensure!(
         manifest.config.urls.is_none(),
         "signing cannot update external config URLs"
     );
+    let previous = String::from_utf8(r.config_bytes(&manifest.config, data).await?)?;
+    let (old, existing) = signing_fields(&previous)?;
+    let compression = check_narinfo(&old, hash)?;
+    check_narinfo_layer(&old, compression, layer, None)?;
+    let mut candidate = f;
+    candidate.insert("URL", old["URL"]);
+    let rewritten =
+        signature_update(&previous, (old, existing), (candidate, proposed))?.into_bytes();
     ensure!(
         r.available(layer).await?,
         "native NAR blob must be uploaded before narinfo"
@@ -1003,6 +1003,68 @@ pub enum CacheContent {
     File(File),
 }
 
+/// A locally parsed cache read. Configuration and credentials are needed only
+/// when the admitted request is executed.
+pub struct CacheRead<'a> {
+    repository: CacheDestination<'a>,
+    key: ReadKey<'a>,
+}
+enum ReadKey<'a> {
+    Nar(OciDescriptor),
+    SideFile(&'a str, cache_objects::Kind),
+    Narinfo(&'a str),
+}
+impl<'a> CacheRead<'a> {
+    pub fn parse(repository: &'a str, key: &'a str) -> Result<Self> {
+        Self::parse_native(repository, key, false)
+    }
+
+    fn parse_native(repository: &'a str, key: &'a str, native: bool) -> Result<Self> {
+        let object = if let Some(name) = key.strip_prefix("nar/") {
+            ReadKey::Nar(parse_nar_name(name)?.0)
+        } else if let Some(kind) = cache_objects::kind(key) {
+            ReadKey::SideFile(key, kind)
+        } else {
+            ReadKey::Narinfo(store_hash(
+                key.strip_suffix(".narinfo")
+                    .context("unsupported cache key")?,
+            )?)
+        };
+        Ok(Self {
+            repository: RegistryTarget::parse(repository, native)?.repository()?,
+            key: object,
+        })
+    }
+
+    pub async fn read(self, settings: &TransportSettings) -> Result<CacheContent> {
+        self.read_with_pool(settings, None).await
+    }
+
+    async fn read_with_pool(
+        self,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<CacheContent> {
+        match self.key {
+            ReadKey::Nar(descriptor) => {
+                let r = self.repository.0.open(settings, pool).await?;
+                Ok(CacheContent::File(r.blob_optional_size(&descriptor).await?))
+            }
+            ReadKey::SideFile(key, cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
+                cache_objects::get_build_log(self.repository, settings, key, pool).await?,
+            )),
+            ReadKey::SideFile(key, kind) => Ok(CacheContent::Metadata(
+                cache_objects::get_bytes(self.repository, settings, key, kind, pool).await?,
+            )),
+            ReadKey::Narinfo(hash) => Ok(CacheContent::Metadata(
+                read_narinfo(self.repository, settings, hash, pool)
+                    .await?
+                    .into_bytes(),
+            )),
+        }
+    }
+}
+
 pub async fn cache_read(
     repository: &str,
     settings: &TransportSettings,
@@ -1040,23 +1102,20 @@ pub async fn cache_get_bytes(
         kind != Some(cache_objects::Kind::BuildLog),
         "unbounded cache payload requires a file"
     );
-    metadata_bytes(repository, settings, key, kind, None).await
-}
-
-async fn metadata_bytes(
-    repository: &str,
-    settings: &TransportSettings,
-    key: &str,
-    kind: Option<cache_objects::Kind>,
-    pool: Option<&ReadPool>,
-) -> Result<Vec<u8>> {
     if let Some(kind) = kind {
-        return cache_objects::get_bytes(repository, settings, key, kind, pool).await;
+        return cache_objects::get_bytes(
+            CacheDestination::parse(repository)?,
+            settings,
+            key,
+            kind,
+            None,
+        )
+        .await;
     }
     let hash = key
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
-    Ok(narinfo_text(repository, settings, store_hash(hash)?, pool)
+    Ok(narinfo_text(repository, settings, store_hash(hash)?, None)
         .await?
         .into_bytes())
 }
@@ -1067,19 +1126,9 @@ pub(super) async fn cache_get_read(
     key: &str,
     pool: Option<&ReadPool>,
 ) -> Result<CacheContent> {
-    if let Some(name) = key.strip_prefix("nar/") {
-        let (d, _) = parse_nar_name(name)?;
-        let r = CacheDestination::open(repository, settings, pool).await?;
-        return Ok(CacheContent::File(r.blob_optional_size(&d).await?));
-    }
-    match cache_objects::kind(key) {
-        Some(cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
-            cache_objects::get_build_log(repository, settings, key, pool).await?,
-        )),
-        kind => Ok(CacheContent::Metadata(
-            metadata_bytes(repository, settings, key, kind, pool).await?,
-        )),
-    }
+    CacheRead::parse_native(repository, key, pool.is_some())?
+        .read_with_pool(settings, pool)
+        .await
 }
 
 pub(super) async fn narinfo_text(
@@ -1088,12 +1137,17 @@ pub(super) async fn narinfo_text(
     hash: &str,
     pool: Option<&ReadPool>,
 ) -> Result<String> {
-    let (r, m, data) = narinfo_manifest(
-        RegistryTarget::parse(repository, pool.is_some())?.tagged(hash.into())?,
-        settings,
-        pool,
-    )
-    .await?;
+    let repository = RegistryTarget::parse(repository, pool.is_some())?.repository()?;
+    read_narinfo(repository, settings, hash, pool).await
+}
+
+async fn read_narinfo(
+    repository: CacheDestination<'_>,
+    settings: &TransportSettings,
+    hash: &str,
+    pool: Option<&ReadPool>,
+) -> Result<String> {
+    let (r, m, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool).await?;
     checked_narinfo(&r, &m, data, hash, pool.is_some()).await
 }
 
@@ -1114,7 +1168,7 @@ async fn checked_narinfo(
     } else {
         let f = fields(&text)?;
         let compression = check_narinfo(&f, hash)?;
-        check_narinfo_layer(&f, compression, &m.layers[0])?;
+        check_narinfo_layer(&f, compression, &m.layers[0], None)?;
     }
     Ok(text)
 }
@@ -1148,6 +1202,7 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
         file_size,
         file_hash,
         layer,
+        None,
     )?;
     Ok(())
 }
@@ -1166,13 +1221,15 @@ fn check_narinfo_layer(
     f: &BTreeMap<&str, &str>,
     compression: Compression,
     descriptor: &OciDescriptor,
-) -> Result<Option<[u8; 32]>> {
+    decoded: Option<[u8; 32]>,
+) -> Result<()> {
     check_layer(
         compression,
         f.get("URL").copied(),
         f.get("FileSize").copied(),
         f.get("FileHash").copied(),
         descriptor,
+        decoded,
     )
 }
 fn check_layer(
@@ -1181,7 +1238,8 @@ fn check_layer(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-) -> Result<Option<[u8; 32]>> {
+    decoded: Option<[u8; 32]>,
+) -> Result<()> {
     ensure!(
         compression == Compression::from_media_type(&descriptor.media_type)?,
         "cache layer compression mismatch"
@@ -1190,7 +1248,7 @@ fn check_layer(
         url == Some(nar_key(descriptor).as_str()),
         "NAR URL does not match OCI descriptor"
     );
-    check_file_fields(size, hash, descriptor)
+    check_file_fields(size, hash, descriptor, decoded)
 }
 
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
@@ -1226,15 +1284,17 @@ pub(super) fn validate_cache_descriptor(
         f.get("FileSize").copied(),
         f.get("FileHash").copied(),
         descriptor,
+        None,
     )?;
     Ok(())
 }
-// Return the descriptor identity only when FileHash required decoding it.
+// Plain receipts already decoded and checked the verified descriptor identity.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-) -> Result<Option<[u8; 32]>> {
+    decoded: Option<[u8; 32]>,
+) -> Result<()> {
     if let Some(size) = size {
         ensure!(
             size.parse::<u64>()? == descriptor.size as u64,
@@ -1242,14 +1302,14 @@ fn check_file_fields(
         );
     }
     let Some(value) = hash else {
-        return Ok(None);
+        return Ok(());
     };
-    let decoded = sha256(&descriptor.digest)?;
+    let decoded = decoded.map_or_else(|| sha256(&descriptor.digest), Ok)?;
     ensure!(
         sha256(value)? == decoded,
         "cache FileHash descriptor mismatch"
     );
-    Ok(Some(decoded))
+    Ok(())
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1346,19 +1406,22 @@ impl Registry {
             hash.into(),
         );
         let (manifest, digest, data) = self.manifest_at(&reference, CACHE, &[NARINFO]).await?;
+        let layer = &manifest.layers[0];
+        let decoded = if layer.media_type == NAR {
+            let decoded = sha256(&layer.digest)?;
+            ensure!(
+                layer.size as u64 == expected.nar_size && decoded == expected.nar_hash,
+                "plain NAR descriptor differs from native identity for {path}"
+            );
+            Some(decoded)
+        } else {
+            None
+        };
         let text = String::from_utf8(self.config_bytes(&manifest.config, data).await?)?;
         let f = narinfo_syntax::receipt_fields(&text)?;
         expected.check(&path, &f)?;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-        let layer = &manifest.layers[0];
-        let decoded = check_narinfo_layer(&f, codec, layer)?;
-        if codec == Compression::None {
-            ensure!(
-                layer.size as u64 == expected.nar_size
-                    && decoded.map_or_else(|| sha256(&layer.digest), Ok)? == expected.nar_hash,
-                "plain NAR descriptor differs from native identity for {path}"
-            );
-        }
+        check_narinfo_layer(&f, codec, layer, decoded)?;
         ensure!(
             self.available(layer).await?,
             "published NAR unavailable for {path}"
@@ -2384,6 +2447,74 @@ mod tempfile_followup_tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "cannot read current signing target");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn signing_manifest_rejections_skip_external_config_reads() {
+        let hash = "00000000000000000000000000000000";
+        let layer =
+            artifact::config_descriptor(Compression::Zstd.media_type(), b"fixture").unwrap();
+        let previous = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: 3\nSig: old:b2xk\n",
+            nar_key(&layer),
+            digest(b"nar")
+        );
+        let rewritten = format!("{previous}Sig: new:bmV3\n");
+        for rejection in [Some("digest"), Some("size"), Some("urls"), None] {
+            let mut config = artifact::config_descriptor(NARINFO, previous.as_bytes()).unwrap();
+            if rejection == Some("urls") {
+                config.urls = Some(vec!["https://fixture.invalid/config".into()]);
+            }
+            // Serialize without embedded data so an attempted config read is visible.
+            let manifest = serde_json::to_vec(&OciImageManifest {
+                schema_version: 2,
+                media_type: Some(MANIFEST.into()),
+                artifact_type: Some(CACHE.into()),
+                config,
+                layers: vec![layer.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            let mut named = layer.clone();
+            if rejection == Some("digest") {
+                named.digest = digest(b"other");
+            }
+            if rejection == Some("size") {
+                named.size += 1;
+            }
+            let proposed = rewritten.replace(&nar_key(&layer), &nar_key(&named));
+            let mut replies = vec![("GET", 200, manifest)];
+            if rejection.is_none() {
+                replies.extend([
+                    ("GET", 200, previous.as_bytes().to_vec()),
+                    ("HEAD", 200, b"fixture".to_vec()),
+                    ("HEAD", 200, rewritten.as_bytes().to_vec()),
+                    ("PUT", 201, vec![]),
+                ]);
+            }
+            let (repo, server) = crate::tests::registry_responses(replies);
+            let result = runtime().unwrap().block_on(update_signatures(
+                CacheDestination::parse(&repo).unwrap(),
+                &Default::default(),
+                hash,
+                proposed.into_bytes(),
+                None,
+            ));
+            if let Some(rejection) = rejection {
+                let error = result.unwrap_err();
+                let expected = if rejection == "urls" {
+                    "external config URLs"
+                } else {
+                    "current NAR layer differs"
+                };
+                assert!(error.to_string().contains(expected), "{error:#}");
+            } else {
+                result.unwrap();
+            }
+            // Rejected cases serve one manifest GET. Accepted signing serves
+            // that GET, one config GET, two HEADs and the manifest PUT.
+            server.join().unwrap();
+        }
     }
 
     #[test]
