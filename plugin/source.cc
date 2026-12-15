@@ -181,9 +181,17 @@ struct OCIInputScheme final : InputScheme {
                 return finish(cached->storePath, reference, true);
         }
         int32_t rawFd = -1;
-        auto status = strata::fetch_source(**session, probe, std::move(result.source), rawFd);
+        rust::Slice<const uint8_t> lock;
+        if (expected)
+            lock = {expected->hash, expected->hashSize};
+        rust::String mismatch;
+        auto status = strata::fetch_source(**session, probe, std::move(result.source), lock, mismatch, rawFd);
         AutoCloseFD fd(rawFd);
         checkInterrupt();
+        if (!mismatch.empty()) {
+            input.attrs["narHash"] = std::string(mismatch);
+            Input::checkLocks(original, input);
+        }
         if (status.code != 0)
             throw Error("Strata OCI transfer failed: %s", status.message.empty() ? "object unavailable" : status.message.c_str());
         if (!fd)

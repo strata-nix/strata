@@ -62,12 +62,20 @@ int main()
         assert(std::string(source.status.message).find("interrupted") != std::string::npos);
 
         int32_t fd = -1;
-        auto status = strata::fetch_source(*session, probe, std::move(source.source), fd);
+        rust::String mismatch;
+        auto status = strata::fetch_source(*session, probe, std::move(source.source), {}, mismatch, fd);
         assert(status.code == -1 && fd == -1);
         assert(std::string(status.message).find("missing resolved source") != std::string::npos);
 
         Unread input;
         auto key = std::string("nar/") + std::string(52, '0') + ".nar.zst";
+        auto invalid = settings;
+        invalid.netrc_file = bytes("/ordinary/invalid-\xff");
+        for (auto name : {key, std::string(32, '0') + ".narinfo"}) {
+            auto rejected = strata::cache_put(*session, probe, bytes("oci://example.invalid/cache"),
+                invalid, bytes(name), input, 0, false);
+            assert(rejected.code == -1 && std::string(rejected.message).find("utf-8") != std::string::npos);
+        }
         auto file = std::tmpfile();
         assert(file);
         for (auto suffix : {std::string(":latest"), std::string("@sha256:") + std::string(64, 'a')}) {

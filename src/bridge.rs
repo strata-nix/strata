@@ -80,6 +80,8 @@ pub(crate) mod ffi {
             session: &CacheReadSession,
             probe: &Interrupt,
             source: Box<SourceSlot>,
+            expected: &[u8],
+            mismatch: &mut String,
             fd: &mut i32,
         ) -> Status;
         fn cache_has(
@@ -244,13 +246,10 @@ pub(super) fn source_result(
     let mut source = Box::new(SourceSlot(None));
     let mut digest = String::new();
     let status = call(|| {
+        let request = crate::SourceRequest::parse(text(reference)?, None)?;
         let settings = settings.owned(session)?;
-        let (resolved, id) = session.run_sync(
-            probe,
-            session
-                .recovery
-                .run(crate::source::resolve(text(reference)?, &settings)),
-        )?;
+        let (resolved, id) =
+            session.run_sync(probe, session.recovery.run(request.resolve(&settings)))?;
         digest = id;
         source.0 = Some(resolved);
         Ok(())
@@ -266,15 +265,22 @@ fn fetch_source(
     session: &CacheReadSession,
     probe: &Interrupt,
     source: Box<SourceSlot>,
+    expected: &[u8],
+    mismatch: &mut String,
     fd: &mut i32,
 ) -> Status {
     call(|| {
         let source = source.0.context("missing resolved source")?;
+        let expected = if expected.is_empty() {
+            None
+        } else {
+            Some(expected.try_into()?)
+        };
         let (file, _) = session.run_sync(
             Some(probe),
             session
                 .recovery
-                .run(source.fetch(crate::source::SourceRead::Native)),
+                .run(source.fetch(crate::source::SourceRead::Native { expected, mismatch })),
         )?;
         *fd = file.into_raw_fd();
         Ok(())
@@ -378,6 +384,7 @@ fn cache_put(
         let key = text(key)?;
         let repository = crate::CacheDestination::parse(text(repository)?)?;
         let key = crate::cache::WriteKey::parse(key)?;
+        let settings = settings.owned(session)?;
         if key.metadata() {
             let bytes = native::read_metadata_upload(
                 |data, count| source.as_mut().read(data, count),
@@ -391,7 +398,7 @@ fn cache_put(
                     Some(probe),
                     session.recovery.scope(crate::cache::update_signatures(
                         repository,
-                        &settings.owned(session)?,
+                        &settings,
                         hash,
                         bytes,
                         Some(&session.uploads.pool),
@@ -402,7 +409,7 @@ fn cache_put(
                 Some(probe),
                 session.recovery.scope(crate::cache::cache_put_bytes(
                     repository,
-                    &settings.owned(session)?,
+                    &settings,
                     key,
                     bytes,
                     Some(&session.uploads),
@@ -420,7 +427,7 @@ fn cache_put(
             Some(probe),
             session.recovery.scope(crate::cache::cache_put_file(
                 repository,
-                &settings.owned(session)?,
+                &settings,
                 key,
                 bytes,
                 Some(encoded),

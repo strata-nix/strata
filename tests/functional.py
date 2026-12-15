@@ -367,6 +367,20 @@ else:
         ordinary_hash = run("nix", "hash", "path", "--sri", str(ordinary))
         assert source_layer["raw_nar_hash"] == ordinary_hash
         expression = "(builtins.fetchTree { type = \"oci\"; url = " + json.dumps(uncompressed_ref) + "; }).narHash"
+        wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+        def reject_source_lock(expr, expected):
+            mismatch = expr.replace("; }", '; narHash = "' + wrong + '"; }')
+            offset = (root / "registry.log").stat().st_size
+            rejected = subprocess.run(["nix", "eval", "--impure", "--raw", "--expr", mismatch],
+                                      text=True, capture_output=True)
+            # Determinate marks this fetchTree input final. Upstream checks a non-final input.
+            assert rejected.returncode == (1 if os.environ["STRATA_VARIANT"] == "determinate" else 102), rejected.stderr
+            assert wrong in rejected.stderr and expected in rejected.stderr, rejected.stderr
+            requests = (root / "registry.log").read_bytes()[offset:]
+            assert b"/manifests/" in requests and b"/blobs/" not in requests, requests
+
+        reject_source_lock(expression, ordinary_hash)
         assert run("nix", "eval", "--raw", "--expr", expression) == ordinary_hash
         # The tag must resolve on each evaluation, but the verified digest
         # already has a rooted native object from the pinned fetch above.
@@ -376,13 +390,7 @@ else:
         assert run("nix", "eval", "--impure", "--raw", "--expr", mutable) == ordinary_hash
         requests = (root / "registry.log").read_bytes()[offset:]
         assert b"/manifests/ordinary-none" in requests and b"/blobs/" not in requests
-        wrong = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        mismatch = mutable.replace("; }", '; narHash = "' + wrong + '"; }')
-        rejected = subprocess.run(["nix", "eval", "--impure", "--raw", "--expr", mismatch],
-                                  text=True, capture_output=True)
-        # Determinate marks this fetchTree input final. Upstream checks a non-final input.
-        assert rejected.returncode == (1 if os.environ["STRATA_VARIANT"] == "determinate" else 102), rejected.stderr
-        assert wrong in rejected.stderr and ordinary_hash in rejected.stderr, rejected.stderr
+        reject_source_lock(mutable, ordinary_hash)
         source_fetch_matches(ordinary_ref, ordinary)
         # A final tag must retain its URL even on the first native import.
         cold = root / "final-tag"
@@ -391,6 +399,7 @@ else:
         final_tag = source_repo + ":final-tag"
         run("strata", "source", "publish", "--to", final_tag, str(cold))
         final_hash = run("nix", "hash", "path", "--sri", str(cold))
+        reject_source_lock(mutable.replace(tag, final_tag), final_hash)
         locked = mutable.replace(tag, final_tag).replace("; }", '; narHash = "' + final_hash + '"; }')
         offset = (root / "registry.log").stat().st_size
         assert run("nix", "eval", "--impure", "--raw", "--expr", locked) == final_hash

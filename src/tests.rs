@@ -1416,6 +1416,46 @@ fn cache_publication_rejects_selectors_before_consuming_input() {
 }
 
 #[test]
+fn callback_upload_settings_reject_before_consuming_input() {
+    let invalid = c"/ordinary/invalid-\xff".as_ptr();
+    let empty = c"".as_ptr();
+    let repository = c"oci+http://127.0.0.1:1/cache";
+    for (netrc_file, ca_file) in [(invalid, empty), (empty, invalid)] {
+        let settings = StrataTransportSettings {
+            netrc_file,
+            ca_file,
+            connect_timeout: 1,
+            stalled_download_timeout: 1,
+        };
+        for key in [
+            format!("{}.narinfo", "0".repeat(32)),
+            format!("nar/{}.nar.zst", "0".repeat(52)),
+            format!("log/{}-fixture", "0".repeat(32)),
+        ] {
+            let key = CString::new(key).unwrap();
+            let mut input = std::io::Cursor::new(b"ordinary callback fixture".to_vec());
+            let mut message = std::ptr::null_mut();
+            unsafe {
+                let code = strata_cache_put(
+                    repository.as_ptr(),
+                    &settings,
+                    key.as_ptr(),
+                    Some(cursor_source),
+                    std::ptr::from_mut(&mut input).cast(),
+                    0,
+                    &mut message,
+                );
+                assert_eq!(code, -1);
+                assert!(!message.is_null());
+                assert!(CStr::from_ptr(message).to_str().unwrap().contains("utf-8"));
+                strata_free(message);
+            }
+            assert_eq!(input.position(), 0);
+        }
+    }
+}
+
+#[test]
 fn callback_spool_rejects_wrong_key_before_decode() {
     let encoded = zstd::stream::encode_all(nar::regular_file().as_slice(), 3).unwrap();
     let mut input = std::io::Cursor::new(encoded);

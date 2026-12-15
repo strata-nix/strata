@@ -170,16 +170,37 @@ impl<'a> SourceRequest<'a> {
         let hash = uri_hash
             .map(|s| source_hash(s).context(URI_MISMATCH))
             .transpose()?;
-        Ok(Self {
-            target: RegistryTarget::parse(reference, false)?,
-            hash,
-        })
+        let target = RegistryTarget::parse(reference, false)?;
+        ensure!(
+            target
+                .reference
+                .digest()
+                .is_none_or(|pin| pin.starts_with("sha256:")),
+            "expected matching SHA-256 manifest digest"
+        );
+        Ok(Self { target, hash })
+    }
+
+    pub(super) async fn resolve(
+        self,
+        settings: &TransportSettings,
+    ) -> Result<(ResolvedSource, String)> {
+        let r = self.target.open(settings, None).await?;
+        let (m, id, data) = r
+            .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
+            .await?;
+        let source = ResolvedSource {
+            registry: r,
+            manifest: m,
+            data,
+        };
+        Ok((source, id))
     }
 
     pub async fn read(self, settings: &TransportSettings) -> Result<(File, String)> {
-        let registry = self.target.open(settings, None).await?;
-        let (source, id) = resolve_registry(registry).await?;
-        let (file, _) = source.fetch(SourceRead::Standalone(self.hash)).await?;
+        let hash = self.hash;
+        let (source, id) = self.resolve(settings).await?;
+        let (file, _) = source.fetch(SourceRead::Standalone(hash)).await?;
         Ok((file, id))
     }
 }
@@ -188,13 +209,18 @@ pub async fn source_get_with_identity(
     reference: &str,
     settings: &TransportSettings,
 ) -> Result<(File, String, FileIdentity)> {
-    let (source, id) = resolve(reference, settings).await?;
+    let (source, id) = SourceRequest::parse(reference, None)?
+        .resolve(settings)
+        .await?;
     let (file, identity) = source.fetch(SourceRead::WithIdentity).await?;
     Ok((file, id, identity.context("missing source identity")?))
 }
 
-pub(super) enum SourceRead {
-    Native,
+pub(super) enum SourceRead<'a> {
+    Native {
+        expected: Option<[u8; 32]>,
+        mismatch: &'a mut String,
+    },
     Standalone(Option<[u8; 32]>),
     WithIdentity,
 }
@@ -205,31 +231,14 @@ pub(super) struct ResolvedSource {
     data: Option<String>,
 }
 
-pub(super) async fn resolve(
-    reference: &str,
-    settings: &TransportSettings,
-) -> Result<(ResolvedSource, String)> {
-    resolve_registry(Registry::open(reference, settings, None).await?).await
-}
-
-async fn resolve_registry(r: Registry) -> Result<(ResolvedSource, String)> {
-    let (m, id, data) = r
-        .manifest_with_config(SOURCE, &[SOURCE_CONFIG, SOURCE_CONFIG_V2])
-        .await?;
-    let source = ResolvedSource {
-        registry: r,
-        manifest: m,
-        data,
-    };
-    Ok((source, id))
-}
-
 impl ResolvedSource {
-    pub(super) async fn fetch(self, mode: SourceRead) -> Result<(File, Option<FileIdentity>)> {
-        let (standalone, uri_hash, return_identity) = match mode {
-            SourceRead::Native => (false, None, false),
-            SourceRead::Standalone(hash) => (true, hash, false),
-            SourceRead::WithIdentity => (true, None, true),
+    pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
+        let standalone = !matches!(mode, SourceRead::Native { .. });
+        let return_identity = matches!(mode, SourceRead::WithIdentity);
+        let (uri_hash, mismatch) = match mode {
+            SourceRead::Native { expected, mismatch } => (expected, Some(mismatch)),
+            SourceRead::Standalone(hash) => (hash, None),
+            SourceRead::WithIdentity => (None, None),
         };
         let Self {
             registry: r,
@@ -243,10 +252,16 @@ impl ResolvedSource {
             !legacy || compression == Compression::None,
             "unsupported legacy source config"
         );
-        // Only raw layers can bind a URI before config retrieval.
+        ensure!(layer.size > 0, "empty source layer");
+        // A declaration may disprove a lock. Only Nix can accept the fetched object.
         if let (Compression::None, Some(hash)) = (compression, uri_hash) {
             let declared = descriptor_identity(layer, None)?;
-            ensure!(hash == declared.hash, URI_MISMATCH);
+            if hash != declared.hash {
+                if let Some(out) = mismatch {
+                    *out = declared.sri();
+                }
+                bail!(URI_MISMATCH);
+            }
         }
         let config: serde_json::Value =
             serde_json::from_slice(&r.config_bytes(&m.config, data).await?)?;
@@ -268,13 +283,22 @@ impl ResolvedSource {
                 .get("narSize")
                 .and_then(|v| v.as_u64())
                 .context("missing source narSize")?;
-            let expected_hash = config
+            let nar_hash = config
                 .get("narHash")
                 .and_then(|v| v.as_str())
                 .context("missing source narHash")?;
-            let expected_hash = source_hash(expected_hash);
-            if uri_hash.is_some() {
-                ensure!(uri_hash == expected_hash, URI_MISMATCH);
+            ensure!(expected_size > 0, "invalid source narSize");
+            let expected_hash = source_hash(nar_hash);
+            if uri_hash.is_some() && uri_hash != expected_hash {
+                if let Some(out) = mismatch {
+                    // A raw layer already matched its descriptor. A conflicting config is invalid.
+                    ensure!(
+                        compression != Compression::None && expected_hash.is_some(),
+                        "decoded source NAR identity mismatch"
+                    );
+                    *out = nar_hash.to_owned();
+                }
+                bail!(URI_MISMATCH);
             }
             if compression != Compression::None {
                 let size = streaming::SourceSize::new(expected_size)?;
@@ -291,16 +315,16 @@ impl ResolvedSource {
                 return Ok((raw, Some(identity)));
             }
             ensure!(expected_size == layer.size as u64, "encoded size mismatch");
-            // A supplied URI hash was bound to both the descriptor and config above.
-            if uri_hash.is_none() {
+            // A supplied hash was bound to both the descriptor and config above.
+            if uri_hash.is_some() {
+                None
+            } else {
                 let declared = descriptor_identity(layer, None)?;
                 ensure!(
                     expected_hash == Some(declared.hash),
                     "decoded source NAR identity mismatch"
                 );
                 Some(declared)
-            } else {
-                None
             }
         };
 
@@ -367,6 +391,54 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_manifest_pins_precede_source_connection() {
+        let rt = runtime().unwrap();
+        let settings = TransportSettings {
+            netrc_file: "/missing/source-test-netrc".into(),
+            ..Default::default()
+        };
+        for (algorithm, width) in [("sha384", 96), ("sha512", 128)] {
+            let reference = format!(
+                "oci://registry.example/source@{algorithm}:{}",
+                "a".repeat(width)
+            );
+            let error = SourceRequest::parse(&reference, None).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                "expected matching SHA-256 manifest digest"
+            );
+            let error = rt
+                .block_on(source_get_with_identity(&reference, &settings))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "expected matching SHA-256 manifest digest"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_source_declarations_stop_before_payloads() {
+        let rt = runtime().unwrap();
+        for compression in [Compression::None, Compression::Xz, Compression::Zstd] {
+            let layer = artifact::config_descriptor(compression.media_type(), b"").unwrap();
+            let (inline, _) =
+                artifact::encode_manifest(SOURCE, SOURCE_CONFIG_V2, layer, b"unused").unwrap();
+            let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![(
+                "GET",
+                200,
+                serde_json::to_vec(&external).unwrap(),
+            )]);
+            let error = rt
+                .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "empty source layer");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn impossible_compressed_source_hash_stops_before_body() {
         let rt = runtime().unwrap();
         for compression in [Compression::Xz, Compression::Zstd] {
@@ -421,24 +493,29 @@ mod tests {
     }
 
     #[test]
-    fn compressed_source_rejects_lookahead_overflow_before_transfer() {
+    fn compressed_source_rejects_invalid_size_before_transfer() {
         let rt = runtime().unwrap();
         for compression in [Compression::Xz, Compression::Zstd] {
             let layer = artifact::config_descriptor(compression.media_type(), b"layer").unwrap();
-            let config = serde_json::json!({"version":2,"narSize":u64::MAX,"narHash":"unused"});
-            let (manifest, _) = artifact::encode_manifest(
-                SOURCE,
-                SOURCE_CONFIG_V2,
-                layer,
-                &serde_json::to_vec(&config).unwrap(),
-            )
-            .unwrap();
-            let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
-            let error = rt
-                .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
-                .unwrap_err();
-            assert_eq!(error.to_string(), "source narSize is too large");
-            server.join().unwrap();
+            for (size, expected) in [
+                (0, "invalid source narSize"),
+                (u64::MAX, "source narSize is too large"),
+            ] {
+                let config = serde_json::json!({"version":2,"narSize":size,"narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="});
+                let (manifest, _) = artifact::encode_manifest(
+                    SOURCE,
+                    SOURCE_CONFIG_V2,
+                    layer.clone(),
+                    &serde_json::to_vec(&config).unwrap(),
+                )
+                .unwrap();
+                let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, manifest)]);
+                let error = rt
+                    .block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                server.join().unwrap();
+            }
         }
     }
 
@@ -456,10 +533,21 @@ mod tests {
         let rt = runtime().unwrap();
         let id = digest(&manifest);
         let replies = vec![("GET", 200, manifest), ("GET", 200, raw)];
-        for mode in [SourceRead::Native, SourceRead::Standalone(None)] {
+        let mut mismatch = String::new();
+        for mode in [
+            SourceRead::Native {
+                expected: None,
+                mismatch: &mut mismatch,
+            },
+            SourceRead::Standalone(None),
+        ] {
             let (repo, server) = crate::tests::registry_responses(replies.clone());
             let (source, _) = rt
-                .block_on(resolve(&format!("{repo}:fixture"), &Default::default()))
+                .block_on(
+                    SourceRequest::parse(&format!("{repo}:fixture"), None)
+                        .unwrap()
+                        .resolve(&Default::default()),
+                )
                 .unwrap();
             let (_, identity) = rt.block_on(source.fetch(mode)).unwrap();
             assert!(identity.is_none());
@@ -523,9 +611,11 @@ mod tests {
                 replies.push(("GET", 200, config.clone()));
             }
             replies.push(("GET", 200, encoded));
-            replies.push(("GET", 200, manifest.clone()));
-            if external && compression != Compression::None {
-                replies.push(("GET", 200, config));
+            for _ in 0..2 {
+                replies.push(("GET", 200, manifest.clone()));
+                if external && compression != Compression::None {
+                    replies.push(("GET", 200, config.clone()));
+                }
             }
             let (repo, server) = crate::tests::registry_responses(replies);
             let reference = format!("{repo}:fixture");
@@ -546,6 +636,22 @@ mod tests {
                 error.to_string().contains("source narHash does not match"),
                 "{error:#}"
             );
+            let (resolved, _) = rt
+                .block_on(
+                    SourceRequest::parse(&reference, None)
+                        .unwrap()
+                        .resolve(&Default::default()),
+                )
+                .unwrap();
+            let mut mismatch = String::new();
+            let error = rt
+                .block_on(resolved.fetch(SourceRead::Native {
+                    expected: source_hash(&wrong),
+                    mismatch: &mut mismatch,
+                }))
+                .unwrap_err();
+            assert_eq!(error.to_string(), URI_MISMATCH);
+            assert_eq!(mismatch, source.nar_hash());
             server.join().unwrap();
         }
     }

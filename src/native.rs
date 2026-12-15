@@ -90,16 +90,11 @@ pub unsafe extern "C" fn strata_source_get_fd(
             !fd.is_null() && !resolved.is_null(),
             "missing source output"
         );
+        let request = SourceRequest::parse(unsafe { input(reference)? }, None)?;
+        let settings = unsafe { transport_settings(settings)? };
         let session = CacheReadSession::default();
-        let (file, id) = session.run_sync(
-            None,
-            session
-                .recovery
-                .run(source_get(unsafe { input(reference)? }, &unsafe {
-                    transport_settings(settings)?
-                })),
-        )?;
-        // source_get returns the private tempfile at offset zero, only after
+        let (file, id) = session.run_sync(None, session.recovery.run(request.read(&settings)))?;
+        // read returns the private tempfile at offset zero, only after
         // every existing transport, decoded identity and size check succeeds.
         unsafe {
             set_string(resolved, id);
@@ -305,6 +300,7 @@ pub unsafe extern "C" fn strata_cache_put(
         let key = WriteKey::parse(key)?;
         let repository = CacheDestination::parse(unsafe { input(repository)? })?;
         let source = source.context("null source")?;
+        let settings = unsafe { transport_settings(settings)? };
         if key.metadata() {
             let bytes = read_metadata_upload(
                 |data, count| source(ctx, data.as_mut_ptr(), data.len(), count),
@@ -314,11 +310,7 @@ pub unsafe extern "C" fn strata_cache_put(
             return session.run_sync(
                 None,
                 session.recovery.options.scope(cache::cache_put_bytes(
-                    repository,
-                    &unsafe { transport_settings(settings)? },
-                    key,
-                    bytes,
-                    None,
+                    repository, &settings, key, bytes, None,
                 )),
             );
         }
@@ -332,7 +324,7 @@ pub unsafe extern "C" fn strata_cache_put(
             None,
             session.recovery.scope(cache_put_file(
                 repository,
-                &unsafe { transport_settings(settings)? },
+                &settings,
                 key,
                 bytes,
                 Some(encoded),

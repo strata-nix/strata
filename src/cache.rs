@@ -1614,8 +1614,11 @@ fn stage_entries(
             .context("missing NAR URL")?;
         let path = Path::new(url);
         ensure!(
-            path.components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            !url.ends_with('/')
+                && !url.ends_with("/.")
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
             "cache path must be relative without traversal"
         );
         let basename = f
@@ -2834,6 +2837,10 @@ mod staging_tests {
             ("/nar/data", relative),
             ("nar/../data", relative),
             ("./data", relative),
+            ("nar/data/", relative),
+            ("nar/data/.", relative),
+            ("nar/data//", relative),
+            ("nar/data/./", relative),
         ] {
             let dir = tempfile::tempdir().unwrap();
             for (hash, url) in [("a".repeat(32), "absent.nar.zst"), ("b".repeat(32), url)] {

@@ -321,6 +321,7 @@ impl Registry {
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
+    #[cfg(test)]
     async fn open(
         value: &str,
         settings: &TransportSettings,
