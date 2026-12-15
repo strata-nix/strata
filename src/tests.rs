@@ -1451,9 +1451,9 @@ fn compressed_receipts_require_possible_sizes_before_availability() {
             .read_to_end(&mut encoded)
             .unwrap();
         let impossible = if codec == Compression::Zstd {
-            &[5, 10, 11][..]
+            &[5, 10, 11, 27][..]
         } else {
-            &[5, 44, 48, 53][..]
+            &[5, 44, 48, 52, 53][..]
         };
         for len in impossible.iter().copied().chain([encoded.len()]) {
             let layer = artifact::config_descriptor(codec.media_type(), &encoded[..len]).unwrap();
@@ -1614,53 +1614,64 @@ fn source_publication_returns_the_immutable_manifest_uri() {
     server.join().unwrap();
 }
 
+// A malformed inline spelling distinguishes size admission from decoding.
+// The external variant gets no blob response from the fixture registry.
+pub(crate) fn short_configs(inline: &[u8]) -> [Vec<u8>; 2] {
+    let mut short: serde_json::Value = serde_json::from_slice(inline).unwrap();
+    let config = short["config"].as_object_mut().unwrap();
+    config.insert("size".into(), (config["size"].as_u64().unwrap() - 1).into());
+    config.insert("data".into(), "!".into());
+    let inline = serde_json::to_vec(&short).unwrap();
+    short["config"].as_object_mut().unwrap().remove("data");
+    [inline, serde_json::to_vec(&short).unwrap()]
+}
+
 #[test]
-fn config_minima_precede_inline_decode_and_external_fetch() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+fn narinfo_config_minima_precede_inline_decode_and_external_fetch() {
     let hash = "0".repeat(32);
-    let digest = "0".repeat(64);
-    let sri = FileIdentity {
-        hash: [0; 32],
-        size: 96,
-    }
-    .sri();
-    let registry = Registry::new("oci+http://127.0.0.1:1/cache", &Default::default()).unwrap();
+    let key = format!("{hash}.narinfo");
+    let pool = ReadPool::default();
     let rt = runtime().unwrap();
-    for (kind, body) in [
-        (SOURCE_CONFIG, r#"{"version":1}"#.to_owned()),
-        (
-            SOURCE_CONFIG_V2,
-            format!(r#"{{"version":2,"narSize":96,"narHash":"{sri}"}}"#),
-        ),
-        (
-            cache_objects::CONFIG,
-            format!(r#"[1,"{hash}.ls","nar-listing"]"#),
-        ),
-        (
-            NARINFO,
-            format!(
-                "StorePath: /nix/store/{hash}-\nURL: nar/{digest}-52.nar\nCompression: xz\nNarHash: \nNarSize: 96\n"
-            ),
-        ),
+    for (codec, name, encoded, decoded) in [
+        (Compression::Xz, "xz", 56, 96),
+        (Compression::Zstd, "zstd", 96, 96),
+        (Compression::Zstd, "zstd", 10000, 96),
+        (Compression::None, "none", 112, 112),
     ] {
-        let manifest = ManifestDescriptors::new(OciImageManifest {
-            config: artifact::config_descriptor(kind, body.as_bytes()).unwrap(),
-            ..Default::default()
-        })
-        .unwrap();
-        let data = Some(STANDARD.encode(&body));
-        assert_eq!(
-            rt.block_on(registry.config_bytes(&manifest, data)).unwrap(),
-            body.as_bytes()
+        let layer = artifact::config_descriptor(codec.media_type(), &vec![0; encoded]).unwrap();
+        // The transport deliberately leaves name and hash interpretation to Nix.
+        let shortest = format!(
+            "StorePath: /nix/store/{hash}-\nURL: {}\nCompression: {name}\nNarHash: \nNarSize: {decoded}\n",
+            nar_key(&layer)
         );
-        let mut short = manifest.into_inner();
-        short.config.size -= 1;
-        let short = ManifestDescriptors::new(short).unwrap();
-        for data in [None, Some(String::new())] {
-            let err = rt
-                .block_on(registry.config_bytes(&short, data))
-                .unwrap_err();
-            assert_eq!(err.to_string(), "undersized Strata config", "{kind}");
+        let (inline, _) =
+            artifact::encode_manifest(CACHE, NARINFO, layer, shortest.as_bytes()).unwrap();
+        if codec != Compression::None {
+            let (repo, server) = registry_responses(vec![("GET", 200, inline.clone())]);
+            let body = rt
+                .block_on(cache_get_read(
+                    &repo,
+                    &Default::default(),
+                    &key,
+                    Some(&pool),
+                ))
+                .unwrap();
+            let CacheContent::Metadata(bytes) = body else {
+                panic!("expected narinfo")
+            };
+            assert_eq!(bytes, shortest.as_bytes());
+            server.join().unwrap();
+        }
+
+        for bytes in short_configs(&inline) {
+            for session in [None, Some(&pool)] {
+                let (repo, server) = registry_responses(vec![("GET", 200, bytes.clone())]);
+                let error = rt
+                    .block_on(cache_has_read(&repo, &Default::default(), &key, session))
+                    .unwrap_err();
+                assert_eq!(error.root_cause().to_string(), "undersized Strata config");
+                server.join().unwrap();
+            }
         }
     }
 }
@@ -1679,13 +1690,16 @@ fn metadata_config_limit_applies_before_decode_or_fetch() {
         })
         .unwrap();
         for data in [None, Some(String::new())] {
-            let error = registry.config_bytes(&manifest, data).await.unwrap_err();
+            let error = registry.config_bytes(&manifest, data, 1).await.unwrap_err();
             assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
         }
         let mut m = manifest.into_inner();
         m.config.size -= 1;
         let manifest = ManifestDescriptors::new(m).unwrap();
-        assert_eq!(registry.config_bytes(&manifest, None).await.unwrap(), body);
+        assert_eq!(
+            registry.config_bytes(&manifest, None, 1).await.unwrap(),
+            body
+        );
     });
     server.join().unwrap();
 }
@@ -1763,6 +1777,10 @@ fn narinfo_publication_rejects_decidable_errors_before_proof_lookup() {
         (large, "Strata metadata exceeds 16 MiB limit"),
         (unknown, "Strata metadata exceeds 16 MiB limit"),
         (format!("{raw}FileSize: 0\n"), "empty zstd NAR"),
+        (
+            format!("{raw}FileSize: 27\n"),
+            "invalid cache NAR layer size",
+        ),
         (
             format!("{raw}FileSize: 10\n"),
             "invalid cache NAR layer size",

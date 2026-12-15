@@ -24,6 +24,18 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    // Serde accepts [version,key,kind] as well as the named struct.
+    // Every admitted key is ASCII and needs no JSON escapes.
+    fn config_minimum(self, key: &str) -> usize {
+        let kind = match self {
+            Self::Realisation => "realisation",
+            Self::BuildLog => "build-log",
+            Self::NarListing => "nar-listing",
+            Self::DebugInfo => "debug-info",
+        };
+        br#"[1,"",""]"#.len() + key.len() + kind.len()
+    }
+
     pub(crate) fn is_metadata(self) -> bool {
         self != Self::BuildLog
     }
@@ -187,7 +199,7 @@ async fn check_config(
     // Once a manifest exists, missing blobs describe an incomplete artifact.
     // They must propagate as errors through fileExists and getFile.
     let metadata = r
-        .config_bytes(manifest, data)
+        .config_bytes(manifest, data, kind.config_minimum(key))
         .await
         .context(ExistingCacheArtifact)?;
     let actual: Config = serde_json::from_slice(&metadata)?;
@@ -369,21 +381,38 @@ mod tests {
     }
 
     #[test]
-    fn compact_listing_config_still_decodes() {
-        let key = "00000000000000000000000000000000.ls";
-        let config = serde_json::to_vec(&(CONFIG_VERSION, key, Kind::NarListing)).unwrap();
-        let layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
-        let (manifest, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
-        let (repo, server) = crate::tests::registry_responses(vec![
-            ("GET", 200, manifest),
-            ("GET", 200, b"{}".to_vec()),
-        ]);
-        let bytes = crate::runtime()
-            .unwrap()
-            .block_on(crate::cache_get_bytes(&repo, &Default::default(), key))
-            .unwrap();
-        assert_eq!(bytes, b"{}");
-        server.join().unwrap();
+    fn compact_configs_match_the_requested_key_and_kind() {
+        let hash = "0".repeat(32);
+        let rt = crate::runtime().unwrap();
+        for key in [
+            format!("{hash}.ls"),
+            format!("build-trace-v2/{hash}-test.drv/out.doi"),
+            format!("debuginfo/{}.debug", "0".repeat(40)),
+            format!("log/{hash}-test.drv"),
+        ] {
+            let kind = kind(&key).unwrap();
+            let config = serde_json::to_vec(&(CONFIG_VERSION, &key, kind)).unwrap();
+            assert_eq!(kind.config_minimum(&key), config.len());
+            let media = if kind.is_metadata() { METADATA } else { LOG };
+            let layer = artifact::config_descriptor(media, b"").unwrap();
+            let (inline, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, &config).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![
+                ("GET", 200, inline.clone()),
+                ("GET", 200, vec![]),
+            ]);
+            rt.block_on(crate::cache_get(&repo, &Default::default(), &key))
+                .unwrap();
+            server.join().unwrap();
+
+            for bytes in crate::tests::short_configs(&inline) {
+                let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, bytes)]);
+                let error = rt
+                    .block_on(crate::cache_has(&repo, &Default::default(), &key))
+                    .unwrap_err();
+                assert_eq!(error.root_cause().to_string(), "undersized Strata config");
+                server.join().unwrap();
+            }
+        }
     }
 
     fn check_short_external_config(config: &[u8], expected: &str) {

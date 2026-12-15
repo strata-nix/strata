@@ -93,10 +93,26 @@ const MIN_NAR_SYMBOLS: u64 = 23;
 // count six bits per new value. A code of length n saves at most
 // 6 - n <= 32 * 2^-n bits. By Kraft's inequality the total saving per
 // table (including reuse) is at most 32 bits, covered by the initial
-// three-byte literals header and one-byte sequence count.
-// Count just one frame (6 bytes, or 5 plus an end block for legacy
-// streams) and one data block header. Skippable frames add no output.
-pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 6 + 3 + (6 * MIN_NAR_SYMBOLS).div_ceil(8);
+// three-byte literals header and one-byte sequence count. The first
+// table also needs a description byte (legacy can encode weights in it).
+// A sequence needs a modes byte and a nonempty bitstream. Without one,
+// either another data block costs three bytes or all >= 96 output bytes
+// need literal codes. Legacy frames already pay those two bytes in the
+// five-byte header plus three-byte end block. Raw/RLE alone need at
+// least 23 literal bytes. Count only one frame and one data block.
+pub(crate) const MIN_ZSTD_NAR_SIZE: u64 = 6 + 3 + 1 + 2 + (6 * MIN_NAR_SYMBOLS).div_ceil(8);
+
+// A nonempty XZ stream needs a header, footer, one-record index, and
+// a padded block header with LZMA2 properties. The first compressed
+// chunk needs six header bytes, five range-init bytes and an LZMA2 end
+// marker. Stored chunks alone would need the entire NAR (>= 96 bytes).
+const MIN_NATIVE_XZ_NAR_SIZE: u64 = 12 + 12 + 8 + 12 + (6 + 5 + 1);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Decoder {
+    Native,
+    Auto,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Compression {
@@ -120,19 +136,25 @@ impl Compression {
             Self::Xz => "application/vnd.nix.nar+xz",
         }
     }
-    // Necessary bounds only. The decoder still owns frame validation.
-    pub(crate) fn possible_nar_size(self, size: u64) -> bool {
+    // Cheap size admission only. The decoder still owns frame validation.
+    pub(crate) fn possible_nar_size(self, size: u64, decoder: Decoder) -> bool {
         match self {
             Self::None => crate::nar::possible_size(size),
             Self::Zstd => size >= MIN_ZSTD_NAR_SIZE,
+            Self::Xz if matches!(decoder, Decoder::Native) => {
+                size >= MIN_NATIVE_XZ_NAR_SIZE && size.is_multiple_of(4)
+            }
             // Retain the existing XZ size policy. The multi-decoder also
             // auto-detects LZMA-Alone, so XZ block overhead alone cannot
             // justify a stricter bound for every accepted stream.
             Self::Xz => size >= 52 && size.is_multiple_of(4),
         }
     }
-    pub(crate) fn check_package_size(self, size: u64) -> Result<()> {
-        ensure!(self.possible_nar_size(size), "invalid cache NAR layer size");
+    pub(crate) fn check_package_size(self, size: u64, decoder: Decoder) -> Result<()> {
+        ensure!(
+            self.possible_nar_size(size, decoder),
+            "invalid cache NAR layer size"
+        );
         Ok(())
     }
     pub(crate) fn from_media_type(value: &str) -> Result<Self> {
@@ -176,11 +198,6 @@ pub(crate) fn decode_verified_manifest(
         layers.contains(&m.layers[0].media_type.as_str()),
         "unexpected artifact layer media type"
     );
-    if kind == CACHE {
-        let layer = &m.layers[0];
-        ensure!(layer.size > 0, "empty cache NAR layer");
-        Compression::from_media_type(&layer.media_type)?.check_package_size(layer.size as u64)?;
-    }
     Ok((m, wire.config.data))
 }
 
@@ -351,19 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_nar_layers_require_nonempty_payloads() {
-        for codec in [Compression::None, Compression::Zstd, Compression::Xz] {
-            let media = codec.media_type();
-            let layer = config_descriptor(media, b"").unwrap();
-            let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"metadata").unwrap();
-            let err = decode_manifest(&bytes, &digest(&bytes), None, CACHE, &[NARINFO], &[media])
-                .unwrap_err();
-            assert_eq!(err.to_string(), "empty cache NAR layer");
-        }
-    }
-
-    #[test]
-    fn zstd_floor_counts_only_required_nar_symbols() {
+    fn zstd_floor_counts_required_symbols_and_framing() {
         for kind in ["directory", "regular", "symlink"] {
             let mut symbols = std::collections::BTreeSet::new();
             for tag in ["nix-archive-1", "(", "type", kind, ")"] {
@@ -372,33 +377,63 @@ mod tests {
             }
             assert!(symbols.len() as u64 >= MIN_NAR_SYMBOLS);
         }
-        assert!(!Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE - 1));
-        assert!(Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE));
-        assert!(Compression::Xz.possible_nar_size(52));
+        for decoder in [Decoder::Native, Decoder::Auto] {
+            assert!(!Compression::Zstd.possible_nar_size(27, decoder));
+            assert!(!Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE - 1, decoder));
+            assert!(Compression::Zstd.possible_nar_size(MIN_ZSTD_NAR_SIZE, decoder));
+        }
+    }
+
+    #[test]
+    fn native_xz_framing_is_not_an_auto_decoder_requirement() {
+        assert!(!Compression::Xz.possible_nar_size(52, Decoder::Native));
+        assert!(Compression::Xz.possible_nar_size(52, Decoder::Auto));
+        assert!(Compression::Xz.possible_nar_size(MIN_NATIVE_XZ_NAR_SIZE, Decoder::Native));
     }
 
     #[test]
     fn impossible_package_sizes_stop_at_manifest_admission() {
+        let rt = crate::runtime().unwrap();
+        let pool = crate::ReadPool::default();
+        let key = "00000000000000000000000000000000.narinfo";
         for (codec, size) in [
+            (Compression::None, 0),
+            (Compression::Zstd, 0),
+            (Compression::Xz, 0),
             (Compression::None, 88),
             (Compression::None, 97),
             (Compression::Zstd, 5),
             (Compression::Zstd, 9),
             (Compression::Zstd, 10),
             (Compression::Zstd, 11),
+            (Compression::Zstd, 27),
             (Compression::Xz, 11),
             (Compression::Xz, 40),
             (Compression::Xz, 44),
             (Compression::Xz, 45),
             (Compression::Xz, 48),
+            (Compression::Xz, 52),
             (Compression::Xz, 53),
         ] {
             let media = codec.media_type();
             let layer = config_descriptor(media, &vec![0; size]).unwrap();
             let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"metadata").unwrap();
-            let error = decode_manifest(&bytes, &digest(&bytes), None, CACHE, &[NARINFO], &[media])
+            let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, bytes)]);
+            let error = rt
+                .block_on(crate::cache_has_read(
+                    &repo,
+                    &Default::default(),
+                    key,
+                    Some(&pool),
+                ))
                 .unwrap_err();
-            assert_eq!(error.to_string(), "invalid cache NAR layer size");
+            let expected = if size == 0 {
+                "empty cache NAR layer"
+            } else {
+                "invalid cache NAR layer size"
+            };
+            assert_eq!(error.to_string(), expected);
+            server.join().unwrap();
         }
     }
 

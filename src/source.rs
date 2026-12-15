@@ -257,7 +257,7 @@ impl ResolvedSource {
         );
         ensure!(layer.size > 0, "empty source layer");
         ensure!(
-            compression.possible_nar_size(layer.size as u64),
+            compression.possible_nar_size(layer.size as u64, artifact::Decoder::Auto),
             "invalid source NAR layer size"
         );
         // A declaration may disprove a lock. Only Nix can accept the fetched object.
@@ -270,7 +270,20 @@ impl ResolvedSource {
                 bail!(URI_MISMATCH);
             }
         }
-        let config: serde_json::Value = serde_json::from_slice(&r.config_bytes(&m, data).await?)?;
+        let minimum = if legacy {
+            br#"{"version":1}"#.len()
+        } else {
+            // Only a plain layer tells us the decoded size. Otherwise the
+            // smallest archive is 96 bytes. SHA-256 SRI uses 44 base64 bytes.
+            let size = if compression == Compression::None {
+                layer.size
+            } else {
+                96
+            };
+            br#"{"version":2,"narSize":0,"narHash":"sha256-"}"#.len() + size.ilog10() as usize + 44
+        };
+        let config: serde_json::Value =
+            serde_json::from_slice(&r.config_bytes(&m, data, minimum).await?)?;
         let identity = if legacy {
             ensure!(
                 config == serde_json::json!({"version":1}),
@@ -512,6 +525,104 @@ mod tests {
     }
 
     #[test]
+    fn compact_source_config_uses_decoded_size_only_when_known() {
+        let rt = runtime().unwrap();
+        let mut directory = vec![];
+        for field in ["nix-archive-1", "(", "type", "directory", ")"] {
+            directory.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            directory.extend_from_slice(field.as_bytes());
+            directory.resize(directory.len().next_multiple_of(8), 0);
+        }
+        for (kind, codec, raw) in [
+            (SOURCE_CONFIG, Compression::None, nar::regular_file()),
+            (SOURCE_CONFIG_V2, Compression::None, nar::regular_file()),
+            (SOURCE_CONFIG_V2, Compression::Xz, directory),
+        ] {
+            let mut source = PreparedSource::from_reader(&mut raw.as_slice(), codec).unwrap();
+            let config = if kind == SOURCE_CONFIG {
+                r#"{"version":1}"#.to_owned()
+            } else {
+                format!(
+                    r#"{{"version":2,"narSize":{},"narHash":"{}"}}"#,
+                    raw.len(),
+                    source.nar_hash()
+                )
+            };
+            let (inline, _) = artifact::encode_manifest(
+                SOURCE,
+                kind,
+                source.proof.descriptor().unwrap(),
+                config.as_bytes(),
+            )
+            .unwrap();
+            let mut encoded = Vec::new();
+            source.file.rewind().unwrap();
+            source.file.read_to_end(&mut encoded).unwrap();
+            let (repo, server) = crate::tests::registry_responses(vec![
+                ("GET", 200, inline.clone()),
+                ("GET", 200, encoded),
+            ]);
+            rt.block_on(source_get(&format!("{repo}:fixture"), &Default::default()))
+                .unwrap();
+            server.join().unwrap();
+            for bytes in crate::tests::short_configs(&inline) {
+                let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, bytes)]);
+                let reference = format!("{repo}:fixture");
+                let request = SourceRequest::parse(&reference, None).unwrap();
+                let (resolved, _) = rt.block_on(request.resolve(&Default::default())).unwrap();
+                let error = rt
+                    .block_on(resolved.fetch(SourceRead::Standalone(None)))
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "undersized Strata config");
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_decoder_accepts_lzma_alone_sources() {
+        use xz2::stream::{LzmaOptions, Stream};
+
+        let raw = nar::regular_file();
+        let identity = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+        let options = LzmaOptions::new_preset(6).unwrap();
+        let stream = Stream::new_lzma_encoder(&options).unwrap();
+        let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+        encoder.write_all(&raw).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let layer = artifact::config_descriptor(Compression::Xz.media_type(), &encoded).unwrap();
+        let config =
+            serde_json::json!({"version":2, "narSize":identity.size, "narHash":identity.sri()});
+        let (manifest, _) = artifact::encode_manifest(
+            SOURCE,
+            SOURCE_CONFIG_V2,
+            layer,
+            &serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let rt = runtime().unwrap();
+        let mut mismatch = String::new();
+        for mode in [
+            SourceRead::Standalone(None),
+            SourceRead::Native {
+                expected: None,
+                mismatch: &mut mismatch,
+            },
+        ] {
+            let (repo, server) = crate::tests::registry_responses(vec![
+                ("GET", 200, manifest.clone()),
+                ("GET", 200, encoded.clone()),
+            ]);
+            let reference = format!("{repo}:fixture");
+            let request = SourceRequest::parse(&reference, None).unwrap();
+            let (resolved, _) = rt.block_on(request.resolve(&Default::default())).unwrap();
+            let (_, decoded) = rt.block_on(resolved.fetch(mode)).unwrap();
+            assert_eq!(decoded.as_ref(), Some(&identity));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn impossible_layer_sizes_stop_before_external_config() {
         let rt = runtime().unwrap();
         let check = |kind, media_type, size, expected: &str| {
@@ -543,6 +654,7 @@ mod tests {
         for (codec, size) in [
             (Compression::Zstd, 10),
             (Compression::Zstd, 11),
+            (Compression::Zstd, 27),
             (Compression::Xz, 44),
             (Compression::Xz, 48),
             (Compression::Xz, 53),

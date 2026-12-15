@@ -1,4 +1,5 @@
 use super::*;
+use artifact::Decoder;
 use oci_client::client::Sha256Digest;
 
 pub(super) fn nix_base32(bytes: &[u8]) -> String {
@@ -150,12 +151,13 @@ fn check_path(path: Option<&str>, hash: &str, standalone: bool) -> Result<()> {
     ensure!(!name.contains('/'), "narinfo store path mismatch");
     Ok(())
 }
-pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
+pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<(Compression, u64)> {
     check_path(f.get("StorePath").copied(), hash, false)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(f.contains_key("NarHash"), "incomplete narinfo");
-    ensure!(nar::possible_size(nar_size(f)?), "invalid native NarSize");
-    Ok(compression)
+    let size = nar_size(f)?;
+    ensure!(nar::possible_size(size), "invalid native NarSize");
+    Ok((compression, size))
 }
 
 fn nar_size(f: &BTreeMap<&str, &str>) -> Result<u64> {
@@ -217,7 +219,7 @@ impl ImportFields {
             check_file_hash(declared.file_hash, declared.raw.hash)?;
             declared.check_size(declared.raw.size)?;
         } else if let Some(size) = declared.file_size {
-            compression.check_package_size(size)?;
+            compression.check_package_size(size, Decoder::Auto)?;
         }
         Ok(declared)
     }
@@ -790,7 +792,7 @@ pub(super) async fn update_signatures(
 ) -> Result<()> {
     let text = String::from_utf8(bytes)?;
     let (f, proposed) = signing_fields(&text)?;
-    let compression = check_narinfo(&f, hash)?;
+    let (compression, raw_size) = check_narinfo(&f, hash)?;
     ensure!(
         compression == Compression::Zstd,
         "package OCI writes require zstd"
@@ -803,6 +805,7 @@ pub(super) async fn update_signatures(
         .await
         .context("cannot read current signing target")?;
     let layer = &manifest.layers[0];
+    let minimum = narinfo_minimum(layer, Decoder::Native, Some(raw_size))?;
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
     ensure!(
@@ -816,7 +819,7 @@ pub(super) async fn update_signatures(
         manifest.config.urls.is_none(),
         "signing cannot update external config URLs"
     );
-    let previous = String::from_utf8(r.config_bytes(&manifest, data).await?)?;
+    let previous = String::from_utf8(r.config_bytes(&manifest, data, minimum).await?)?;
     let (old, existing) = signing_fields(&previous)?;
     // signature_update requires the stored fields (including NarSize) to
     // match the admitted proposal. Only the URL may need normalization.
@@ -849,7 +852,7 @@ fn publication_size(url_size: i64, file_size: Option<&str>) -> Result<i64> {
     // Only a native URL without FileSize lacks a known encoded length.
     if size != -1 {
         ensure!(size != 0, "empty zstd NAR");
-        Compression::Zstd.check_package_size(size.try_into()?)?;
+        Compression::Zstd.check_package_size(size.try_into()?, Decoder::Auto)?;
     }
     Ok(size)
 }
@@ -964,7 +967,7 @@ async fn publication_proof(
     );
     validate_proof_fields(raw, compression, proof)?;
     if let Some(fixed) = deferred {
-        compression.check_package_size(proof.encoded.size)?;
+        compression.check_package_size(proof.encoded.size, Decoder::Auto)?;
         ensure_metadata_length((fixed + nar_key_len(proof.encoded.size)) as u64)?;
     }
     descriptor.size = size;
@@ -1234,8 +1237,14 @@ pub(super) async fn read_narinfo(
     pool: Option<&ReadPool>,
 ) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool).await?;
+    let decoder = if pool.is_some() {
+        Decoder::Native
+    } else {
+        Decoder::Auto
+    };
+    let minimum = narinfo_minimum(&m.layers[0], decoder, None)?;
     let bytes = r
-        .config_bytes(&m, data)
+        .config_bytes(&m, data, minimum)
         .await
         .context(ExistingCacheArtifact)?;
     let text = String::from_utf8(bytes)?;
@@ -1299,6 +1308,33 @@ fn check_transport_fields(
         None
     };
     check_layer(codec, url, file_size, file_hash, layer, plain)
+}
+
+// Bind the wire minimum to the admitted layer before consuming config.
+// FileSize and FileHash are optional. Leave the name and NarHash spelling
+// to their existing owners, including the native parser on pooled reads.
+fn narinfo_minimum(
+    layer: &OciDescriptor,
+    decoder: Decoder,
+    raw_size: Option<u64>,
+) -> Result<usize> {
+    ensure!(layer.size > 0, "empty cache NAR layer");
+    let encoded = layer.size as u64;
+    let codec = Compression::from_media_type(&layer.media_type)?;
+    codec.check_package_size(encoded, decoder)?;
+    let (name, decoded) = match codec {
+        Compression::None => ("none", encoded),
+        Compression::Zstd => ("zstd", raw_size.unwrap_or(96)),
+        Compression::Xz => ("xz", raw_size.unwrap_or(96)),
+    };
+    Ok(
+        b"StorePath: /nix/store/-\nURL: \nCompression: \nNarHash: \nNarSize: \n".len()
+            + 32
+            + nar_key_len(encoded)
+            + name.len()
+            + decoded.ilog10() as usize
+            + 1,
+    )
 }
 
 async fn narinfo_manifest(
@@ -1509,6 +1545,7 @@ impl Registry {
         );
         let (manifest, digest, data) = self.manifest_at(&reference, CACHE, &[NARINFO]).await?;
         let layer = &manifest.layers[0];
+        let minimum = narinfo_minimum(layer, Decoder::Native, Some(expected.nar_size))?;
         let decoded = if layer.media_type == NAR {
             let decoded = sha256(&layer.digest)?;
             ensure!(
@@ -1519,7 +1556,7 @@ impl Registry {
         } else {
             None
         };
-        let text = String::from_utf8(self.config_bytes(&manifest, data).await?)?;
+        let text = String::from_utf8(self.config_bytes(&manifest, data, minimum).await?)?;
         let receipt = narinfo_syntax::receipt(&text)?;
         let nar_hash = expected.check(&path, &receipt, decoded.map(|_| layer.digest.as_str()))?;
         let f = &receipt.fields;
@@ -1785,7 +1822,7 @@ fn stage_entries(
             declared.check_size(stamp.size)?;
         } else {
             // Without FileSize, this is the first known encoded length.
-            compression.check_package_size(stamp.size)?;
+            compression.check_package_size(stamp.size, Decoder::Auto)?;
             if compression == Compression::Zstd {
                 declared.rewrite.check(stamp.size)?;
             }
@@ -2741,6 +2778,7 @@ mod tempfile_followup_tests {
             (96, 5, "invalid cache NAR layer size"),
             (96, 10, "invalid cache NAR layer size"),
             (96, 11, "invalid cache NAR layer size"),
+            (96, 27, "invalid cache NAR layer size"),
         ] {
             let text = format!(
                 "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {raw}\nFileSize: {encoded}\nSig: new:bmV3\n",
@@ -2817,7 +2855,13 @@ mod tempfile_followup_tests {
             if case == "empty-config" {
                 config = artifact::config_descriptor(NARINFO, b"").unwrap();
             } else if case == "short-config" {
-                config = artifact::config_descriptor(NARINFO, b"StorePath: /nix/store/\n").unwrap();
+                // This would fit a two-digit NarSize, but the admitted
+                // proposal requires the three digits of the actual NAR.
+                let short = format!(
+                    "StorePath: /nix/store/{hash}-\nURL: {}\nCompression: zstd\nNarHash: \nNarSize: 96\n",
+                    nar_key(&layer)
+                );
+                config = artifact::config_descriptor(NARINFO, short.as_bytes()).unwrap();
             }
             if case == "urls" {
                 config.urls = Some(vec!["https://fixture.invalid/config".into()]);
@@ -3421,6 +3465,7 @@ mod staging_tests {
         for (codec, size) in [
             ("zstd", 10),
             ("zstd", 11),
+            ("zstd", 27),
             ("xz", 44),
             ("xz", 48),
             ("xz", 53),
