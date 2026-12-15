@@ -132,6 +132,7 @@ impl Transport {
         Ok(())
     }
 
+    /// Read a manifest for a Strata descriptor, which requires a verified SHA-256 digest.
     pub async fn pull_bound_manifest(
         &self,
         reference: &Reference,
@@ -139,7 +140,7 @@ impl Transport {
     ) -> Result<(impl AsRef<[u8]>, String)> {
         Ok(self
             .client
-            .pull_manifest_raw_preferring_sha256(reference, accepted)
+            .pull_manifest_raw_requiring_sha256(reference, accepted)
             .await?)
     }
 
@@ -337,6 +338,46 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_manifest_rejects_non_sha256_claims_before_reading() {
+        use oci_client::errors::{DigestError, OciDistributionError};
+        use oci_client::transport::Body;
+        use sha2::{Digest, Sha384, Sha512};
+        use std::convert::Infallible;
+
+        let service = tower::service_fn(|_| {
+            let stream = futures_util::stream::poll_fn::<Result<&str, Infallible>, _>(|_| {
+                panic!("manifest body polled without a usable digest")
+            });
+            let response = http::Response::builder()
+                .header(
+                    "Docker-Content-Digest",
+                    format!("sha384:{:x}", Sha384::digest(b"{}")),
+                )
+                .header(
+                    "Docker-Content-Digest",
+                    format!("sha512:{:x}", Sha512::digest(b"{}")),
+                )
+                .body(Body::wrap(reqwest::Body::wrap_stream(stream)))
+                .unwrap();
+            std::future::ready(Ok::<_, Infallible>(response))
+        });
+        let transport = Transport {
+            client: Client::new_with_transport(Default::default(), service),
+        };
+        let reference = "registry.example/cache:latest".parse().unwrap();
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(transport.pull_bound_manifest(&reference, &[MANIFEST]));
+        assert!(matches!(
+            result.err().as_ref().and_then(anyhow::Error::downcast_ref),
+            Some(OciDistributionError::DigestError(
+                DigestError::MissingSha256
+            ))
+        ));
+    }
 
     #[test]
     fn discarded_blobs_require_complete_size_and_digest_verification() {
