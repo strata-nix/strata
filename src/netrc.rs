@@ -173,6 +173,18 @@ impl Document {
         })
     }
 
+    fn into_auth(mut self, authority: &str) -> Result<RegistryAuth> {
+        let Some(entry) = self.selected(hostname(authority)) else {
+            return Ok(RegistryAuth::Anonymous);
+        };
+        let (login, password) = (entry.login, entry.password);
+        validate_basic_username(&self.tokens[login].value)?;
+        Ok(RegistryAuth::Basic(
+            std::mem::take(&mut self.tokens[login].value),
+            std::mem::take(&mut self.tokens[password].value),
+        ))
+    }
+
     fn check_editable(&self) -> Result<()> {
         let mut hosts = std::collections::HashSet::new();
         for entry in &self.entries {
@@ -201,16 +213,7 @@ fn validate_basic_username(username: &str) -> Result<()> {
 }
 
 fn parse(text: &str, authority: &str) -> Result<RegistryAuth> {
-    let document = Document::parse(text)?;
-    let Some(entry) = document.selected(hostname(authority)) else {
-        return Ok(RegistryAuth::Anonymous);
-    };
-    let username = &document.tokens[entry.login].value;
-    validate_basic_username(username)?;
-    Ok(RegistryAuth::Basic(
-        username.clone(),
-        document.tokens[entry.password].value.clone(),
-    ))
+    Document::parse(text)?.into_auth(authority)
 }
 
 fn read_configured(path: &Path) -> Result<Option<String>> {
@@ -647,6 +650,25 @@ mod tests {
             RegistryAuth::Anonymous
         );
         assert_eq!(hostname("[::1]:5000"), "::1");
+    }
+
+    #[test]
+    fn first_matching_machine_transfers_its_login_and_password() {
+        let document = Document::parse(
+            "machine REGISTRY.example password first login user\n\
+             machine registry.example login other password second",
+        )
+        .unwrap();
+        let first = &document.entries[0];
+        let login = document.tokens[first.login].value.as_ptr();
+        let password = document.tokens[first.password].value.as_ptr();
+        let RegistryAuth::Basic(user, secret) =
+            document.into_auth("registry.example:5443").unwrap()
+        else {
+            panic!("expected the first machine");
+        };
+        assert_eq!((user.as_str(), secret.as_str()), ("user", "first"));
+        assert_eq!((user.as_ptr(), secret.as_ptr()), (login, password));
     }
 
     #[test]

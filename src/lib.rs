@@ -136,19 +136,19 @@ fn unpooled_connections_bind_without_retaining_a_proof_snapshot() {
         assert_eq!(owned, expected);
         let reader = rt.block_on(Registry::open(url, &settings, None)).unwrap();
         assert!(reader.auth.is_none());
+        let publisher: Registry<()> =
+            RegistryTarget::source_destination("oci+http://registry.example/source:tag")
+                .unwrap()
+                .connect_for_publication(&settings)
+                .unwrap();
         let other = RegistryAuth::Bearer("other".into());
-        assert!(
-            reader
-                .transport
-                .try_clone_for_read(&reader.reference, &other)
-                .is_none()
-        );
-        assert!(
-            reader
-                .transport
-                .try_clone_for_read(&reader.reference, &expected)
-                .is_some()
-        );
+        for (transport, reference) in [
+            (&reader.transport, &reader.reference),
+            (&publisher.transport, &publisher.reference),
+        ] {
+            assert!(transport.try_clone_for_read(reference, &other).is_none());
+            assert!(transport.try_clone_for_read(reference, &expected).is_some());
+        }
     }
 }
 
@@ -339,6 +339,12 @@ impl<'a> RegistryTarget<'a> {
         Registry::connect(self.plaintext, self.reference, settings)
     }
 
+    // The CLI needs only the bound transport for source and flake publication.
+    #[doc(hidden)]
+    pub fn connect_for_publication(self, settings: &TransportSettings) -> Result<Registry<()>> {
+        self.into_endpoint().connect_for_publication(settings)
+    }
+
     fn repository(self) -> Result<CacheDestination<'a>> {
         let (_, rest) = self.value.split_once("://").unwrap();
         let (_, path) = rest.split_once('/').unwrap();
@@ -367,6 +373,10 @@ impl<'a> RegistryTarget<'a> {
 }
 
 impl RegistryEndpoint {
+    fn connect_for_publication(self, settings: &TransportSettings) -> Result<Registry<()>> {
+        Registry::connect_with(self.plaintext, self.reference, settings, |_| ())
+    }
+
     async fn open(
         self,
         settings: &TransportSettings,

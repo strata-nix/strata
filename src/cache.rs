@@ -1584,7 +1584,7 @@ impl NativePath {
     }
 }
 
-impl Registry {
+impl Registry<()> {
     async fn cache_reference(&self, path: String, expected: NativePath) -> Result<String> {
         // NativeClosure validated every store basename before copying.
         let hash = &path["/nix/store/".len().."/nix/store/".len() + 32];
@@ -1633,7 +1633,7 @@ impl CacheDestination<'_> {
         settings: &TransportSettings,
         closure: NativeClosure,
     ) -> Result<Vec<String>> {
-        let registry = self.connect(settings)?;
+        let registry = self.0.connect_for_publication(settings)?;
         let mut refs = vec![String::new(); closure.0.len()];
         // Each worker takes the next path immediately. Disjoint output
         // slots preserve closure order even when reads finish out of order.

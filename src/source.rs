@@ -117,7 +117,7 @@ impl PreparedSource {
     }
 }
 
-impl Registry {
+impl<A> Registry<A> {
     pub async fn publish_source(&self, source: PreparedSource) -> Result<String> {
         ensure!(
             self.reference.tag().is_some() && self.reference.digest().is_none(),

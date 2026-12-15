@@ -289,10 +289,10 @@ fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSour
         compression,
     )
 }
-fn source_destination(reference: &str) -> Result<(Registry, Option<bool>)> {
+fn source_destination(reference: &str) -> Result<(Registry<()>, Option<bool>)> {
     let target = strata::RegistryTarget::source_destination(reference)?;
     let (settings, _, _, compat) = transport_settings()?;
-    Ok((target.connect(&settings)?, compat))
+    Ok((target.connect_for_publication(&settings)?, compat))
 }
 fn flake_command(operation: &str, flake: &str) -> Command {
     let mut command = Command::new("nix");
