@@ -246,7 +246,7 @@ pub(crate) async fn get_build_log(
 ) -> Result<File> {
     let (r, manifest, data) = object_manifest(repository, settings, key, LOG, pool).await?;
     check_config(&r, &manifest, data, key, Kind::BuildLog).await?;
-    r.blob(&manifest.layers[0])
+    r.checked_file(manifest.layer_transfer(0)?)
         .await
         .context(ExistingCacheArtifact)
 }

@@ -12,7 +12,7 @@ pub use identity::{
     FileIdentity, IdentityWriter, config_descriptor, copy_identity, digest, file_identity,
     inspect_identity, reader_identity, spool, validate_descriptor, verify_manifest_digest,
 };
-use oci_client::client::{Client, ExpectedDigest, Sha256Manifest};
+use oci_client::client::{Client, ExpectedDigest, Sha256Digest, Sha256Manifest};
 pub use oci_client::{
     Reference,
     client::ClientConfig,
@@ -47,6 +47,15 @@ impl ManifestDescriptors {
     pub fn layer_blob(&self, index: usize, limit: u64) -> Result<BoundedBlob<'_>> {
         let layer = self.0.layer(index).context("missing OCI layer")?;
         BoundedBlob::from_validated(layer, limit)
+    }
+
+    /// Borrow an admitted layer for a file or streaming transfer.
+    pub fn layer_transfer(&self, index: usize) -> Result<CheckedBlob<'_>> {
+        let (digest, size) = self.0.layer(index).context("missing OCI layer")?;
+        Ok(CheckedBlob {
+            digest,
+            size: Some(size),
+        })
     }
 
     pub fn into_inner(self) -> OciImageManifest {
@@ -85,6 +94,94 @@ impl<'a> BoundedBlob<'a> {
             .pull_once(reference, self.digest, Some(self.size), &mut output)
             .await?;
         Ok(output)
+    }
+}
+
+/// An immutable transfer identity, reusable across attempts.
+#[derive(Clone, Copy)]
+pub struct CheckedBlob<'a> {
+    digest: ExpectedDigest<'a>,
+    size: Option<u64>,
+}
+
+impl<'a> CheckedBlob<'a> {
+    /// Admit a raw descriptor, allowing only -1 for an unknown size.
+    pub fn new(d: &'a OciDescriptor) -> Result<Self> {
+        Ok(Self {
+            digest: descriptor_digest(d, true)?,
+            size: u64::try_from(d.size).ok(),
+        })
+    }
+
+    /// Bind an admitted SHA-256 key to its optional encoded byte count.
+    pub fn from_sha256(digest: &'a Sha256Digest, size: Option<u64>) -> Self {
+        Self {
+            digest: digest.expected(),
+            size,
+        }
+    }
+
+    pub async fn pull_file(self, transport: &Transport, reference: &Reference) -> Result<File> {
+        let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
+        transport
+            .pull_once(reference, self.digest, self.size, &mut output)
+            .await?;
+        let mut file = output.into_std().await;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file)
+    }
+
+    /// Return the byte count only after verifying the descriptor and any response digest.
+    pub async fn pull_verified<W: tokio::io::AsyncWrite + Unpin, Wait, Waiting>(
+        self,
+        transport: &Transport,
+        reference: &Reference,
+        writer: W,
+        recovery: oci_client::client::BlobRecovery,
+        wait_before_retry: Wait,
+    ) -> Result<u64>
+    where
+        Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
+        Waiting: std::future::Future<Output = ()>,
+    {
+        Ok(transport
+            .client
+            .pull_blob_with_recovery_and_digest(
+                reference,
+                self.digest,
+                self.size,
+                writer,
+                recovery,
+                wait_before_retry,
+            )
+            .await?)
+    }
+
+    /// The native reader must keep the NAR incomplete until this returns Ok.
+    /// Dropping the consumer also cancels a stalled pull, including a wait for EOF.
+    pub async fn stage<Wait, Waiting>(
+        self,
+        transport: &Transport,
+        reference: &Reference,
+        pipe: tokio::io::DuplexStream,
+        recovery: oci_client::client::BlobRecovery,
+        wait_before_retry: Wait,
+    ) -> Result<u64>
+    where
+        Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
+        Waiting: std::future::Future<Output = ()>,
+    {
+        use futures_util::future::{Either, select};
+        use tokio::io::AsyncReadExt;
+
+        let (mut cancel, writer) = tokio::io::split(pipe);
+        let pull = self.pull_verified(transport, reference, writer, recovery, wait_before_retry);
+        // Only the producer writes. EOF in the reverse direction means the sink quit.
+        let mut byte = [0];
+        match select(std::pin::pin!(pull), std::pin::pin!(cancel.read(&mut byte))).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => anyhow::bail!("staged consumer closed"),
+        }
     }
 }
 
@@ -196,13 +293,7 @@ impl Transport {
     }
 
     pub async fn pull_blob(&self, reference: &Reference, d: &OciDescriptor) -> Result<File> {
-        let digest = descriptor_digest(d, true)?;
-        let mut output = tokio::fs::File::from_std(tempfile::tempfile()?);
-        self.pull_once(reference, digest, u64::try_from(d.size).ok(), &mut output)
-            .await?;
-        let mut file = output.into_std().await;
-        file.seek(SeekFrom::Start(0))?;
-        Ok(file)
+        CheckedBlob::new(d)?.pull_file(self, reference).await
     }
 
     /// Return the byte count only after verifying the descriptor and any response digest.
@@ -218,21 +309,9 @@ impl Transport {
         Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
         Waiting: std::future::Future<Output = ()>,
     {
-        // Only a native Nix32 key without FileSize can carry the -1 sentinel.
-        let digest = descriptor_digest(d, true)?;
-        let size = u64::try_from(d.size).ok();
-        let written = self
-            .client
-            .pull_blob_with_recovery_and_digest(
-                reference,
-                digest,
-                size,
-                writer,
-                recovery,
-                wait_before_retry,
-            )
-            .await?;
-        Ok(written)
+        CheckedBlob::new(d)?
+            .pull_verified(self, reference, writer, recovery, wait_before_retry)
+            .await
     }
 
     /// The native reader must keep the NAR incomplete until this returns Ok.
@@ -249,17 +328,9 @@ impl Transport {
         Wait: FnMut(oci_client::client::BlobRetry) -> Waiting,
         Waiting: std::future::Future<Output = ()>,
     {
-        use futures_util::future::{Either, select};
-        use tokio::io::AsyncReadExt;
-
-        let (mut cancel, writer) = tokio::io::split(pipe);
-        let pull = self.pull_verified(reference, d, writer, recovery, wait_before_retry);
-        // Only the producer writes. EOF in the reverse direction means the sink quit.
-        let mut byte = [0];
-        match select(std::pin::pin!(pull), std::pin::pin!(cancel.read(&mut byte))).await {
-            Either::Left((result, _)) => result,
-            Either::Right(_) => anyhow::bail!("staged consumer closed"),
-        }
+        CheckedBlob::new(d)?
+            .stage(self, reference, pipe, recovery, wait_before_retry)
+            .await
     }
 
     pub async fn upload_blob(
@@ -476,6 +547,52 @@ mod tests {
         let mut m = checked.into_inner();
         m.layers[0].digest.clear();
         assert!(ManifestDescriptors::new(m).is_err());
+    }
+
+    #[test]
+    fn checked_file_selects_the_requested_layer_and_keeps_raw_admission() {
+        use oci_client::transport::{Body, Request};
+        use std::{convert::Infallible, io::Read};
+
+        let layer = config_descriptor("text/plain", b"log").unwrap();
+        let path = format!("/v2/cache/blobs/{}", layer.digest);
+        let manifest = ManifestDescriptors::new(OciImageManifest {
+            config: config_descriptor("application/json", b"{}").unwrap(),
+            layers: vec![
+                config_descriptor("text/plain", b"other").unwrap(),
+                layer.clone(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let service = tower::service_fn(move |req: Request| {
+            assert_eq!(req.uri().path(), path);
+            std::future::ready(Ok::<_, Infallible>(http::Response::new(Body::from("log"))))
+        });
+        let transport = Transport {
+            client: Client::new_with_transport(Default::default(), service),
+        };
+        let reference: Reference = "registry.example/cache:fixture".parse().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(manifest.layer_transfer(2).is_err());
+            let checked = manifest.layer_transfer(1).unwrap();
+            let mut file = checked.pull_file(&transport, &reference).await.unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "log");
+
+            let mut raw = layer;
+            raw.size = -1;
+            assert!(transport.pull_blob(&reference, &raw).await.is_ok());
+            raw.size = -2;
+            assert!(transport.pull_blob(&reference, &raw).await.is_err());
+            raw.size = 3;
+            raw.digest.make_ascii_uppercase();
+            assert!(transport.pull_blob(&reference, &raw).await.is_err());
+        });
     }
 
     #[test]

@@ -13,8 +13,8 @@ mod transport;
 pub use artifact::{
     CACHE, Compression, MANIFEST, NAR, NARINFO, SOURCE, SOURCE_CONFIG, SOURCE_CONFIG_V2, digest,
 };
+use oci_transport::{CheckedBlob, ManifestDescriptors, Transport};
 pub use oci_transport::{FileIdentity, file_identity};
-use oci_transport::{ManifestDescriptors, Transport};
 use streaming::NarProof;
 #[cfg(test)]
 use streaming::encode;
@@ -490,10 +490,10 @@ impl<A> Registry<A> {
     }
     pub async fn blob(&self, d: &OciDescriptor) -> Result<File> {
         ensure!(d.size >= 0, "negative OCI descriptor size");
-        self.blob_optional_size(d).await
+        self.checked_file(CheckedBlob::new(d)?).await
     }
-    async fn blob_optional_size(&self, d: &OciDescriptor) -> Result<File> {
-        recovery::read(|| self.transport.pull_blob(&self.reference, d)).await
+    async fn checked_file(&self, blob: CheckedBlob<'_>) -> Result<File> {
+        recovery::read(|| blob.pull_file(&self.transport, &self.reference)).await
     }
     async fn available(&self, descriptor: &OciDescriptor) -> Result<bool> {
         recovery::read(|| {

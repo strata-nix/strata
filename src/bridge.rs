@@ -548,8 +548,8 @@ pub(super) fn nar_open(
                     let r = repository.open(&settings, Some(&pool)).await?;
                     // Nix may start a read on its 512 KiB copy coroutine.
                     // Keep the transfer state off that stack across polls.
-                    Box::pin(r.transport.stage_blob(
-                        &r.reference, &d, writer, recovery.policy(),
+                    Box::pin(d.transfer().stage(
+                        &r.transport, &r.reference, writer, recovery.policy(),
                         |retry| tokio::time::sleep(recovery.delay(retry)),
                     )).await.map(|_| ())
                 })) => result,

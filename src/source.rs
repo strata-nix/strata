@@ -26,7 +26,7 @@ impl Read for SourceReader {
 /// error, while producer failures still take precedence over truncated EOF.
 pub(super) async fn consume_blob<T: Send + 'static, A>(
     registry: &Registry<A>,
-    layer: &OciDescriptor,
+    blob: CheckedBlob<'_>,
     consume: impl FnOnce(&mut SourceReader) -> Result<T> + Send + 'static,
 ) -> Result<(T, u64)> {
     let (reader, writer) = tokio::io::duplex(256 * 1024);
@@ -36,9 +36,9 @@ pub(super) async fn consume_blob<T: Send + 'static, A>(
         (reader, result)
     });
     let policy = recovery::policy();
-    let pull = registry.transport.pull_verified(
+    let pull = blob.pull_verified(
+        &registry.transport,
         &registry.reference,
-        layer,
         writer,
         policy.policy(),
         |retry| tokio::time::sleep(policy.delay(retry)),
@@ -248,6 +248,7 @@ impl ResolvedSource {
             data,
         } = self;
         let layer = &m.layers[0];
+        let blob = m.layer_transfer(0)?;
         let compression = Compression::from_media_type(&layer.media_type)?;
         let legacy = m.config.media_type == SOURCE_CONFIG;
         ensure!(
@@ -310,7 +311,7 @@ impl ResolvedSource {
                 ensure!(nar::possible_size(expected_size), "invalid source narSize");
                 let expected_hash =
                     expected_hash.context("decoded source NAR identity mismatch")?;
-                let ((raw, identity), _) = consume_blob(&r, layer, move |reader| {
+                let ((raw, identity), _) = consume_blob(&r, blob, move |reader| {
                     crate::streaming::decode_source_reader(reader, compression, size, standalone)
                 })
                 .await?;
@@ -337,7 +338,7 @@ impl ResolvedSource {
         // Standalone exports validate framing while producing their spool.
         // The plugin performs this parse with its own pinned libutil instead.
         let (file, size) = if standalone {
-            consume_blob(&r, layer, |reader| {
+            consume_blob(&r, blob, |reader| {
                 let mut file = tempfile::tempfile()?;
                 nar::validate(&mut nar::Tee(reader, &mut file))?;
                 file.rewind()?;
@@ -347,11 +348,14 @@ impl ResolvedSource {
         } else {
             let policy = recovery::policy();
             let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-            let size = r
-                .transport
-                .pull_verified(&r.reference, layer, &mut file, policy.policy(), |retry| {
-                    tokio::time::sleep(policy.delay(retry))
-                })
+            let size = blob
+                .pull_verified(
+                    &r.transport,
+                    &r.reference,
+                    &mut file,
+                    policy.policy(),
+                    |retry| tokio::time::sleep(policy.delay(retry)),
+                )
                 .await?;
             let mut file = file.into_std().await;
             file.rewind()?;
@@ -881,11 +885,15 @@ mod tests {
             let r = Registry::new(&repo, &Default::default()).unwrap();
             let error = runtime()
                 .unwrap()
-                .block_on(consume_blob(&r, &layer, |reader| {
-                    let mut decoder = streaming::decoder(reader, Compression::Zstd)?;
-                    decoder.read_exact(&mut [0])?;
-                    Err::<(), _>(anyhow::anyhow!("fixture spool failed"))
-                }))
+                .block_on(consume_blob(
+                    &r,
+                    CheckedBlob::new(&layer).unwrap(),
+                    |reader| {
+                        let mut decoder = streaming::decoder(reader, Compression::Zstd)?;
+                        decoder.read_exact(&mut [0])?;
+                        Err::<(), _>(anyhow::anyhow!("fixture spool failed"))
+                    },
+                ))
                 .unwrap_err();
             if failure {
                 assert!(matches!(

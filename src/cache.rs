@@ -1,4 +1,5 @@
 use super::*;
+use oci_client::client::Sha256Digest;
 
 pub(super) fn nix_base32(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -298,23 +299,45 @@ fn native_nar_name(value: &str) -> Result<([u8; 32], Compression)> {
     };
     Ok((decode_nix32(value)?, compression))
 }
+// Keep the admitted spelling owned across deferred reads and native tasks.
+// Only a Nix32 key without a FileSize can have an unknown encoded size.
+pub(super) struct NarDescriptor {
+    pub(super) digest: Sha256Digest,
+    pub(super) size: i64,
+    compression: Compression,
+}
+
+impl NarDescriptor {
+    pub(super) fn transfer(&self) -> CheckedBlob<'_> {
+        CheckedBlob::from_sha256(&self.digest, self.size.try_into().ok())
+    }
+
+    fn into_descriptor(self) -> OciDescriptor {
+        OciDescriptor {
+            media_type: self.compression.media_type().into(),
+            digest: self.digest.into_string(),
+            size: self.size,
+            ..Default::default()
+        }
+    }
+}
+
 pub(super) fn any_nar_descriptor(key: &str) -> Result<OciDescriptor> {
-    Ok(parse_any_nar_key(key)?.0)
+    Ok(parse_any_nar_key(key)?.0.into_descriptor())
 }
 // Native URLs already supply the binary proof key. OCI URLs need only
 // their canonical text unless a publication proof is requested.
-fn parse_any_nar_key(key: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
+pub(super) fn parse_any_nar_key(key: &str) -> Result<(NarDescriptor, Option<[u8; 32]>)> {
     parse_nar_name(key.strip_prefix("nar/").context("invalid NAR blob key")?)
 }
 
-fn parse_nar_name(name: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
+fn parse_nar_name(name: &str) -> Result<(NarDescriptor, Option<[u8; 32]>)> {
     if name.as_bytes().get(52) == Some(&b'.') {
         let (hash, compression) = native_nar_name(name)?;
-        let descriptor = OciDescriptor {
-            media_type: compression.media_type().into(),
-            digest: FileIdentity::format_digest(&hash),
+        let descriptor = NarDescriptor {
+            compression,
+            digest: Sha256Digest::from_hash(&hash),
             size: -1,
-            ..Default::default()
         };
         Ok((descriptor, Some(hash)))
     } else {
@@ -332,26 +355,19 @@ pub(super) fn nar_key(d: &OciDescriptor) -> String {
         d.size
     )
 }
-fn parse_oci_nar_name(name: &str) -> Result<OciDescriptor> {
+fn parse_oci_nar_name(name: &str) -> Result<NarDescriptor> {
     let (hex, size_text) = name
         .strip_suffix(".nar")
         .and_then(|s| s.split_once('-'))
         .context("invalid NAR blob key")?;
-    ensure!(
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-        "invalid NAR digest"
-    );
+    let digest = Sha256Digest::from_hex(hex).context("invalid NAR digest")?;
     let size: i64 = size_text.parse()?;
     ensure!(size >= 0, "invalid NAR size");
     ensure!(size.to_string() == size_text, "noncanonical NAR key");
-    Ok(OciDescriptor {
-        media_type: NAR.into(),
-        digest: format!("sha256:{hex}"),
+    Ok(NarDescriptor {
+        compression: Compression::None,
+        digest,
         size,
-        ..Default::default()
     })
 }
 // Content proofs are separate from availability. A store retains one
@@ -856,14 +872,14 @@ async fn put_narinfo_text(
     let (mut n, decoded) = parse_any_nar_key(url)?;
     if n.size == -1 {
         ensure!(
-            n.media_type == compression.media_type(),
+            n.compression == compression,
             "native NAR key codec mismatch"
         );
     } else {
-        n.media_type = compression.media_type().into();
+        n.compression = compression;
     }
     n.size = publication_size(n.size, f.get("FileSize").copied())?;
-    let encoded_hash = decoded.map_or_else(|| sha256(&n.digest), Ok)?;
+    let encoded_hash = decoded.map_or_else(|| sha256(n.digest.as_str()), Ok)?;
     // Only native URLs carry a validated Nix32 stem immediately after "nar/".
     let native_hash = decoded.map(|_| &url["nar/".len()..][..52]);
     if let Some(file_hash) = f.get("FileHash")
@@ -910,14 +926,14 @@ async fn put_narinfo_text(
 async fn publication_proof(
     r: &SharedRegistry,
     repository: &str,
-    mut descriptor: OciDescriptor,
+    mut descriptor: NarDescriptor,
     hash: [u8; 32],
     raw: &FileIdentity,
     deferred: Option<usize>,
     uploads: Option<&UploadProofs>,
 ) -> Result<OciDescriptor> {
     let compression = Compression::Zstd;
-    let inspect = |size| inspect_remote_proof(r, &descriptor, hash, compression, size);
+    let inspect = |size| inspect_remote_proof(r, descriptor.transfer(), hash, compression, size);
     let lookup = match uploads {
         Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
         None => ProofLookup::Private,
@@ -952,6 +968,7 @@ async fn publication_proof(
         ensure_metadata_length((fixed + nar_key_len(proof.encoded.size)) as u64)?;
     }
     descriptor.size = size;
+    let descriptor = descriptor.into_descriptor();
     if !fetched {
         ensure!(
             r.available(&descriptor).await?,
@@ -982,12 +999,12 @@ fn proof_identity(decoded: &mut dyn Read, declared_size: Option<u64>) -> Result<
 // The bounded pipe replaces the complete proof-only download file.
 async fn inspect_remote_proof(
     r: &SharedRegistry,
-    descriptor: &OciDescriptor,
+    blob: CheckedBlob<'_>,
     hash: [u8; 32],
     compression: Compression,
     declared_size: Option<u64>,
 ) -> Result<NarProof> {
-    let (raw, size) = source::consume_blob(r, descriptor, move |reader| {
+    let (raw, size) = source::consume_blob(r, blob, move |reader| {
         let raw = proof_identity(&mut streaming::decoder(reader, compression)?, declared_size)?;
         std::io::copy(reader, &mut std::io::sink())?;
         Ok(raw)
@@ -1053,7 +1070,7 @@ pub struct CacheRead<'a> {
     key: ReadKey<'a>,
 }
 enum ReadKey<'a> {
-    Nar(OciDescriptor),
+    Nar(NarDescriptor),
     SideFile(&'a str, cache_objects::Kind),
     Narinfo(&'a str),
 }
@@ -1100,7 +1117,7 @@ impl<'a> CacheRead<'a> {
         match self.key {
             ReadKey::Nar(descriptor) => {
                 let r = self.repository.open(settings, pool).await?;
-                return r.available(&descriptor).await;
+                return r.available(&descriptor.into_descriptor()).await;
             }
             ReadKey::SideFile(key, kind) => {
                 cache_objects::exists_verified(self.repository, settings, key, kind, pool)
@@ -1122,7 +1139,9 @@ impl<'a> CacheRead<'a> {
         match self.key {
             ReadKey::Nar(descriptor) => {
                 let r = self.repository.open(settings, pool).await?;
-                Ok(CacheContent::File(r.blob_optional_size(&descriptor).await?))
+                Ok(CacheContent::File(
+                    r.checked_file(descriptor.transfer()).await?,
+                ))
             }
             ReadKey::SideFile(key, cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
                 cache_objects::get_build_log(self.repository, settings, key, pool).await?,
@@ -2201,6 +2220,14 @@ fn snapshot_import_bounded(
 mod tempfile_followup_tests {
     use super::*;
 
+    fn proof_request(d: &OciDescriptor) -> NarDescriptor {
+        NarDescriptor {
+            compression: Compression::Zstd,
+            digest: Sha256Digest::from_hex(d.digest.strip_prefix("sha256:").unwrap()).unwrap(),
+            size: d.size,
+        }
+    }
+
     impl ProofLookup {
         fn shared(self) -> ProofSlot {
             let Self::Shared(slot) = self else {
@@ -2249,7 +2276,7 @@ mod tempfile_followup_tests {
             let expected = proof(n);
             let key = format!("nar/{}.nar.zst", nix_base32(&expected.encoded.hash));
             let (descriptor, decoded) = parse_any_nar_key(&key).unwrap();
-            assert_eq!(descriptor.digest, expected.encoded.digest());
+            assert_eq!(descriptor.digest.as_str(), expected.encoded.digest());
             assert_eq!(decoded, Some(expected.encoded.hash));
             let slot = uploads
                 .slot("one", &auth, decoded.unwrap(), Compression::Zstd)
@@ -2328,7 +2355,7 @@ mod tempfile_followup_tests {
                 (&longer, None, "NarSize"),
                 (&fresh.raw, Some(excess), "metadata exceeds"),
             ] {
-                let mut unknown = descriptor.clone();
+                let mut unknown = proof_request(&descriptor);
                 unknown.size = -1;
                 let error = publication_proof(
                     &r,
@@ -2347,7 +2374,7 @@ mod tempfile_followup_tests {
                 publication_proof(
                     &r,
                     &repo,
-                    descriptor.clone(),
+                    proof_request(&descriptor),
                     fresh.encoded.hash,
                     &fresh.raw,
                     None,
@@ -2495,8 +2522,9 @@ mod tempfile_followup_tests {
                 .unwrap();
             // Only an unshared read stops before comparing the complete hash.
             for (pool, error) in [(None, "NarSize"), (Some(&uploads), "NarHash")] {
-                let read =
-                    |raw| publication_proof(&r, &repo, descriptor.clone(), hash, raw, None, pool);
+                let read = |raw| {
+                    publication_proof(&r, &repo, proof_request(&descriptor), hash, raw, None, pool)
+                };
                 let failure = read(&short).await.unwrap_err();
                 assert!(failure.to_string().contains(error), "{failure:#}");
                 // Only the shared read can supply a complete proof for the next caller.
@@ -2542,7 +2570,7 @@ mod tempfile_followup_tests {
                 publication_proof(
                     &r,
                     &repo,
-                    descriptor.clone(),
+                    proof_request(&descriptor),
                     hash,
                     raw,
                     None,
@@ -2600,7 +2628,7 @@ mod tempfile_followup_tests {
                 let admitted = publication_proof(
                     &r,
                     &repo,
-                    descriptor.clone(),
+                    proof_request(&descriptor),
                     hash,
                     &expected,
                     None,
@@ -2637,7 +2665,7 @@ mod tempfile_followup_tests {
                 publication_proof(
                     &r,
                     &repo,
-                    descriptor.clone(),
+                    proof_request(&descriptor),
                     hash,
                     &expected,
                     None,

@@ -108,8 +108,8 @@ pub unsafe extern "C" fn strata_source_get_fd(
 
 // The native writer's own cached URL encodes the digest in Nix32 but leaves
 // the encoded size in FileSize. Registry URLs already bind both values.
-pub(super) fn stream_descriptor(key: &str, file_size: u64) -> Result<OciDescriptor> {
-    let mut d = any_nar_descriptor(key)?;
+pub(super) fn stream_descriptor(key: &str, file_size: u64) -> Result<NarDescriptor> {
+    let mut d = parse_any_nar_key(key)?.0;
     if d.size == -1 && file_size != 0 {
         d.size = file_size.try_into()?;
     }

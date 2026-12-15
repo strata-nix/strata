@@ -210,10 +210,42 @@ fn nar_stream_binds_encoded_size_to_the_cached_key() {
     for suffix in [".nar.zst", ".nar.xz", ".nar"] {
         let key = format!("nar/{}{suffix}", nix_base32(&id));
         let descriptor = stream_descriptor(&key, 4).unwrap();
-        assert_eq!(descriptor.digest, digest(b"blob"));
+        assert_eq!(descriptor.digest.as_str(), digest(b"blob"));
         assert_eq!(descriptor.size, 4);
         assert_eq!(stream_descriptor(&key, 0).unwrap().size, -1);
         assert!(stream_descriptor(&key, u64::MAX).is_err());
+    }
+}
+
+#[test]
+fn checked_nar_files_keep_key_size_and_digest_across_retries() {
+    let rt = runtime().unwrap();
+    let id = Sha256::digest(b"blob");
+    let canonical = format!("nar/{id:x}-4.nar");
+    let native = format!("nar/{}.nar.zst", nix_base32(&id));
+    for (key, determinate, body, succeeds) in [
+        (&canonical, 0, b"blob".as_slice(), true),
+        (&native, 1, b"blob", true),
+        (&format!("nar/{id:x}-3.nar"), 1, b"blob", false),
+        (&native, 0, b"xxxx", false),
+    ] {
+        let (repo, server) =
+            registry_responses(vec![("GET", 503, vec![]), ("GET", 200, body.to_vec())]);
+        let policy = NarRecoverySettings {
+            attempts: 2,
+            determinate,
+            ..Default::default()
+        };
+        let result = rt.block_on(policy.read(cache_get(&repo, &Default::default(), key)));
+        server.join().unwrap();
+        if succeeds {
+            let mut file = result.unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, body);
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
 

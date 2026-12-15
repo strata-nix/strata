@@ -59,13 +59,7 @@ impl FileIdentity {
         Self::format_digest(&self.hash)
     }
     pub fn format_digest(hash: &[u8; 32]) -> String {
-        use std::fmt::Write;
-        let mut digest = String::with_capacity(71);
-        digest.push_str("sha256:");
-        for byte in hash {
-            write!(digest, "{byte:02x}").unwrap();
-        }
-        digest
+        oci_client::client::Sha256Digest::from_hash(hash).into_string()
     }
     pub fn sri(&self) -> String {
         format!(
