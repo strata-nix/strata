@@ -41,6 +41,7 @@ use oci_client::{
     secrets::RegistryAuth,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
@@ -224,16 +225,13 @@ impl<'a> CacheDestination<'a> {
         self.0.connect(settings)
     }
 
-    async fn open(
-        value: &str,
-        settings: &TransportSettings,
-        pool: Option<&ReadPool>,
-    ) -> Result<Registry> {
-        RegistryTarget::parse(value, pool.is_some())?
-            .repository()?
-            .0
-            .open(settings, pool)
-            .await
+    // A queued native read outlives the borrowed C++ repository string.
+    fn native_read(value: &str) -> Result<CacheDestination<'static>> {
+        let target = RegistryTarget::parse(value, true)?.repository()?.0;
+        Ok(CacheDestination(RegistryTarget {
+            value: Cow::Owned(value.to_owned()),
+            ..target
+        }))
     }
 }
 
@@ -245,7 +243,7 @@ pub fn validate_cache_destination(value: &str) -> Result<()> {
 
 /// A parsed registry target. Credentials are resolved only on connection.
 pub struct RegistryTarget<'a> {
-    value: &'a str,
+    value: Cow<'a, str>,
     plaintext: bool,
     reference: Reference,
 }
@@ -258,7 +256,7 @@ impl<'a> RegistryTarget<'a> {
         let plaintext = protocol_is_plaintext(protocol)?;
         let (_, reference) = parse_explicit_reference(rest, native_read)?;
         Ok(Self {
-            value,
+            value: Cow::Borrowed(value),
             plaintext,
             reference,
         })

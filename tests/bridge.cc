@@ -52,7 +52,7 @@ struct Done final : strata::Completion {
 
 int main()
 {
-    Receipt rejected, queued;
+    Receipt rejected, invalidRepository, queued;
     {
         auto session = strata::native_session({}, false, 0, {});
         strata::Settings settings{};
@@ -90,10 +90,14 @@ int main()
         strata::submit_narinfo(*session, {}, settings, bytes("not-a-narinfo"), 1, std::make_unique<Done>(rejected));
         assert(rejected.calls == 1 && rejected.drops == 1 && rejected.thread == std::this_thread::get_id());
 
-        // The key is accepted synchronously. The empty repository is rejected
-        // on the driver before any network access. Session drop drains delivery.
-        strata::submit_realisation(*session, {}, settings,
-            bytes("build-trace-v2/00000000000000000000000000000000-test.drv/out.doi"), 1,
+        auto trace = bytes("build-trace-v2/00000000000000000000000000000000-test.drv/out.doi");
+        strata::submit_realisation(*session, {}, settings, trace, 1, std::make_unique<Done>(invalidRepository));
+        assert(invalidRepository.calls == 1 && invalidRepository.drops == 1
+            && invalidRepository.thread == std::this_thread::get_id());
+
+        // A directory as the netrc file fails on the driver before network I/O.
+        settings.netrc_file = bytes(".");
+        strata::submit_realisation(*session, bytes("oci://example.invalid/cache"), settings, trace, 1,
             std::make_unique<Done>(queued));
     }
     assert(queued.calls == 1 && queued.drops == 1 && queued.thread != std::this_thread::get_id());

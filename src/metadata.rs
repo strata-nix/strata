@@ -53,7 +53,7 @@ pub(super) enum Key {
 }
 
 struct Request {
-    repository: String,
+    repository: CacheDestination<'static>,
     settings: TransportSettings,
     key: Key,
     interrupt: tokio::sync::watch::Receiver<()>,
@@ -68,22 +68,22 @@ impl Request {
             // A signal also reaches requests still queued at the time.
             // Closing the sender without a signal drains normally.
             Ok(()) = self.interrupt.changed() => bail!("metadata read interrupted"),
-            result = self.recovery.run(callback_text(&self.repository, &self.settings, &self.key, &pool)) => result,
+            result = self.recovery.run(callback_text(self.repository, &self.settings, &self.key, &pool)) => result,
         }}).await
     }
 }
 
 async fn callback_text(
-    repository: &str,
+    repository: CacheDestination<'_>,
     settings: &TransportSettings,
     key: &Key,
     pool: &ReadPool,
 ) -> Result<String> {
     match key {
-        Key::NarInfo(hash) => narinfo_text(repository, settings, hash, Some(pool)).await,
+        Key::NarInfo(hash) => read_narinfo(repository, settings, hash, Some(pool)).await,
         Key::Realisation(key) => Ok(String::from_utf8(
             cache_objects::get_bytes(
-                crate::RegistryTarget::parse(repository, true)?.repository()?,
+                repository,
                 settings,
                 key,
                 cache_objects::Kind::Realisation,
@@ -221,7 +221,7 @@ pub(super) fn submit(
             let key = bridge::text(key)?;
             let key = validate_key(key)?;
             let request = Request {
-                repository: bridge::text(repository)?.to_owned(),
+                repository: CacheDestination::native_read(bridge::text(repository)?)?,
                 settings: settings.owned(session)?,
                 key,
                 interrupt: session.interrupt.subscribe(),
@@ -329,7 +329,7 @@ mod tests {
         for _ in 0..2 {
             let result = runtime
                 .block_on(recovery.run(callback_text(
-                    &repo,
+                    CacheDestination::native_read(&repo).unwrap(),
                     &TransportSettings {
                         stalled_download_timeout: 1,
                         ..Default::default()
@@ -342,6 +342,38 @@ mod tests {
             assert_eq!(result, text);
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_repositories_complete_once_without_a_driver() {
+        let (tx, rx) = sync::channel();
+        let session = CacheReadSession::default();
+        for (key, validate) in [
+            (
+                "00000000000000000000000000000000.narinfo",
+                narinfo_key as fn(&str) -> Result<Key>,
+            ),
+            (
+                "build-trace-v2/00000000000000000000000000000000-test.drv/out.doi",
+                realisation_key,
+            ),
+        ] {
+            submit(
+                &session,
+                b"oci://example.invalid/cache:tag",
+                &bridge::ffi::Settings::default(),
+                key.as_bytes(),
+                1,
+                record(&tx),
+                validate,
+            );
+            let (code, error) = rx.try_recv().unwrap();
+            assert_eq!(code, -1);
+            assert!(error.contains("without a tag or digest"));
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(session.metadata.lock().unwrap().is_none());
+        assert!(session.runtime.lock().unwrap().is_none());
     }
 
     #[test]
@@ -503,8 +535,11 @@ mod tests {
                 bridge::interrupt(&session);
             }
             let request = Request {
-                repository: String::new(),
-                settings: TransportSettings::default(),
+                repository: CacheDestination::native_read("oci://example.invalid/cache").unwrap(),
+                settings: TransportSettings {
+                    netrc_file: ".".into(),
+                    ..Default::default()
+                },
                 key: narinfo_key("00000000000000000000000000000000.narinfo").unwrap(),
                 interrupt: session.interrupt.subscribe(),
                 recovery: session.recovery.clone(),
@@ -521,7 +556,7 @@ mod tests {
             [
                 (-1, "metadata read interrupted".into()),
                 (-1, "metadata read interrupted".into()),
-                (-1, "registry reference requires a protocol".into()),
+                (-1, "unable to read configured Nix netrc file".into()),
             ]
         );
     }

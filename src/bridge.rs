@@ -1,7 +1,7 @@
 //! Synchronous CXX entry points. The existing session drives asynchronous work.
 use crate::cache::Publication;
 use crate::{
-    CacheReadSession, NarStream, TransportSettings, cache_get_read, cache_has_read, is_missing,
+    CacheDestination, CacheRead, CacheReadSession, NarStream, TransportSettings, is_missing,
     metadata, native, recovery, stream_descriptor,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -160,11 +160,16 @@ impl CacheReadSession {
 }
 
 impl Settings<'_> {
+    fn paths(&self) -> Result<(&str, &str)> {
+        Ok((text(self.netrc_file)?, text(self.ca_file)?))
+    }
+
     pub(super) fn owned(&self, session: &CacheReadSession) -> Result<TransportSettings> {
+        let (netrc_file, ca_file) = self.paths()?;
         Ok(TransportSettings {
-            netrc_file: text(self.netrc_file)?.to_owned(),
+            netrc_file: netrc_file.to_owned(),
             credential_helpers: session.helpers.clone(),
-            ca_file: text(self.ca_file)?.to_owned(),
+            ca_file: ca_file.to_owned(),
             connect_timeout: self.connect_timeout,
             stalled_download_timeout: self.stalled_download_timeout,
         })
@@ -296,14 +301,13 @@ fn cache_has(
 ) -> Status {
     let mut exists = false;
     let mut status = call(|| {
+        let request = CacheRead::parse_native(text(repository)?, text(key)?, true)?;
+        let settings = settings.owned(session)?;
         exists = session.run_sync(
             Some(probe),
-            session.recovery.run(cache_has_read(
-                text(repository)?,
-                &settings.owned(session)?,
-                text(key)?,
-                Some(&session.pool),
-            )),
+            session
+                .recovery
+                .run(request.exists(&settings, Some(&session.pool))),
         )?;
         Ok(())
     });
@@ -322,15 +326,13 @@ fn cache_get(
     mut sink: Pin<&mut Output>,
 ) -> Status {
     call(|| {
-        let key = text(key)?;
+        let request = CacheRead::parse_native(text(repository)?, text(key)?, true)?;
+        let settings = settings.owned(session)?;
         let content = session.run_sync(
             Some(probe),
-            session.recovery.run(cache_get_read(
-                text(repository)?,
-                &settings.owned(session)?,
-                key,
-                Some(&session.pool),
-            )),
+            session
+                .recovery
+                .run(request.read_with_pool(&settings, Some(&session.pool))),
         )?;
         native::transfer(content, |data| sink.as_mut().write(data))
     })
@@ -349,17 +351,18 @@ unsafe fn cache_put_nar(
     call(|| {
         use std::os::fd::BorrowedFd;
         let repository = crate::RegistryTarget::parse(text(repository)?, true)?.repository()?;
-        let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
         let key = crate::cache::WriteKey::parse(text(key)?)?;
         ensure!(
             matches!(key, crate::cache::WriteKey::Nar(_)),
             "expected native NAR key"
         );
+        let settings = settings.owned(session)?;
+        let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
         session.run_sync(
             Some(probe),
             session.recovery.scope(crate::cache::cache_put_file(
                 repository,
-                &settings.owned(session)?,
+                &settings,
                 key,
                 file,
                 None,
@@ -384,16 +387,18 @@ fn cache_put(
         let key = text(key)?;
         let repository = crate::CacheDestination::parse(text(repository)?)?;
         let key = crate::cache::WriteKey::parse(key)?;
+        let metadata = key.metadata();
+        let size = native::UploadSize::new(size_hint, metadata)?;
+        let signature_hash = match (&key, signing && metadata) {
+            (crate::cache::WriteKey::NarInfo(hash), true) => Some(*hash),
+            (_, true) => bail!("expected narinfo key"),
+            (_, false) => None,
+        };
         let settings = settings.owned(session)?;
-        if key.metadata() {
-            let bytes = native::read_metadata_upload(
-                |data, count| source.as_mut().read(data, count),
-                size_hint,
-            )?;
-            if signing {
-                let crate::cache::WriteKey::NarInfo(hash) = key else {
-                    bail!("expected narinfo key")
-                };
+        let read = |data: &mut [u8], count: &mut usize| source.as_mut().read(data, count);
+        if metadata {
+            let bytes = size.read_metadata(read)?;
+            if let Some(hash) = signature_hash {
                 return session.run_sync(
                     Some(probe),
                     session.recovery.scope(crate::cache::update_signatures(
@@ -416,11 +421,7 @@ fn cache_put(
                 )),
             );
         }
-        let (bytes, encoded) = native::read_upload(
-            |data, count| source.as_mut().read(data, count),
-            size_hint,
-            false,
-        )?;
+        let (bytes, encoded) = size.read_file(read)?;
         // The SDK already chose to upload even if it supplied a stream
         // rather than a seekable spool. Keep that decision on both paths.
         session.run_sync(
@@ -474,9 +475,12 @@ fn submit_realisation(
     );
 }
 
-// A failed open has no stream. A successful open has one exclusive owner
-// whose destructor preserves NarStream's existing abort and join behavior.
-pub(crate) struct NarSlot(Option<NarStream>);
+// Repository errors have always surfaced on the first read, after open.
+pub(crate) enum NarSlot {
+    Empty,
+    Failed(Option<anyhow::Error>),
+    Open(NarStream),
+}
 
 pub(super) fn nar_open(
     session: &CacheReadSession,
@@ -487,12 +491,20 @@ pub(super) fn nar_open(
     file_size: u64,
     status: &mut Status,
 ) -> Box<NarSlot> {
-    let mut out = Box::new(NarSlot(None));
+    let mut out = Box::new(NarSlot::Empty);
     *status = call(|| {
-        let mut interrupt = session.interrupt.subscribe();
         let d = stream_descriptor(text(key)?, file_size)?;
-        let repository = text(repository)?.to_owned();
+        let repository = match CacheDestination::native_read(text(repository)?) {
+            Ok(repository) => repository,
+            Err(error) => {
+                // Invalid settings are synchronous open errors even on this path.
+                settings.paths()?;
+                *out = NarSlot::Failed(Some(error));
+                return Ok(());
+            }
+        };
         let settings = settings.owned(session)?;
+        let mut interrupt = session.interrupt.subscribe();
         let pool = session.pool.clone();
         // Leave four native reader chunks of room for download/restore overlap.
         let (reader, writer) = tokio::io::duplex(256 * 1024);
@@ -503,7 +515,7 @@ pub(super) fn nar_open(
                 biased;
                 Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
                 result = crate::interrupt::scoped(signal, failures.run(async {
-                    let r = crate::CacheDestination::open(&repository, &settings, Some(&pool)).await?;
+                    let r = repository.0.open(&settings, Some(&pool)).await?;
                     // Nix may start a read on its 512 KiB copy coroutine.
                     // Keep the transfer state off that stack across polls.
                     Box::pin(r.transport.stage_blob(
@@ -513,7 +525,7 @@ pub(super) fn nar_open(
                 })) => result,
             }
         })?;
-        out.0 = Some(stream);
+        *out = NarSlot::Open(stream);
         Ok(())
     });
     out
@@ -522,7 +534,42 @@ pub(super) fn nar_open(
 pub(super) fn nar_read(stream: &mut NarSlot, data: &mut [u8], count: &mut usize) -> Status {
     call(|| {
         ensure!(!data.is_empty(), "empty NAR buffer");
-        *count = stream.0.as_mut().context("null NAR stream")?.read(data)?;
+        match stream {
+            NarSlot::Empty => bail!("null NAR stream"),
+            NarSlot::Failed(error) => {
+                return Err(error.take().context("NAR stream already finished")?);
+            }
+            NarSlot::Open(reader) => *count = reader.read(data)?,
+        }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_error_waits_for_read_without_starting_a_driver() {
+        let session = CacheReadSession::default();
+        let mut status = Status::default();
+        let key = format!("nar/{}-4.nar", "0".repeat(64));
+        let mut stream = nar_open(
+            &session,
+            b"oci://example.invalid/cache:tag",
+            &Settings::default(),
+            NarRecoverySettings::default(),
+            key.as_bytes(),
+            4,
+            &mut status,
+        );
+        assert_eq!(status.code, 0);
+        let mut count = 0;
+        let status = nar_read(&mut stream, &mut [0; 4], &mut count);
+        assert_eq!(status.code, -1);
+        assert!(status.message.contains("without a tag or digest"));
+        assert_eq!(count, 0);
+        assert!(session.metadata.lock().unwrap().is_none());
+        assert!(session.runtime.lock().unwrap().is_none());
+    }
 }

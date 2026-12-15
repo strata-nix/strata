@@ -140,7 +140,7 @@ pub(crate) async fn put_bytes(
     bytes: Vec<u8>,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    // Both native adapters admit these bytes through read_metadata_upload.
+    // Both native adapters admit these bytes through UploadSize::read_metadata.
     let descriptor = artifact::config_descriptor(METADATA, &bytes)?;
     let r = repository.tagged(tag(key)).open(settings, pool).await?;
     if !r.available(&descriptor).await? {
@@ -210,13 +210,12 @@ pub(crate) async fn get_bytes(
 }
 
 pub(crate) async fn exists_verified(
-    repository: &str,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
     pool: Option<&ReadPool>,
 ) -> Result<()> {
-    let repository = crate::RegistryTarget::parse(repository, pool.is_some())?.repository()?;
     let metadata = kind.is_metadata();
     let media_type = if metadata { METADATA } else { LOG };
     let (r, manifest, data) = object_manifest(repository, settings, key, media_type, pool).await?;
@@ -366,9 +365,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            let exists = exists_verified(&repo, &settings, key, kind, None)
-                .await
-                .unwrap_err();
+            let exists = crate::cache_has(&repo, &settings, key).await.unwrap_err();
             for error in [read, exists] {
                 assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
             }
@@ -392,12 +389,9 @@ mod tests {
         let pool = ReadPool::default();
         crate::runtime().unwrap().block_on(async {
             let settings = TransportSettings::default();
-            exists_verified(&repo, &settings, key, kind, Some(&pool))
-                .await
-                .unwrap();
-            let error = exists_verified(&repo, &settings, key, kind, Some(&pool))
-                .await
-                .unwrap_err();
+            let exists = || crate::cache_has_read(&repo, &settings, key, Some(&pool));
+            assert!(exists().await.unwrap());
+            let error = exists().await.unwrap_err();
             assert!(error.is::<ExistingCacheArtifact>());
         });
         server.join().unwrap();

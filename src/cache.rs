@@ -654,8 +654,8 @@ pub(super) async fn cache_put_file(
     if let Some(id) = &encoded {
         check_key(id)?;
     }
-    let repository = repository.0;
-    let scope = repository.value;
+    let mut repository = repository.0;
+    let scope = std::mem::take(&mut repository.value);
     let r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
     let proof = if let Some(encoded) = encoded {
         NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?
@@ -676,7 +676,7 @@ pub(super) async fn cache_put_file(
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
-        uploads.remember(scope, &r.auth, &proof)?;
+        uploads.remember(&scope, &r.auth, &proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
@@ -855,10 +855,11 @@ async fn put_narinfo_text(
     // admission when the proof supplies the actual decimal width.
     ensure_metadata_length((fixed + nar_key_len(n.size.max(1) as u64)) as u64)?;
     let deferred = (n.size < 0).then_some(fixed);
-    let repository = repository.0;
-    let scope = repository.value;
+    let mut repository = repository.0;
+    let scope = std::mem::take(&mut repository.value);
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let descriptor = publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
+    let descriptor =
+        publication_proof(&r, &scope, n, encoded_hash, &raw, deferred, uploads).await?;
     // The field map borrows the URL directly from this record.
     let span = native_hash.map(|_| {
         let start = url.as_ptr().addr() - text.as_ptr().addr();
@@ -981,29 +982,9 @@ pub(super) async fn cache_has_read(
     key: &str,
     pool: Option<&ReadPool>,
 ) -> Result<bool> {
-    if let Some(name) = key.strip_prefix("nar/") {
-        let (d, _) = parse_nar_name(name)?;
-        let r = CacheDestination::open(repository, settings, pool).await?;
-        return match r.available(&d).await {
-            Err(error) if is_missing(&error) => Ok(false),
-            result => result,
-        };
-    }
-    if let Some(kind) = cache_objects::kind(key) {
-        return match cache_objects::exists_verified(repository, settings, key, kind, pool).await {
-            Ok(_) => Ok(true),
-            Err(error) if is_missing(&error) => Ok(false),
-            Err(error) => Err(error),
-        };
-    }
-    if let Some(hash) = key.strip_suffix(".narinfo") {
-        return match narinfo_text(repository, settings, store_hash(hash)?, pool).await {
-            Ok(_) => Ok(true),
-            Err(error) if is_missing(&error) => Ok(false),
-            Err(error) => Err(error),
-        };
-    }
-    bail!("unsupported cache key")
+    CacheRead::parse_native(repository, key, pool.is_some())?
+        .exists(settings, pool)
+        .await
 }
 
 /// Bounded metadata stays in memory. NARs and build logs stay file-backed.
@@ -1028,7 +1009,7 @@ impl<'a> CacheRead<'a> {
         Self::parse_native(repository, key, false)
     }
 
-    fn parse_native(repository: &'a str, key: &'a str, native: bool) -> Result<Self> {
+    pub(super) fn parse_native(repository: &'a str, key: &'a str, native: bool) -> Result<Self> {
         let object = if let Some(name) = key.strip_prefix("nar/") {
             ReadKey::Nar(parse_nar_name(name)?.0)
         } else if let Some(kind) = cache_objects::kind(key) {
@@ -1049,7 +1030,32 @@ impl<'a> CacheRead<'a> {
         self.read_with_pool(settings, None).await
     }
 
-    async fn read_with_pool(
+    pub(super) async fn exists(
+        self,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<bool> {
+        let result = match self.key {
+            ReadKey::Nar(descriptor) => {
+                let r = self.repository.0.open(settings, pool).await?;
+                r.available(&descriptor).await
+            }
+            ReadKey::SideFile(key, kind) => {
+                cache_objects::exists_verified(self.repository, settings, key, kind, pool)
+                    .await
+                    .map(|()| true)
+            }
+            ReadKey::Narinfo(hash) => read_narinfo(self.repository, settings, hash, pool)
+                .await
+                .map(|_| true),
+        };
+        match result {
+            Err(error) if is_missing(&error) => Ok(false),
+            result => result,
+        }
+    }
+
+    pub(super) async fn read_with_pool(
         self,
         settings: &TransportSettings,
         pool: Option<&ReadPool>,
@@ -1124,9 +1130,12 @@ pub async fn cache_get_bytes(
     let hash = key
         .strip_suffix(".narinfo")
         .context("unsupported cache key")?;
-    Ok(narinfo_text(repository, settings, store_hash(hash)?, None)
-        .await?
-        .into_bytes())
+    let hash = store_hash(hash)?;
+    Ok(
+        read_narinfo(CacheDestination::parse(repository)?, settings, hash, None)
+            .await?
+            .into_bytes(),
+    )
 }
 
 pub(super) async fn cache_get_read(
@@ -1140,17 +1149,7 @@ pub(super) async fn cache_get_read(
         .await
 }
 
-pub(super) async fn narinfo_text(
-    repository: &str,
-    settings: &TransportSettings,
-    hash: &str,
-    pool: Option<&ReadPool>,
-) -> Result<String> {
-    let repository = RegistryTarget::parse(repository, pool.is_some())?.repository()?;
-    read_narinfo(repository, settings, hash, pool).await
-}
-
-async fn read_narinfo(
+pub(super) async fn read_narinfo(
     repository: CacheDestination<'_>,
     settings: &TransportSettings,
     hash: &str,
