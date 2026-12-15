@@ -69,13 +69,22 @@ fn protocol_is_plaintext(protocol: &str) -> Result<bool> {
         _ => bail!("unsupported registry protocol"),
     }
 }
+
+fn shared_path(path: &str) -> Arc<str> {
+    if path.is_empty() {
+        Arc::default()
+    } else {
+        path.into()
+    }
+}
+
 /// Native Nix transport settings, resolved by the plugin or CLI before a transfer.
 #[derive(Clone, Debug)]
 pub struct TransportSettings {
-    pub netrc_file: String,
+    pub netrc_file: Arc<str>,
     /// Disabled unless explicitly loaded for one user-side operation.
     pub credential_helpers: CredentialHelpers,
-    pub ca_file: String,
+    pub ca_file: Arc<str>,
     /// Seconds; zero disables the connect deadline, as in Nix.
     pub connect_timeout: u64,
     /// Seconds without received data; zero disables the read deadline.
@@ -84,9 +93,9 @@ pub struct TransportSettings {
 impl Default for TransportSettings {
     fn default() -> Self {
         Self {
-            netrc_file: String::new(),
+            netrc_file: Arc::default(),
             credential_helpers: CredentialHelpers::default(),
-            ca_file: String::new(),
+            ca_file: Arc::default(),
             connect_timeout: 15,
             stalled_download_timeout: 300,
         }

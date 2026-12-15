@@ -481,7 +481,7 @@ fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
     let mut netrc = tempfile::NamedTempFile::new().unwrap();
     writeln!(netrc, "machine 127.0.0.1 login user password pass").unwrap();
     let settings = TransportSettings {
-        netrc_file: netrc.path().to_string_lossy().into_owned(),
+        netrc_file: netrc.path().to_str().unwrap().into(),
         ..Default::default()
     };
     let rt = runtime().unwrap();
@@ -812,7 +812,7 @@ fn canonical_oci_protocols() {
 fn registry_native_cache_write() {
     let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
     let netrc_file = TransportSettings {
-        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap().into(),
         ..Default::default()
     };
     let directory = std::path::PathBuf::from(std::env::var("STRATA_TEST_CACHE").unwrap());
@@ -910,7 +910,7 @@ fn registry_native_cache_write() {
 fn registry_source_codec_roundtrips_and_legacy_raw() {
     let repository = std::env::var("STRATA_TEST_REGISTRY").unwrap();
     let netrc = TransportSettings {
-        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap(),
+        netrc_file: std::env::var("STRATA_TEST_NETRC").unwrap().into(),
         ..Default::default()
     };
     let path = std::env::var("STRATA_TEST_NAR").unwrap();

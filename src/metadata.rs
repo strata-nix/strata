@@ -330,7 +330,7 @@ mod tests {
             },
             true,
         );
-        recovery.options.agent_suffix = b"strata-test".to_vec();
+        recovery.options.agent_suffix = Some(b"strata-test".as_slice().into());
         // The intentional per-frame delay exceeds the network read timeout.
         recovery.options.download_kib = 1;
         for _ in 0..2 {

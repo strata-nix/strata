@@ -58,9 +58,9 @@ unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<Tr
     let netrc_file = unsafe { input(value.netrc_file)? };
     let ca_file = unsafe { input(value.ca_file)? };
     Ok(TransportSettings {
-        netrc_file: netrc_file.into(),
+        netrc_file: crate::shared_path(netrc_file),
         credential_helpers: Default::default(),
-        ca_file: ca_file.into(),
+        ca_file: crate::shared_path(ca_file),
         connect_timeout: value.connect_timeout,
         stalled_download_timeout: value.stalled_download_timeout,
     })

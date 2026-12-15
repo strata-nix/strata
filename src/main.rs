@@ -185,7 +185,7 @@ fn parse_transport_settings(
     config: &serde_json::Value,
 ) -> Result<(TransportSettings, strata::NarRecoverySettings)> {
     let value = |name: &str| &config[name]["value"];
-    let path = |name: &str| -> Result<String> {
+    let path = |name: &str| -> Result<std::sync::Arc<str>> {
         let raw = value(name)
             .as_str()
             .with_context(|| format!("invalid Nix {name}"))?;
@@ -193,7 +193,11 @@ fn parse_transport_settings(
             !raw.contains(['\r', '\n', '\0']),
             "invalid path in Nix {name}"
         );
-        Ok(raw.to_owned())
+        Ok(if raw.is_empty() {
+            Default::default()
+        } else {
+            raw.into()
+        })
     };
     let number = |name: &str| {
         value(name)
@@ -226,7 +230,7 @@ fn parse_transport_settings(
         netrc_file: path("netrc-file")?,
         credential_helpers: helpers,
         ca_file: if value("ssl-cert-file").is_null() && config.get("ssl-cert-file").is_some() {
-            String::new()
+            Default::default()
         } else {
             path("ssl-cert-file")?
         },
@@ -909,7 +913,7 @@ mod tests {
         let netrc = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(netrc.path(), "machine registry.example login").unwrap();
         let settings = TransportSettings {
-            netrc_file: netrc.path().to_string_lossy().into_owned(),
+            netrc_file: netrc.path().to_str().unwrap().into(),
             ..Default::default()
         };
         let error = source_destination(&format!(
@@ -995,8 +999,8 @@ mod tests {
             "filetransfer-retry-jitter":{"value":false}
         });
         let (settings, policy) = parse_transport_settings(&cfg).unwrap();
-        assert_eq!(settings.netrc_file, "/some directory/netrc");
-        assert_eq!(settings.ca_file, "");
+        assert_eq!(settings.netrc_file.as_ref(), "/some directory/netrc");
+        assert!(settings.ca_file.is_empty());
         assert_eq!(
             (settings.connect_timeout, settings.stalled_download_timeout),
             (4, 9)

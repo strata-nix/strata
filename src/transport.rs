@@ -73,7 +73,7 @@ pub(crate) struct ReadPool {
 // Only concurrent readers may share a resolution. The weak slot never
 // extends the lifetime of resolved credentials or CA bytes.
 struct Resolution {
-    key: PoolPolicy,
+    key: Arc<PoolPolicy>,
     paths: ReadPaths,
     helpers: CredentialHelpers,
     uid: (rustix::process::Uid, rustix::process::Uid),
@@ -97,12 +97,18 @@ struct ReadState {
 
 #[derive(PartialEq, Eq)]
 struct ReadPolicy {
-    transport: PoolPolicy,
+    transport: Arc<PoolPolicy>,
     helper: bool,
     paths: ReadPaths,
     bundle: Vec<u8>,
     uid: rustix::process::Uid,
     euid: rustix::process::Uid,
+}
+
+fn repository_policy(config: &ClientConfig, reference: &Reference) -> Option<PoolPolicy> {
+    PoolPolicy::with_separate_roots(config, || {
+        format!("{}/{}", reference.registry(), reference.repository())
+    })
 }
 
 impl ReadPool {
@@ -112,28 +118,28 @@ impl ReadPool {
         settings: &TransportSettings,
         reference: &Reference,
     ) -> Result<(Transport, Arc<RegistryAuth>)> {
-        let netrc_file = (!settings.netrc_file.is_empty()).then_some(settings.netrc_file.as_str());
-        let ca_file = (!settings.ca_file.is_empty()).then_some(settings.ca_file.as_str());
+        let netrc_file = (!settings.netrc_file.is_empty()).then_some(&settings.netrc_file);
+        let ca_file = (!settings.ca_file.is_empty()).then_some(&settings.ca_file);
         let config = base_config(plaintext, settings);
         let key = if plaintext || ca_file.is_some() {
-            PoolPolicy::with_separate_roots(&config, || {
-                format!("{}/{}", reference.registry(), reference.repository())
-            })
+            repository_policy(&config, reference)
         } else {
             None
         };
         let paths = || ReadPaths {
-            netrc_file: netrc_file.map(Arc::from),
-            ca_file: ca_file.map(Arc::from),
+            netrc_file: netrc_file.cloned(),
+            ca_file: ca_file.cloned(),
         };
-        let load = |paths| {
+        let load = |paths, key| {
             let pool = self.clone();
             let helpers = settings.credential_helpers.clone();
             let reference = reference.clone();
-            crate::interrupt::blocking(move || pool.reader(config, paths, &helpers, &reference))
+            crate::interrupt::blocking(move || {
+                pool.reader(config, paths, key, &helpers, &reference)
+            })
         };
         let Some(key) = key else {
-            return load(paths()).await;
+            return load(paths(), None).await;
         };
         let uid = (rustix::process::getuid(), rustix::process::geteuid());
         let flight = {
@@ -144,15 +150,15 @@ impl ReadPool {
             slot.upgrade()
                 .filter(|f| {
                     !f.result.initialized()
-                        && f.key == key
+                        && *f.key == key
                         && f.uid == uid
-                        && f.paths.netrc_file.as_deref() == netrc_file
-                        && f.paths.ca_file.as_deref() == ca_file
+                        && f.paths.netrc_file.as_ref() == netrc_file
+                        && f.paths.ca_file.as_ref() == ca_file
                         && f.helpers.same_session(&settings.credential_helpers)
                 })
                 .unwrap_or_else(|| {
                     let flight = Arc::new(Resolution {
-                        key,
+                        key: Arc::new(key),
                         paths: paths(),
                         helpers: settings.credential_helpers.clone(),
                         uid,
@@ -165,7 +171,7 @@ impl ReadPool {
         // Every resolution is bound privately before publication.
         Ok(flight
             .result
-            .get_or_try_init(|| load(flight.paths.clone()))
+            .get_or_try_init(|| load(flight.paths.clone(), Some(flight.key.clone())))
             .await?
             .clone())
     }
@@ -174,6 +180,7 @@ impl ReadPool {
         &self,
         mut config: ClientConfig,
         paths: ReadPaths,
+        key: Option<Arc<PoolPolicy>>,
         helpers: &CredentialHelpers,
         reference: &Reference,
     ) -> Result<(Transport, Arc<RegistryAuth>)> {
@@ -219,16 +226,20 @@ impl ReadPool {
                 .and_then(|mut file| file.read_to_end(&mut bundle))
                 .context("read Nix ssl-cert-file")?;
         }
-        // Compare the complete input to the PEM splitter. A match is valid
-        // only against a previously parsed, successfully constructed client.
-        let Some(transport) = PoolPolicy::with_separate_roots(&config, || {
-            format!("{}/{}", reference.registry(), reference.repository())
-        }) else {
+        // Proxy eligibility can change during resolution. The configuration
+        // and pacing are unchanged, so reuse the flight's repository key.
+        let transport = match key {
+            Some(key) => PoolPolicy::allows_separate_roots(&config).then_some(key),
+            None => repository_policy(&config, reference).map(Arc::new),
+        };
+        let Some(transport) = transport else {
             if !plaintext {
                 config.tls_certs_only = bundle_certificates(&bundle)?;
             }
             return Ok((bound_reader(config)?, auth));
         };
+        // Compare the complete input to the PEM splitter. A match is valid
+        // only against a previously parsed, successfully constructed client.
         let key = ReadPolicy {
             transport,
             helper,
@@ -278,7 +289,7 @@ fn base_config(plaintext: bool, settings: &TransportSettings) -> ClientConfig {
 fn client_config(plaintext: bool, settings: &TransportSettings) -> Result<ClientConfig> {
     let mut config = base_config(plaintext, settings);
     if !plaintext && !settings.ca_file.is_empty() {
-        let pem = std::fs::read(&settings.ca_file).context("read Nix ssl-cert-file")?;
+        let pem = std::fs::read(settings.ca_file.as_ref()).context("read Nix ssl-cert-file")?;
         config.tls_certs_only = bundle_certificates(&pem)?;
     }
     Ok(config)
@@ -451,7 +462,7 @@ mod policy_tests {
                 let reference = target.parse().unwrap();
                 let options = oci_transport::RequestOptions {
                     download_kib: kib,
-                    agent_suffix: target.as_bytes().to_vec(),
+                    agent_suffix: Some(target.as_bytes().into()),
                 };
                 let (reader, auth) = options
                     .scope(pool.resolve(true, &settings, &reference))
@@ -485,18 +496,22 @@ mod policy_tests {
             "machine registry.example login fixture password first",
         )
         .unwrap();
-        let settings = TransportSettings {
-            netrc_file: netrc.to_str().unwrap().into(),
-            ca_file: ca.to_str().unwrap().into(),
+        let native = crate::bridge::ffi::Settings {
+            netrc_file: netrc.as_os_str().as_encoded_bytes(),
+            ca_file: ca.as_os_str().as_encoded_bytes(),
             ..Default::default()
         };
+        let session = crate::CacheReadSession::default();
+        let settings = native.owned(&session).unwrap();
+        // A separate callback has equal paths in distinct allocations.
+        let waiter = native.owned(&session).unwrap();
         let reference = "registry.example/cache:fixture".parse().unwrap();
         let pool = ReadPool::default();
         let resolve = || pool.resolve(false, &settings, &reference);
         crate::runtime().unwrap().block_on(async {
             let mut first = pin!(resolve());
-            let mut second = pin!(resolve());
-            let paths = {
+            let mut second = pin!(pool.resolve(false, &waiter, &reference));
+            let (paths, key) = {
                 // Hold the reader until both callers have joined the same lookup.
                 let _guard = pool.state.lock().unwrap();
                 let mut cx = Context::from_waker(Waker::noop());
@@ -509,7 +524,15 @@ mod policy_tests {
                     &flight,
                     &pool.resolving.lock().unwrap().upgrade().unwrap()
                 ));
-                flight.paths.clone()
+                assert!(Arc::ptr_eq(
+                    flight.paths.netrc_file.as_ref().unwrap(),
+                    &settings.netrc_file
+                ));
+                assert!(Arc::ptr_eq(
+                    flight.paths.ca_file.as_ref().unwrap(),
+                    &settings.ca_file
+                ));
+                (flight.paths.clone(), flight.key.clone())
             };
             let (a, b) = tokio::join!(first, second);
             let expected = RegistryAuth::Basic("fixture".into(), "first".into());
@@ -520,6 +543,7 @@ mod policy_tests {
             {
                 let state = pool.state.lock().unwrap();
                 let (policy, _) = state.entry.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&key, &policy.transport));
                 assert!(Arc::ptr_eq(
                     paths.netrc_file.as_ref().unwrap(),
                     policy.paths.netrc_file.as_ref().unwrap()

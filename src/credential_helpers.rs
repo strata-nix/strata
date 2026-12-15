@@ -326,7 +326,7 @@ mod tests {
         )
         .unwrap();
         let fresh = || TransportSettings {
-            netrc_file: netrc.to_string_lossy().into_owned(),
+            netrc_file: netrc.to_str().unwrap().into(),
             credential_helpers: CredentialHelpers::new(&mapping, home.into()).unwrap(),
             ..Default::default()
         };

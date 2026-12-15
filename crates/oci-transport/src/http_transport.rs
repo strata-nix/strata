@@ -5,6 +5,7 @@ use oci_client::{
     client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol},
     transport::{Body, BoxError, EffectiveUrl, Request},
 };
+use std::sync::Arc;
 
 // Keep Retry-After with the read future even on a shared HTTP client.
 // The pinned OCI error type does not expose response headers.
@@ -26,7 +27,7 @@ pub async fn read_attempt<T>(read: impl Future<Output = T>) -> (T, Option<String
 #[derive(Clone, Default)]
 pub struct RequestOptions {
     pub download_kib: u32,
-    pub agent_suffix: Vec<u8>,
+    pub agent_suffix: Option<Arc<[u8]>>,
 }
 
 tokio::task_local! {
@@ -185,7 +186,7 @@ fn with_http(
             }
             let download_kib = OPTIONS
                 .try_with(|options| {
-                    let suffix = &options.agent_suffix;
+                    let suffix = options.agent_suffix.as_deref().unwrap_or_default();
                     if !suffix.is_empty() {
                         let mut value = Vec::with_capacity(agent.len() + 1 + suffix.len());
                         value.extend_from_slice(agent.as_bytes());
@@ -279,17 +280,23 @@ impl PoolPolicy {
         config: &ClientConfig,
         scope: impl FnOnce() -> String,
     ) -> Option<Self> {
+        Self::allows_separate_roots(config).then(|| Self::from_config(config, scope()))
+    }
+
+    /// Recheck eligibility before retaining a previously keyed configuration.
+    /// Callers must independently compare the explicit roots.
+    pub fn allows_separate_roots(config: &ClientConfig) -> bool {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
         // The locked workspace leaves reqwest's system-proxy feature off,
         // so automatic proxy discovery on macOS only reads the variables below.
-        if validate_policy(config).is_err()
-            || !cfg!(any(target_os = "linux", target_os = "macos"))
-            || config.https_proxy.is_some()
-            || config.http_proxy.is_some()
-            || config.no_proxy.is_some()
-            || [
+        validate_policy(config).is_ok()
+            && cfg!(any(target_os = "linux", target_os = "macos"))
+            && config.https_proxy.is_none()
+            && config.http_proxy.is_none()
+            && config.no_proxy.is_none()
+            && [
                 "HTTP_PROXY",
                 "http_proxy",
                 "HTTPS_PROXY",
@@ -301,11 +308,7 @@ impl PoolPolicy {
                 "REQUEST_METHOD",
             ]
             .iter()
-            .any(|name| std::env::var_os(name).is_some())
-        {
-            return None;
-        }
-        Some(Self::from_config(config, scope()))
+            .all(|name| std::env::var_os(name).is_none())
     }
 
     fn from_config(config: &ClientConfig, scope: impl Into<String>) -> Self {
@@ -356,20 +359,46 @@ mod tests {
     fn blocking_scope_reuses_the_captured_suffix() {
         let options = RequestOptions {
             download_kib: 128,
-            agent_suffix: b"strata-test".to_vec(),
+            agent_suffix: Some(b"strata-test".as_slice().into()),
         };
-        let suffix = options.agent_suffix.as_ptr();
+        let suffix = options.agent_suffix.as_ref().unwrap().as_ptr();
         options.sync_scope(|| {
             let client_options = RequestOptions::for_client();
             assert_eq!(client_options.download_kib, 128);
-            assert!(client_options.agent_suffix.is_empty());
+            assert!(client_options.agent_suffix.is_none());
             client_options.sync_scope(|| assert!(paced()));
             OPTIONS.with(|active| {
-                assert_eq!(active.agent_suffix.as_ptr(), suffix);
+                assert_eq!(active.agent_suffix.as_ref().unwrap().as_ptr(), suffix);
                 assert_eq!(active.download_kib, 128);
             });
         });
         assert!(!paced());
+    }
+
+    #[test]
+    fn async_scopes_share_suffix_bytes_and_restore_the_outer_request() {
+        let suffix: Arc<[u8]> = b"strata-test".as_slice().into();
+        let options = RequestOptions {
+            download_kib: 128,
+            agent_suffix: Some(suffix.clone()),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            runtime.block_on(options.scope(async {
+                RequestOptions::default()
+                    .scope(async {
+                        OPTIONS.with(|active| assert!(active.agent_suffix.is_none()));
+                    })
+                    .await;
+                OPTIONS.with(|active| {
+                    assert!(Arc::ptr_eq(active.agent_suffix.as_ref().unwrap(), &suffix));
+                    assert_eq!(active.download_kib, 128);
+                });
+            }));
+            assert!(!paced());
+        }
     }
 
     #[test]

@@ -3267,7 +3267,7 @@ mod publication_tests {
     fn direct_nar_reads_reject_repository_selectors_before_credentials() {
         let credentials = tempfile::tempdir().unwrap();
         let settings = TransportSettings {
-            netrc_file: credentials.path().to_string_lossy().into_owned(),
+            netrc_file: credentials.path().to_str().unwrap().into(),
             ..Default::default()
         };
         let key = nar_key(&artifact::config_descriptor(NAR, b"ordinary").unwrap());

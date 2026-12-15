@@ -226,9 +226,9 @@ impl Settings<'_> {
     pub(super) fn owned(&self, session: &CacheReadSession) -> Result<TransportSettings> {
         let (netrc_file, ca_file) = self.paths()?;
         Ok(TransportSettings {
-            netrc_file: netrc_file.to_owned(),
+            netrc_file: crate::shared_path(netrc_file),
             credential_helpers: session.helpers.clone(),
-            ca_file: ca_file.to_owned(),
+            ca_file: crate::shared_path(ca_file),
             connect_timeout: self.connect_timeout,
             stalled_download_timeout: self.stalled_download_timeout,
         })
@@ -263,7 +263,7 @@ fn native_session(
     let mut recovery = recovery::Recovery::new(policy, suppress);
     recovery.options = oci_transport::RequestOptions {
         download_kib,
-        agent_suffix: suffix.to_vec(),
+        agent_suffix: (!suffix.is_empty()).then(|| Arc::from(suffix)),
     };
     Box::new(CacheReadSession {
         recovery: Arc::new(recovery),
