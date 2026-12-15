@@ -154,8 +154,13 @@ pub(crate) mod ffi {
 unsafe impl Send for ffi::Completion {}
 
 impl CacheReadSession {
-    // Each native store has a fixed repository. Only producers initialize
-    // this slot, so opening the store never forces repository admission.
+    // A native store has one immutable repository. The first read or producer
+    // admits it lazily. Settings and credentials still belong to each operation.
+    fn admitted(&self, value: &str) -> &(String, Result<RegistryEndpoint>) {
+        self.destination
+            .get_or_init(|| (value.to_owned(), RegistryEndpoint::native_read(value)))
+    }
+
     pub(super) fn destination<'a>(
         &'a self,
         repository: &'a [u8],
@@ -165,7 +170,17 @@ impl CacheReadSession {
         {
             return Ok(crate::CacheDestination(endpoint.clone(), scope));
         }
-        crate::RegistryTarget::parse(text(repository)?, true)?.repository()
+        self.checked_destination(text(repository)?)
+    }
+
+    fn checked_destination<'a>(&'a self, value: &'a str) -> Result<crate::CacheDestination<'a>> {
+        let (scope, endpoint) = self.admitted(value);
+        if scope != value {
+            // Direct bridge callers can supply a different repository.
+            return crate::RegistryTarget::parse(value, true)?.repository();
+        }
+        let endpoint = endpoint.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        Ok(crate::CacheDestination(endpoint.clone(), scope))
     }
 
     fn configure_helpers(&mut self, mappings: &[u8]) -> Result<()> {
@@ -230,9 +245,7 @@ fn native_session(
 fn admit_destination(session: &CacheReadSession, repository: &[u8]) -> Status {
     call(|| {
         let value = text(repository)?;
-        let (scope, endpoint) = session
-            .destination
-            .get_or_init(|| (value.to_owned(), RegistryEndpoint::native_read(value)));
+        let (scope, endpoint) = session.admitted(value);
         ensure!(scope == value, "store publication destination changed");
         endpoint
             .as_ref()
@@ -356,7 +369,10 @@ fn cache_get(
     mut sink: Pin<&mut Output>,
 ) -> Status {
     call(|| {
-        let request = CacheRead::parse_native(text(repository)?, text(key)?, true)?;
+        let repository = text(repository)?;
+        let request = CacheRead::with_endpoint(text(key)?, || {
+            Ok(session.checked_destination(repository)?.0)
+        })?;
         let settings = settings.owned(session)?;
         let content = session.run_sync(
             Some(probe),
@@ -524,8 +540,8 @@ pub(super) fn nar_open(
     let mut out = Box::new(NarSlot::Empty);
     *status = call(|| {
         let d = stream_descriptor(text(key)?, file_size)?;
-        let repository = match RegistryEndpoint::native_read(text(repository)?) {
-            Ok(repository) => repository,
+        let repository = match session.checked_destination(text(repository)?) {
+            Ok(repository) => repository.0,
             Err(error) => {
                 // Invalid settings are synchronous open errors even on this path.
                 settings.paths()?;
@@ -578,6 +594,59 @@ pub(super) fn nar_read(stream: &mut NarSlot, data: &mut [u8], count: &mut usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_admission_is_lazy_and_scoped_to_the_exact_repository() {
+        let session = CacheReadSession::default();
+        let scope = "oci://example.invalid/cache";
+        assert!(session.destination.get().is_none());
+        let first = session.destination(scope.as_bytes()).unwrap();
+        let (stored, endpoint) = session.destination.get().unwrap();
+        assert_eq!(stored, scope);
+        assert_eq!(endpoint.as_ref().unwrap().reference, first.0.reference);
+        assert!(std::ptr::eq(first.1, stored.as_str()));
+        assert_eq!(admit_destination(&session, scope.as_bytes()).code, 0);
+
+        let other = b"oci+http://example.invalid/cache";
+        assert!(session.destination(other).unwrap().0.plaintext);
+        assert_eq!(admit_destination(&session, other).code, -1);
+        assert!(!session.destination(scope.as_bytes()).unwrap().0.plaintext);
+        assert!(session.runtime.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn nar_open_keeps_native_input_and_settings_errors_synchronous() {
+        let session = CacheReadSession::default();
+        let key = format!("nar/{}-4.nar", "0".repeat(64));
+        let valid = Settings::default();
+        let invalid = Settings {
+            netrc_file: b"\xff",
+            ..Default::default()
+        };
+        let scope = b"oci://example.invalid/cache";
+        for (repository, settings) in [
+            (b"\xff".as_slice(), &valid),
+            (scope, &invalid),
+            (scope, &invalid),
+            (b"oci://example.invalid/cache:tag", &invalid),
+        ] {
+            let mut status = Status::default();
+            let stream = nar_open(
+                &session,
+                repository,
+                settings,
+                NarRecoverySettings::default(),
+                key.as_bytes(),
+                4,
+                &mut status,
+            );
+            assert_eq!(status.code, -1);
+            assert!(status.message.contains("utf-8"));
+            assert!(matches!(*stream, NarSlot::Empty));
+        }
+        assert_eq!(session.destination.get().unwrap().0.as_bytes(), scope);
+        assert!(session.runtime.lock().unwrap().is_none());
+    }
 
     #[test]
     fn repository_error_waits_for_read_without_starting_a_driver() {
