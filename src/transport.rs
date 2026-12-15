@@ -76,7 +76,7 @@ struct Resolution {
     key: PoolPolicy,
     settings: TransportSettings,
     uid: (rustix::process::Uid, rustix::process::Uid),
-    result: tokio::sync::OnceCell<(Transport, RegistryAuth)>,
+    result: tokio::sync::OnceCell<(Transport, Arc<RegistryAuth>)>,
 }
 
 #[derive(Default)]
@@ -103,7 +103,7 @@ impl ReadPool {
         plaintext: bool,
         settings: &TransportSettings,
         reference: &Reference,
-    ) -> Result<(Transport, RegistryAuth)> {
+    ) -> Result<(Transport, Arc<RegistryAuth>)> {
         let load = || {
             let pool = self.clone();
             let settings = settings.clone();
@@ -155,7 +155,7 @@ impl ReadPool {
         plaintext: bool,
         settings: &TransportSettings,
         reference: &Reference,
-    ) -> Result<(Transport, RegistryAuth)> {
+    ) -> Result<(Transport, Arc<RegistryAuth>)> {
         let resolved = settings.credential_helpers.resolve(reference, plaintext);
         let helper = matches!(resolved, Ok(Some(_)));
         let new_transport = |config| {
@@ -175,7 +175,10 @@ impl ReadPool {
         crate::interrupt::check()?;
         let auth = match resolved? {
             Some(auth) => auth,
-            None => crate::netrc::registry_auth(reference.registry(), &settings.netrc_file)?,
+            None => Arc::new(crate::netrc::registry_auth(
+                reference.registry(),
+                &settings.netrc_file,
+            )?),
         };
         // Bind while the client is private. Concurrent waiters on the same
         // resolution must never race to insert the first auth-store entry.
@@ -383,6 +386,7 @@ mod policy_tests {
         let reference = "registry.example/cache:fixture".parse().unwrap();
         let pool = ReadPool::default();
         crate::runtime().unwrap().block_on(async {
+            let mut previous = None;
             for password in ["first", "second"] {
                 std::fs::write(
                     netrc.path(),
@@ -390,7 +394,17 @@ mod policy_tests {
                 )
                 .unwrap();
                 let (_, auth) = pool.resolve(false, &settings, &reference).await.unwrap();
-                assert_eq!(auth, RegistryAuth::Basic("fixture".into(), password.into()));
+                assert_eq!(
+                    *auth,
+                    RegistryAuth::Basic("fixture".into(), password.into())
+                );
+                if let Some(previous) = previous.replace(auth.clone()) {
+                    assert!(!Arc::ptr_eq(&previous, &auth));
+                    assert_eq!(
+                        *previous,
+                        RegistryAuth::Basic("fixture".into(), "first".into())
+                    );
+                }
                 assert!(pool.state.lock().unwrap().entry.is_none());
             }
         });
@@ -441,20 +455,25 @@ mod policy_tests {
             }
             let (a, b) = tokio::join!(first, second);
             let expected = RegistryAuth::Basic("fixture".into(), "first".into());
-            assert_eq!(a.unwrap().1, expected);
-            assert_eq!(b.unwrap().1, expected);
+            let a = a.unwrap().1;
+            let b = b.unwrap().1;
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(*a, expected);
             fs::write(
                 &netrc,
                 "machine registry.example login fixture password second",
             )
             .unwrap();
             let rotated = RegistryAuth::Basic("fixture".into(), "second".into());
-            assert_eq!(resolve().await.unwrap().1, rotated);
+            let refreshed = resolve().await.unwrap().1;
+            assert!(!Arc::ptr_eq(&a, &refreshed));
+            assert_eq!(*refreshed, rotated);
+            assert_eq!(*a, expected);
             fs::write(&ca, "empty trust bundle").unwrap();
             assert!(resolve().await.is_err());
             assert!(pool.state.lock().unwrap().entry.is_none());
             fs::write(&ca, &fixture).unwrap();
-            assert_eq!(resolve().await.unwrap().1, rotated);
+            assert_eq!(*resolve().await.unwrap().1, rotated);
         });
     }
 

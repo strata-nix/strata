@@ -32,7 +32,7 @@ struct Helpers {
     programs: BTreeMap<String, PathBuf>,
     home: PathBuf,
     uid: process::Uid,
-    resolved: Mutex<Option<(String, RegistryAuth, Instant)>>,
+    resolved: Mutex<Option<(String, Arc<RegistryAuth>, Instant)>>,
 }
 
 impl CredentialHelpers {
@@ -101,7 +101,7 @@ impl CredentialHelpers {
         &self,
         reference: &Reference,
         plaintext: bool,
-    ) -> Result<Option<RegistryAuth>> {
+    ) -> Result<Option<Arc<RegistryAuth>>> {
         let Some(config) = &self.0 else {
             return Ok(None);
         };
@@ -134,7 +134,7 @@ impl CredentialHelpers {
         if config.uid.is_root() {
             trusted_root_path(program)?;
         }
-        let auth = get(program, &config.home, authority, TIMEOUT)?;
+        let auth = Arc::new(get(program, &config.home, authority, TIMEOUT)?);
         *cached = Some((authority.to_owned(), auth.clone(), Instant::now()));
         Ok(Some(auth))
     }
@@ -347,8 +347,9 @@ mod tests {
                 .unwrap()
                 .block_on(Registry::open(url, &fallback, Some(&pool)))
                 .unwrap()
-                .auth,
-            local
+                .auth
+                .as_ref(),
+            &local
         );
         let ticket = home.join("ticket");
         std::fs::write(&ticket, "first\n").unwrap();
@@ -357,14 +358,16 @@ mod tests {
             initial.auth,
             RegistryAuth::Basic("AWS".into(), "first".into())
         );
-        assert_eq!(
+        let pooled = || {
             crate::runtime()
                 .unwrap()
                 .block_on(Registry::open(url, &settings, Some(&pool)))
                 .unwrap()
-                .auth,
-            initial.auth
-        );
+                .auth
+        };
+        let snapshot = pooled();
+        assert_eq!(*snapshot, initial.auth);
+        assert!(Arc::ptr_eq(&snapshot, &pooled()));
         std::fs::write(&ticket, "second\n").unwrap();
         assert_eq!(Registry::new(url, &settings).unwrap().auth, initial.auth);
         assert_eq!(
@@ -382,14 +385,13 @@ mod tests {
             .as_mut()
             .unwrap()
             .2 -= REFRESH;
+        let refreshed = pooled();
+        assert!(!Arc::ptr_eq(&snapshot, &refreshed));
         assert_eq!(
-            crate::runtime()
-                .unwrap()
-                .block_on(Registry::open(url, &settings, Some(&pool)))
-                .unwrap()
-                .auth,
+            *refreshed,
             RegistryAuth::Basic("AWS".into(), "second".into())
         );
+        assert_eq!(*snapshot, initial.auth);
         assert!(!format!("{settings:?}").contains("first"));
     }
 

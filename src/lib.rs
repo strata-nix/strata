@@ -92,12 +92,15 @@ impl Default for TransportSettings {
     }
 }
 
-pub struct Registry {
+pub struct Registry<A = RegistryAuth> {
     transport: Transport,
     pub reference: Reference,
-    pub auth: RegistryAuth,
+    pub auth: A,
     pub protocol: String,
 }
+
+// Internal sessions share the immutable credential snapshot used for proof scope.
+type SharedRegistry = Registry<Arc<RegistryAuth>>;
 
 // Given an admitted domain, host:port or localhost, recognize a strict subset
 // of oci-spec 0.10.0's reference grammar without compiling its regex. A miss
@@ -302,21 +305,36 @@ impl<'a> RegistryTarget<'a> {
         }
     }
 
-    async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
+    async fn open(
+        self,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<SharedRegistry> {
         self.into_endpoint().open(settings, pool).await
     }
 }
 
 impl RegistryEndpoint {
-    async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
+    async fn open(
+        self,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<SharedRegistry> {
         let Self {
             plaintext,
             reference,
         } = self;
         let Some(pool) = pool else {
             let settings = settings.clone();
-            return interrupt::blocking(move || Registry::connect(plaintext, reference, &settings))
-                .await;
+            return interrupt::blocking(move || {
+                SharedRegistry::connect_with(
+                    plaintext,
+                    reference,
+                    &settings,
+                    std::convert::identity,
+                )
+            })
+            .await;
         };
         let (transport, auth) = pool.resolve(plaintext, settings, &reference).await?;
         Ok(Registry {
@@ -343,31 +361,51 @@ impl Registry {
         reference: Reference,
         settings: &TransportSettings,
     ) -> Result<Self> {
+        // Public callers own the credentials and can move them out of Registry.
+        Self::connect_with(plaintext, reference, settings, Arc::unwrap_or_clone)
+    }
+
+    #[cfg(test)]
+    async fn open(
+        value: &str,
+        settings: &TransportSettings,
+        pool: Option<&ReadPool>,
+    ) -> Result<SharedRegistry> {
+        RegistryTarget::parse(value, pool.is_some())?
+            .open(settings, pool)
+            .await
+    }
+}
+
+impl<A> Registry<A> {
+    // Helpers already hold a shared snapshot. Netrc returns owned credentials.
+    fn connect_with(
+        plaintext: bool,
+        reference: Reference,
+        settings: &TransportSettings,
+        from_helper: impl FnOnce(Arc<RegistryAuth>) -> A,
+    ) -> Result<Self>
+    where
+        A: From<RegistryAuth> + std::borrow::Borrow<RegistryAuth>,
+    {
         let authority = reference.registry();
         let (transport, auth) =
             if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
-                (transport::for_helper(authority, settings)?, auth)
+                (
+                    transport::for_helper(authority, settings)?,
+                    from_helper(auth),
+                )
             } else {
                 let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-                (transport::new(plaintext, settings)?, auth)
+                (transport::new(plaintext, settings)?, auth.into())
             };
-        transport.bind(&reference, &auth)?;
+        transport.bind(&reference, auth.borrow())?;
         Ok(Self {
             transport,
             reference,
             auth,
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
-    }
-    #[cfg(test)]
-    async fn open(
-        value: &str,
-        settings: &TransportSettings,
-        pool: Option<&ReadPool>,
-    ) -> Result<Self> {
-        RegistryTarget::parse(value, pool.is_some())?
-            .open(settings, pool)
-            .await
     }
 
     async fn manifest_with_config(

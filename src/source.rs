@@ -24,8 +24,8 @@ impl Read for SourceReader {
 /// Keep the reader alive until its result is observable. This lets an
 /// early decoder/spool error cancel the producer without a secondary pipe
 /// error, while producer failures still take precedence over truncated EOF.
-pub(super) async fn consume_blob<T: Send + 'static>(
-    registry: &Registry,
+pub(super) async fn consume_blob<T: Send + 'static, A>(
+    registry: &Registry<A>,
     layer: &OciDescriptor,
     consume: impl FnOnce(&mut SourceReader) -> Result<T> + Send + 'static,
 ) -> Result<(T, u64)> {
@@ -228,7 +228,7 @@ pub(super) enum SourceRead<'a> {
 }
 
 pub(super) struct ResolvedSource {
-    registry: Registry,
+    registry: SharedRegistry,
     manifest: ManifestDescriptors,
     data: Option<String>,
 }

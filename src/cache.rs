@@ -369,7 +369,7 @@ enum ProofLookup {
 struct ProofState {
     scope: Option<(
         String,
-        RegistryAuth,
+        Arc<RegistryAuth>,
         rustix::process::Uid,
         rustix::process::Uid,
     )>,
@@ -428,7 +428,7 @@ impl UploadProofs {
         Publication(self.state.clone())
     }
 
-    fn remember(&self, repository: &str, auth: &RegistryAuth, proof: &NarProof) -> Result<()> {
+    fn remember(&self, repository: &str, auth: &Arc<RegistryAuth>, proof: &NarProof) -> Result<()> {
         let mut state = self.scoped(repository, auth)?;
         if state.publications != 0
             && state.pending.len() == MAX_PENDING_PROOFS
@@ -451,7 +451,7 @@ impl UploadProofs {
     fn scoped(
         &self,
         repository: &str,
-        auth: &RegistryAuth,
+        auth: &Arc<RegistryAuth>,
     ) -> Result<std::sync::MutexGuard<'_, ProofState>> {
         let mut state = self
             .state
@@ -475,7 +475,7 @@ impl UploadProofs {
     fn slot(
         &self,
         repository: &str,
-        auth: &RegistryAuth,
+        auth: &Arc<RegistryAuth>,
         hash: [u8; 32],
         codec: Compression,
     ) -> Result<ProofLookup> {
@@ -908,7 +908,7 @@ async fn put_narinfo_text(
 }
 
 async fn publication_proof(
-    r: &Registry,
+    r: &SharedRegistry,
     repository: &str,
     mut descriptor: OciDescriptor,
     hash: [u8; 32],
@@ -981,7 +981,7 @@ fn proof_identity(decoded: &mut dyn Read, declared_size: Option<u64>) -> Result<
 // identity must still be checked, but no caller consumes the encoded bytes.
 // The bounded pipe replaces the complete proof-only download file.
 async fn inspect_remote_proof(
-    r: &Registry,
+    r: &SharedRegistry,
     descriptor: &OciDescriptor,
     hash: [u8; 32],
     compression: Compression,
@@ -1286,7 +1286,7 @@ async fn narinfo_manifest(
     target: RegistryEndpoint,
     settings: &TransportSettings,
     pool: Option<&ReadPool>,
-) -> Result<(Registry, ManifestDescriptors, Option<String>)> {
+) -> Result<(SharedRegistry, ManifestDescriptors, Option<String>)> {
     let r = target.open(settings, pool).await?;
     let (m, _, data) = r.manifest_with_config(CACHE, &[NARINFO]).await?;
     Ok((r, m, data))
@@ -2213,7 +2213,7 @@ mod tempfile_followup_tests {
     #[test]
     fn distinct_pending_uploads_survive_reusable_cache_pressure() {
         let uploads = UploadProofs::default();
-        let auth = RegistryAuth::Anonymous;
+        let auth = Arc::new(RegistryAuth::Anonymous);
         let proof = |n: usize| {
             let id = oci_transport::reader_identity(&mut n.to_le_bytes().as_slice()).unwrap();
             NarProof {
@@ -2292,12 +2292,13 @@ mod tempfile_followup_tests {
             ("HEAD", 200, encoded),
         ]);
         let mut id = oci_transport::reader_identity(&mut b"nar".as_slice()).unwrap();
+        let auth = Arc::new(RegistryAuth::Anonymous);
         for n in 0..MAX_PENDING_PROOFS {
             id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
             uploads
                 .remember(
                     &repo,
-                    &RegistryAuth::Anonymous,
+                    &auth,
                     &NarProof {
                         raw: id.clone(),
                         encoded: id.clone(),
@@ -2378,7 +2379,7 @@ mod tempfile_followup_tests {
             let raw = oci_transport::reader_identity(&mut b"fixture".as_slice())?;
             session.uploads.remember(
                 "repo",
-                &RegistryAuth::Anonymous,
+                &Arc::new(RegistryAuth::Anonymous),
                 &NarProof {
                     encoded: raw.clone(),
                     raw,
@@ -2404,7 +2405,7 @@ mod tempfile_followup_tests {
             raw,
             compression: Compression::None,
         };
-        let auth = RegistryAuth::Anonymous;
+        let auth = Arc::new(RegistryAuth::Anonymous);
         let slot = |repo: &str, hash: [u8; 32]| {
             uploads
                 .slot(repo, &auth, hash, Compression::None)
@@ -2413,6 +2414,17 @@ mod tempfile_followup_tests {
         };
         let shared = slot("one", hash);
         shared.set(proof.clone()).unwrap();
+        {
+            let state = uploads.state.lock().unwrap();
+            assert!(Arc::ptr_eq(&state.scope.as_ref().unwrap().1, &auth));
+        }
+        // Fresh resolutions with equal credentials still share content evidence.
+        let resolved = Arc::new(RegistryAuth::Anonymous);
+        let same = uploads
+            .slot("one", &resolved, hash, Compression::None)
+            .unwrap()
+            .shared();
+        assert!(Arc::ptr_eq(&shared, &same));
         assert_eq!(slot("one", hash).get(), Some(&proof));
         assert!(slot("one", [0; 32]).get().is_none());
         assert!(
@@ -2447,7 +2459,7 @@ mod tempfile_followup_tests {
             uploads
                 .slot(
                     "two",
-                    &RegistryAuth::Basic("fixture".into(), "changed".into()),
+                    &Arc::new(RegistryAuth::Basic("fixture".into(), "changed".into())),
                     hash,
                     Compression::None
                 )
@@ -3042,7 +3054,7 @@ mod publication_tests {
             compression: Compression::Zstd,
         };
         uploads
-            .remember(repo, &RegistryAuth::Anonymous, &proof)
+            .remember(repo, &Arc::new(RegistryAuth::Anonymous), &proof)
             .unwrap();
         let text = format!(
             "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {}\n",

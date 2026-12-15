@@ -1,6 +1,6 @@
 //! Native binary-cache side files, carried unchanged in typed OCI artifacts.
 use crate::transport::ReadPool;
-use crate::{ExistingCacheArtifact, Registry, TransportSettings, artifact, store_hash};
+use crate::{ExistingCacheArtifact, SharedRegistry, TransportSettings, artifact, store_hash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -165,7 +165,11 @@ async fn object_manifest(
     key: &str,
     media_type: &str,
     pool: Option<&ReadPool>,
-) -> Result<(Registry, oci_transport::ManifestDescriptors, Option<String>)> {
+) -> Result<(
+    SharedRegistry,
+    oci_transport::ManifestDescriptors,
+    Option<String>,
+)> {
     let r = repository.tagged(tag(key)).open(settings, pool).await?;
     let (manifest, _, data) = r
         .manifest_with_layer_types(&r.reference, ARTIFACT, &[CONFIG], &[media_type])
@@ -174,7 +178,7 @@ async fn object_manifest(
 }
 
 async fn check_config(
-    r: &Registry,
+    r: &SharedRegistry,
     manifest: &oci_transport::ManifestDescriptors,
     data: Option<String>,
     key: &str,
