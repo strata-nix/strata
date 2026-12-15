@@ -203,18 +203,22 @@ fn parse_transport_settings(
     let helpers = if rustix::process::geteuid().is_root() || config.get(HELPER_SETTING).is_none() {
         strata::CredentialHelpers::default()
     } else {
-        let mappings: std::collections::BTreeMap<String, String> =
-            serde_json::from_value(value(HELPER_SETTING).clone())
-                .context("invalid Nix helper setting")?;
+        let mappings = value(HELPER_SETTING)
+            .as_object()
+            .context("invalid Nix helper setting")?;
         let mut pairs = String::new();
         for (host, program) in mappings {
+            let program = program.as_str().context("invalid Nix helper setting")?;
             ensure!(
                 !host.contains('=')
                     && !host.contains(char::is_whitespace)
                     && !program.contains(char::is_whitespace),
                 "invalid Nix helper mapping"
             );
-            pairs.push_str(&format!("{host}={program} "));
+            pairs.push_str(host);
+            pairs.push('=');
+            pairs.push_str(program);
+            pairs.push(' ');
         }
         strata::CredentialHelpers::for_cli(&pairs)?
     };
@@ -1009,6 +1013,40 @@ mod tests {
         );
         cfg["connect-timeout"]["value"] = serde_json::json!("unknown");
         assert!(parse_transport_settings(&cfg).is_err());
+    }
+
+    #[test]
+    fn cli_helper_settings_preserve_exact_hosts_and_validate_mappings() {
+        let mut cfg = serde_json::json!({
+            "netrc-file":{"value":""}, "ssl-cert-file":{"value":null},
+            "connect-timeout":{"value":4}, "stalled-download-timeout":{"value":9}
+        });
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({"example.org": 42}),
+            serde_json::json!({"bad=host": "/bin/helper"}),
+            serde_json::json!({"bad host": "/bin/helper"}),
+            serde_json::json!({"example.org": "/bad path"}),
+        ] {
+            cfg[HELPER_SETTING]["value"] = invalid;
+            assert_eq!(
+                parse_transport_settings(&cfg).is_ok(),
+                rustix::process::geteuid().is_root()
+            );
+        }
+        cfg[HELPER_SETTING]["value"] = serde_json::json!({
+            "a.example": "/bin/docker-credential-first",
+            "b.example:5443": "/bin/docker-credential-second=local"
+        });
+        let (settings, _) = parse_transport_settings(&cfg).unwrap();
+        // Plaintext rejects an exact helper match before invoking any program.
+        for host in ["a.example", "b.example:5443", "b.example"] {
+            let result = Registry::new(&format!("oci+http://{host}/cache"), &settings);
+            assert_eq!(
+                result.is_ok(),
+                rustix::process::geteuid().is_root() || host == "b.example"
+            );
+        }
     }
 
     #[test]

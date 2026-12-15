@@ -38,8 +38,8 @@ impl RequestOptions {
         OPTIONS.try_with(Clone::clone).unwrap_or_default()
     }
 
-    pub fn sync_scope<T>(&self, create: impl FnOnce() -> T) -> T {
-        OPTIONS.sync_scope(self.clone(), create)
+    pub fn sync_scope<T>(self, create: impl FnOnce() -> T) -> T {
+        OPTIONS.sync_scope(self, create)
     }
 
     pub async fn scope<T>(&self, work: impl Future<Output = T>) -> T {
@@ -176,16 +176,22 @@ fn with_http(
                     "credential helper requires a same-origin registry token service".into(),
                 );
             }
-            let options = RequestOptions::current();
-            if !options.agent_suffix.is_empty() {
-                let mut value = agent.as_bytes().to_vec();
-                value.push(b' ');
-                value.extend_from_slice(&options.agent_suffix);
-                request.headers_mut().insert(
-                    http::header::USER_AGENT,
-                    http::HeaderValue::from_bytes(&value)?,
-                );
-            }
+            let download_kib = OPTIONS
+                .try_with(|options| {
+                    let suffix = &options.agent_suffix;
+                    if !suffix.is_empty() {
+                        let mut value = Vec::with_capacity(agent.len() + 1 + suffix.len());
+                        value.extend_from_slice(agent.as_bytes());
+                        value.push(b' ');
+                        value.extend_from_slice(suffix);
+                        request.headers_mut().insert(
+                            http::header::USER_AGENT,
+                            http::HeaderValue::try_from(value)?,
+                        );
+                    }
+                    Ok::<_, BoxError>(options.download_kib)
+                })
+                .unwrap_or(Ok(0))?;
             let response =
                 network_wait(timeout, http.execute(reqwest::Request::try_from(request)?)).await?;
             let _ = RETRY_AFTER.try_with(|hint| {
@@ -194,7 +200,7 @@ fn with_http(
                     .get(http::header::RETRY_AFTER)
                     .map(|v| v.to_str().unwrap_or_default().to_owned());
             });
-            Ok::<_, BoxError>(paced_response(response, options.download_kib, timeout))
+            Ok::<_, BoxError>(paced_response(response, download_kib, timeout))
         }
     });
     Client::new_with_transport(config, service)
@@ -335,6 +341,22 @@ pub(crate) fn new_pooled(config: ClientConfig, pool: &ReadPool, scope: &str) -> 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn blocking_scope_reuses_the_captured_suffix() {
+        let options = RequestOptions {
+            download_kib: 128,
+            agent_suffix: b"strata-test".to_vec(),
+        };
+        let suffix = options.agent_suffix.as_ptr();
+        options.sync_scope(|| {
+            OPTIONS.with(|active| {
+                assert_eq!(active.agent_suffix.as_ptr(), suffix);
+                assert_eq!(active.download_kib, 128);
+            });
+        });
+        assert!(!paced());
+    }
 
     #[test]
     fn effective_url_survives_both_response_modes() {
