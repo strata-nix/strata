@@ -1695,7 +1695,7 @@ impl CacheDestination<'_> {
         settings: &TransportSettings,
         closure: NativeClosure,
     ) -> Result<Vec<String>> {
-        let registry = self.0.connect_for_publication(settings)?;
+        let registry = self.0.into_owned().connect_for_publication(settings)?;
         let mut refs = vec![String::new(); closure.0.len()];
         // Each worker takes the next path immediately. Disjoint output
         // slots preserve closure order even when reads finish out of order.
