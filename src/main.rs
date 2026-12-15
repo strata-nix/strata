@@ -287,16 +287,8 @@ fn publish_tree(
     compression: Compression,
     settings: &TransportSettings,
 ) -> Result<String> {
-    let registry = source_destination(reference, settings)?;
+    let registry = Registry::source_destination(reference, settings)?;
     runtime()?.block_on(registry.publish_source(dump_tree(path, compression)?))
-}
-fn source_destination(reference: &str, settings: &TransportSettings) -> Result<Registry> {
-    let registry = Registry::new(reference, settings)?;
-    ensure!(
-        registry.reference.tag().is_some() && registry.reference.digest().is_none(),
-        "source publication requires a tag destination without a digest"
-    );
-    Ok(registry)
 }
 fn flake_json(operation: &str, flake: &str) -> Result<serde_json::Value> {
     let output = Command::new("nix")
@@ -534,6 +526,26 @@ fn bind_source_metadata<'a>(
     // authenticated commit history. Retain it only with exact tree evidence.
     Ok((hash_matches || path_matches).then_some(metadata))
 }
+fn prepare_flake_source<'a>(
+    prefetched: &serde_json::Value,
+    metadata: &'a serde_json::Value,
+    replay: &serde_json::Value,
+    compression: Compression,
+) -> Result<(PreparedSource, Option<&'a serde_json::Value>)> {
+    let archive = serde_json::json!({"path": prefetched.get("storePath")
+        .context("native flake prefetch omitted root path")?});
+    let expected_hash = prefetched
+        .get("hash")
+        .and_then(|value| value.as_str())
+        .context("native flake prefetch omitted NAR hash")?;
+    let verified_metadata = bind_source_metadata(&archive, metadata, replay, expected_hash)?;
+    let source = dump_store_path(snapshot_path(&archive)?, compression)?;
+    ensure!(
+        expected_hash == source.nar_hash(),
+        "native flake prefetch NAR hash does not match root snapshot"
+    );
+    Ok((source, verified_metadata))
+}
 fn source_query(
     nar_hash: &str,
     dir: Option<&str>,
@@ -719,7 +731,7 @@ fn main() -> Result<()> {
                     compression,
                 },
         } => {
-            let registry = source_destination(&to, &settings)?;
+            let registry = Registry::source_destination(&to, &settings)?;
             // Let native Nix choose and lock the flake, including its directory.
             // Fetch that exact reference, not a second resolution of a
             // potentially mutable original reference.
@@ -735,15 +747,9 @@ fn main() -> Result<()> {
             // Native prefetch materializes only the root with the same native
             // fetcher authority; the locked input graph was checked above.
             let prefetched = flake_json("prefetch", locked_url)?;
-            let archive = serde_json::json!({"path": prefetched.get("storePath")
-                .context("native flake prefetch omitted root path")?});
-            let source = dump_store_path(snapshot_path(&archive)?, compression)?;
+            let (source, verified_metadata) =
+                prepare_flake_source(&prefetched, &metadata, &replay, compression)?;
             let hash = source.nar_hash();
-            ensure!(
-                prefetched.get("hash").and_then(|value| value.as_str()) == Some(hash),
-                "native flake prefetch NAR hash does not match root snapshot"
-            );
-            let verified_metadata = bind_source_metadata(&archive, &metadata, &replay, hash)?;
             let query = source_query(hash, dir, verified_metadata)?;
             let published = runtime()?.block_on(registry.publish_source(source))?;
             println!("{published}?{query}");
@@ -881,17 +887,61 @@ mod tests {
     use super::*;
     #[test]
     fn source_destination_is_rejected_before_native_dump() {
+        let netrc = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(netrc.path(), "machine registry.example login").unwrap();
+        let settings = TransportSettings {
+            netrc_file: netrc.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
         let error = publish_tree(
-            &format!("oci://example.invalid/source@sha256:{}", "a".repeat(64)),
+            &format!("oci://registry.example/source@sha256:{}", "a".repeat(64)),
             Path::new("/nonexistent-source-before-native-dump"),
             Compression::Zstd,
-            &TransportSettings::default(),
+            &settings,
         )
         .unwrap_err();
         assert!(
             error.to_string().contains("requires a tag destination"),
             "{error}"
         );
+        let credential_error =
+            Registry::source_destination("oci://registry.example/source:release", &settings)
+                .err()
+                .expect("accepted selectors resolve configured credentials");
+        assert!(credential_error.to_string().contains("netrc"));
+        let registry = Registry::source_destination(
+            "oci://registry.example/source:release",
+            &TransportSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(registry.reference.tag(), Some("release"));
+    }
+
+    #[test]
+    fn flake_declarations_are_bound_before_native_dump() {
+        let path = "/nonexistent-source-before-native-dump";
+        let replay = serde_json::json!({"type":"path"});
+        for (prefetched, metadata, expected) in [
+            (
+                serde_json::json!({"storePath":path}),
+                serde_json::json!({"path":path,"locked":{}}),
+                "prefetch omitted NAR hash",
+            ),
+            (
+                serde_json::json!({"storePath":path,"hash":"prefetch-hash"}),
+                serde_json::json!({"path":path,"locked":{"narHash":"different-hash"}}),
+                "flake root changed",
+            ),
+            (
+                serde_json::json!({"storePath":path,"hash":"prefetch-hash"}),
+                serde_json::json!({"path":"/other-source","locked":{}}),
+                "flake root changed",
+            ),
+        ] {
+            let result = prepare_flake_source(&prefetched, &metadata, &replay, Compression::Zstd);
+            let error = result.err().expect("contradictory native declaration");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     #[test]
@@ -1045,6 +1095,13 @@ mod tests {
         let contradictory =
             serde_json::json!({"path":"/nix/store/exact-source","locked":{"narHash":"different"}});
         assert!(bind_source_metadata(&archive, &contradictory, &replay, hash).is_err());
+        let alternative =
+            serde_json::json!({"path":"/nix/store/other-source","locked":{"narHash":hash}});
+        assert!(
+            bind_source_metadata(&archive, &alternative, &replay, hash)
+                .unwrap()
+                .is_some()
+        );
     }
     #[test]
     fn native_replay_and_optional_history_are_separate() {

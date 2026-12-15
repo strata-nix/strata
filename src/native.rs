@@ -303,7 +303,7 @@ pub unsafe extern "C" fn strata_cache_put(
     ffi(error, || {
         let key = unsafe { input(key)? };
         let key = WriteKey::parse(key)?;
-        let repository = RegistryTarget::parse(unsafe { input(repository)? }, false)?;
+        let repository = CacheDestination::parse(unsafe { input(repository)? })?;
         let source = source.context("null source")?;
         if key.metadata() {
             let bytes = read_metadata_upload(

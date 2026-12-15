@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shlex
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -33,6 +34,35 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     # Generate native reference objects independently, using the same SDK and options.
     reference = root / "auxiliary-cache"
     run("nix", "copy", "--to", reference.as_uri() + options, installable)
+    listing_key = Path(out).name.split("-", 1)[0] + ".ls"
+    debug_key = "debuginfo/" + build_id + ".debug"
+    codec_receipts = []
+    for codec in ("none", "xz"):
+        destination = cache_uri + "-debug-" + codec
+        requested = options.replace("compression=zstd", "compression=" + codec)
+        start = (root / "registry.log").stat().st_size
+        rejected = subprocess.run(["nix", "copy", "--to", destination + requested, out],
+                                  text=True, capture_output=True)
+        assert rejected.returncode and "requires compression=zstd" in rejected.stderr, rejected.stderr
+        log = (root / "registry.log").read_bytes()
+        events = [dict(token.split("=", 1) for token in shlex.split(line) if "=" in token)
+                  for line in log[start:].decode().splitlines()]
+        requests = [{"method": event["http.request.method"], "uri": event["http.request.uri"]}
+                    for event in events if "http.request.method" in event and "http.request.uri" in event]
+        assert not any("/blobs/" in request["uri"] or request["method"] in ("POST", "PUT", "PATCH")
+                       for request in requests), requests
+        codec_receipts.append({"codec": codec, "log_start_byte": start, "log_end_byte": len(log),
+                               "rejected_requests": requests})
+        for key in (listing_key, debug_key):
+            absent = subprocess.run(["strata", "cache", "get", destination, key], capture_output=True)
+            assert absent.returncode and not absent.stdout, key
+        run("nix", "copy", "--to", destination + options, out)
+        for key in (listing_key, debug_key):
+            assert run("strata", "cache", "get", destination, key) == (reference / key).read_text().strip(), key
+        archive = json.loads((reference / debug_key).read_text())["archive"].removeprefix("../")
+        assert subprocess.check_output(["strata", "cache", "get", destination, archive]) == (reference / archive).read_bytes()
+        # A complete destination still admits the SDK's ordinary valid-path skip.
+        run("nix", "copy", "--to", destination + requested, out)
     # Seed only the opaque output, including its native disk-cache entry.
     # Make credential resolution fail during the subsequent mapping upload.
     trace_repo = cache_uri + "-trace-order"
@@ -63,8 +93,6 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     log = run("nix", "log", "--store", cache_uri, drv)
     assert "STRATA_BUILD_LOG" in log and log == run("nix", "log", drv)
 
-    listing_key = Path(out).name.split("-", 1)[0] + ".ls"
-    debug_key = "debuginfo/" + build_id + ".debug"
     for key in (listing_key, debug_key, trace_key):
         actual = run("strata", "cache", "get", cache_uri, key)
         assert actual == (reference / key).read_text().strip(), key
@@ -81,4 +109,5 @@ def publish_auxiliary(run, root, cache_uri, secret, tools):
     assert encoded == (reference / archive).read_bytes()
     assert run("nix", "store", "cat", "--store", cache_uri, out + "/" + member) == "STRATA_DEBUG_MEMBER"
     return {"drv": drv, "output": out, "member": member, "listing_key": listing_key,
-            "build_trace_key": trace_key, "debug_key": debug_key, "archive_sha256": hashlib.sha256(encoded).hexdigest()}
+            "build_trace_key": trace_key, "debug_key": debug_key, "archive_sha256": hashlib.sha256(encoded).hexdigest(),
+            "package_codec_rejection": codec_receipts}

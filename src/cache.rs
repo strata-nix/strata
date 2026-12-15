@@ -201,15 +201,15 @@ impl ImportFields {
         Ok(())
     }
 
-    fn validate(self, compression: Compression, proof: &NarProof) -> Result<()> {
+    fn validate(&self, compression: Compression, proof: &NarProof) -> Result<()> {
         self.check_size(proof.encoded.size)?;
         check_file_hash(self.file_hash, proof.encoded.hash)?;
-        validate_proof_fields(self.raw, compression, proof)
+        validate_proof_fields(&self.raw, compression, proof)
     }
 }
 
 fn validate_proof_fields(
-    raw: FileIdentity,
+    raw: &FileIdentity,
     compression: Compression,
     proof: &NarProof,
 ) -> Result<()> {
@@ -228,7 +228,7 @@ fn validate_proof_fields(
     Ok(())
 }
 
-// Both callers have validated the framing, separators and unique fields.
+// Import preflight has validated framing, separators and unique fields.
 pub(super) fn rewritten_metadata(
     text: &str,
     descriptor: &OciDescriptor,
@@ -293,6 +293,10 @@ fn parse_nar_name(name: &str) -> Result<(OciDescriptor, Option<[u8; 32]>)> {
         Ok((parse_oci_nar_name(name)?, None))
     }
 }
+fn nar_key_len(size: u64) -> usize {
+    "nar/-.nar".len() + 64 + size.max(1).ilog10() as usize + 1
+}
+
 pub(super) fn nar_key(d: &OciDescriptor) -> String {
     format!(
         "nar/{}-{}.nar",
@@ -538,6 +542,9 @@ impl<'a> WriteKey<'a> {
     }
 }
 
+/// Write to a repository without a tag or digest. Archive writes require
+/// one complete zstd-compressed NAR from a native dump or checked input.
+/// Byte identity checks here do not parse NAR framing.
 pub async fn cache_put(
     repository: &str,
     settings: &TransportSettings,
@@ -545,6 +552,7 @@ pub async fn cache_put(
     file: File,
     size_hint: usize,
 ) -> Result<()> {
+    let repository = CacheDestination::parse(repository)?;
     let key = WriteKey::parse(key)?;
     if size_hint != 0 {
         if key.metadata() {
@@ -555,19 +563,11 @@ pub async fn cache_put(
             "native cache write size mismatch"
         );
     }
-    cache_put_file(
-        RegistryTarget::parse(repository, false)?,
-        settings,
-        key,
-        file,
-        None,
-        None,
-    )
-    .await
+    cache_put_file(repository, settings, key, file, None, None).await
 }
 
 pub(super) async fn cache_put_bytes(
-    repository: RegistryTarget<'_>,
+    repository: CacheDestination<'_>,
     settings: &TransportSettings,
     key: WriteKey<'_>,
     bytes: Vec<u8>,
@@ -600,7 +600,7 @@ pub(super) async fn cache_put_bytes(
 }
 
 pub(super) async fn cache_put_file(
-    repository: RegistryTarget<'_>,
+    repository: CacheDestination<'_>,
     settings: &TransportSettings,
     key: WriteKey<'_>,
     mut file: File,
@@ -627,19 +627,32 @@ pub(super) async fn cache_put_file(
         }
         WriteKey::Nar(expected) => expected,
     };
+    let check_key = |id: &FileIdentity| -> Result<()> {
+        ensure!(
+            id.hash == expected,
+            "native NAR key does not match encoded bytes"
+        );
+        Ok(())
+    };
+    if let Some(id) = &encoded {
+        check_key(id)?;
+    }
+    let repository = repository.0;
     let scope = repository.value;
     let r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let proof = match encoded {
-        Some(encoded) => NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?,
+    let proof = if let Some(encoded) = encoded {
+        NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?
+    } else {
         // Only the native adapter supplies an uninspected session file.
         // It checked that the anonymous spool is positioned at zero.
-        None if uploads.is_some() => NarProof::inspect_compressed(&mut file, Compression::Zstd)?,
-        None => NarProof::inspect(&mut file, Compression::Zstd)?,
+        let proof = if uploads.is_some() {
+            NarProof::inspect_compressed(&mut file, Compression::Zstd)?
+        } else {
+            NarProof::inspect(&mut file, Compression::Zstd)?
+        };
+        check_key(&proof.encoded)?;
+        proof
     };
-    ensure!(
-        proof.encoded.hash == expected,
-        "native NAR key does not match encoded bytes"
-    );
     let descriptor = proof.descriptor()?;
     interrupt::check()?;
     if let Some(uploads) = uploads {
@@ -720,7 +733,7 @@ fn signature_update<'a>(
 }
 
 pub(super) async fn update_signatures(
-    repository: RegistryTarget<'_>,
+    repository: CacheDestination<'_>,
     settings: &TransportSettings,
     hash: &str,
     bytes: Vec<u8>,
@@ -735,7 +748,7 @@ pub(super) async fn update_signatures(
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, mut manifest, data) = narinfo_manifest(repository.tagged(hash.into())?, settings, pool)
+    let (r, mut manifest, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool)
         .await
         .context("cannot read current signing target")?;
     let previous = String::from_utf8(r.config_bytes(&manifest.config, data).await?)?;
@@ -784,7 +797,7 @@ fn publication_size(url_size: i64, file_size: Option<&str>) -> Result<i64> {
 }
 
 async fn put_narinfo_text(
-    repository: RegistryTarget<'_>,
+    repository: CacheDestination<'_>,
     settings: &TransportSettings,
     hash: &str,
     text: String,
@@ -797,7 +810,8 @@ async fn put_narinfo_text(
         compression == Compression::Zstd,
         "package OCI writes require zstd; use native nix copy to transcode the input cache"
     );
-    let (mut n, decoded) = parse_any_nar_key(f.get("URL").context("missing native NAR URL")?)?;
+    let url = *f.get("URL").context("missing native NAR URL")?;
+    let (mut n, decoded) = parse_any_nar_key(url)?;
     if n.size == -1 {
         ensure!(
             n.media_type == compression.media_type(),
@@ -809,21 +823,35 @@ async fn put_narinfo_text(
     n.size = publication_size(n.size, f.get("FileSize").copied())?;
     ensure!(n.size != 0, "empty zstd NAR");
     let encoded_hash = decoded.map_or_else(|| sha256(&n.digest), Ok)?;
-    check_file_hash(declared_file_hash(&f)?, encoded_hash)?;
+    // A native URL has already validated its 52-byte Nix32 stem.
+    if let Some(file_hash) = f.get("FileHash")
+        && !(decoded.is_some() && file_hash.strip_prefix("sha256:") == Some(&url[4..56]))
+    {
+        check_file_hash(
+            Some(sha256(file_hash).context("invalid native FileHash")?),
+            encoded_hash,
+        )?;
+    }
     let raw = declared_nar(&f)?;
-    // A native URL without FileSize needs the proof to complete its OCI URL.
-    let rewritten = (n.size >= 0)
-        .then(|| rewritten_metadata(&text, &n, None))
-        .transpose()?;
+    let fixed = text.len() - url.len();
+    // With no FileSize, admit the shortest possible URL first. Finish
+    // admission when the proof supplies the actual decimal width.
+    ensure_metadata_length((fixed + nar_key_len(n.size.max(1) as u64)) as u64)?;
+    let deferred = (n.size < 0).then_some(fixed);
+    let repository = repository.0;
     let scope = repository.value;
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let (proof, descriptor) =
-        publication_proof(&r, scope, n, encoded_hash, compression, uploads).await?;
-    validate_proof_fields(raw, compression, &proof)?;
-    let rewritten = match rewritten {
-        Some(text) => text,
-        None => rewritten_metadata(&text, &descriptor, None)?,
-    };
+    let (_, descriptor) =
+        publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
+    // The field map borrows this exact URL span from the admitted record.
+    let start = url.as_ptr().addr() - text.as_ptr().addr();
+    let end = start + url.len();
+    let mut rewritten = text;
+    if decoded.is_some() {
+        let key = nar_key(&descriptor);
+        rewritten.reserve_exact(key.len().saturating_sub(end - start));
+        rewritten.replace_range(start..end, &key);
+    }
     r.reference = Reference::with_tag(
         r.reference.registry().to_owned(),
         r.reference.repository().to_owned(),
@@ -839,9 +867,11 @@ async fn publication_proof(
     repository: &str,
     mut descriptor: OciDescriptor,
     hash: [u8; 32],
-    compression: Compression,
+    raw: &FileIdentity,
+    deferred: Option<usize>,
     uploads: Option<&UploadProofs>,
 ) -> Result<(NarProof, OciDescriptor)> {
+    let compression = Compression::Zstd;
     let slot = match uploads {
         Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
         None => ProofSlot::default(),
@@ -859,6 +889,10 @@ async fn publication_proof(
         proof.encoded.hash == hash && (descriptor.size == -1 || descriptor.size == size),
         "metadata encoded descriptor mismatch"
     );
+    validate_proof_fields(raw, compression, proof)?;
+    if let Some(fixed) = deferred {
+        ensure_metadata_length((fixed + nar_key_len(proof.encoded.size)) as u64)?;
+    }
     descriptor.size = size;
     if !fetched {
         ensure!(
@@ -1354,6 +1388,16 @@ struct ImportEntry {
     path: std::path::PathBuf,
     stamp: FileStamp,
     snapshot: Arc<Snapshot>,
+    transcoded: bool,
+}
+
+struct ImportMetadata {
+    metadata: std::ops::Range<u64>,
+    metadata_stamp: FileStamp,
+    path: std::path::PathBuf,
+    compression: Compression,
+    declared: ImportFields,
+    rewrite: ImportRewriteLength,
     references: Vec<String>,
 }
 
@@ -1422,6 +1466,7 @@ fn stage_payload(
     staging: &Path,
     input: &mut File,
     compression: Compression,
+    declared: &ImportFields,
     budget: &mut StagingBudget,
 ) -> Result<Snapshot> {
     let mut snapshot = tempfile::NamedTempFile::new_in(staging)?;
@@ -1430,7 +1475,7 @@ fn stage_payload(
         budget,
     };
     let (original, normalized) =
-        snapshot_import_bounded(input, compression, output).with_context(|| {
+        snapshot_import_bounded(input, compression, output, Some(declared)).with_context(|| {
             format!(
                 "invalid cache NAR or staging failure after {} bytes in TMPDIR",
                 budget.used
@@ -1450,11 +1495,10 @@ fn stage_entries(
     staging: Option<&Path>,
     metadata: &mut File,
     budget: &mut StagingBudget,
-) -> Result<BTreeMap<String, ImportEntry>> {
-    // This fresh metadata file is append-only until preflight completes.
+) -> Result<(BTreeMap<String, ImportEntry>, Vec<String>)> {
+    // Keep admitted records file-backed while checking the complete graph.
     let mut offset = 0u64;
-    let mut snapshots = BTreeMap::new();
-    let mut entries = BTreeMap::new();
+    let mut records = BTreeMap::new();
     for e in files.entries()? {
         use std::os::unix::ffi::OsStrExt;
         let e = e?;
@@ -1469,6 +1513,7 @@ fn stage_entries(
             .to_owned();
         let (record, stat) = files.open(p)?;
         let metadata_stamp = stamp_of(&stat);
+        ensure_metadata_length(stat.len())?;
         let text = read_metadata(record)?;
         let f = if staging.is_some() {
             narinfo_syntax::import_fields(&text)?
@@ -1499,17 +1544,58 @@ fn stage_entries(
             })
             .collect::<Result<Vec<_>>>()?;
         let declared = ImportFields::parse(&f)?;
+        let rewrite = ImportRewriteLength::new(&text, &f, compression);
+        // A zstd input keeps its declared size. Otherwise apply the
+        // minimum possible width before writing to the metadata spool.
+        let known = declared
+            .file_size
+            .filter(|_| compression == Compression::Zstd);
+        ensure_metadata_length(rewrite.length(known.unwrap_or(1)) as u64)?;
+        let end = offset
+            .checked_add(text.len() as u64)
+            .context("metadata staging offset overflow")?;
+        StagingWriter {
+            file: metadata,
+            budget,
+        }
+        .write_all(text.as_bytes())
+        .context("cannot stage cache metadata in TMPDIR")?;
+        records.insert(
+            basename.to_owned(),
+            ImportMetadata {
+                metadata: offset..end,
+                metadata_stamp,
+                path,
+                compression,
+                declared,
+                rewrite,
+                references,
+            },
+        );
+        offset = end;
+    }
+    ensure!(!records.is_empty(), "cache contains no narinfo files");
+    let order = import_order(&records)?;
+    let mut snapshots = BTreeMap::new();
+    let mut entries = BTreeMap::new();
+    for (basename, record) in records {
+        let ImportMetadata {
+            metadata: range,
+            metadata_stamp,
+            path,
+            compression,
+            declared,
+            rewrite,
+            ..
+        } = record;
         let (mut input, stat) = files.open(&path)?;
         let stamp = stamp_of(&stat);
         // Reject a conflicting length before staging. The proof still binds
         // the bytes actually read, independently of this filesystem snapshot.
         declared.check_size(stamp.size)?;
-        if compression == Compression::Zstd {
-            // Only the URL changes. Predict its length from the input stat
-            // before staging, then admit the actual rewrite from the proof.
-            let digits = stamp.size.max(1).ilog10() as usize + 1;
-            let url_len = "nar/-.nar".len() + 64 + digits;
-            ensure_metadata_length((text.len() - url.len() + url_len) as u64)?;
+        if compression == Compression::Zstd && declared.file_size.is_none() {
+            // Without FileSize, the opened file supplies the first exact width.
+            ensure_metadata_length(rewrite.length(stamp.size) as u64)?;
         } else if compression == Compression::None {
             check_file_hash(declared.file_hash, declared.raw.hash)?;
             ensure!(
@@ -1520,7 +1606,7 @@ fn stage_entries(
         let snapshot = match snapshots.entry((stamp, compression)) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(Arc::new(if let Some(staging) = staging {
-                    stage_payload(staging, &mut input, compression, budget)?
+                    stage_payload(staging, &mut input, compression, &declared, budget)?
                 } else {
                     ensure!(
                         compression == Compression::Zstd,
@@ -1531,6 +1617,7 @@ fn stage_entries(
                     use std::os::unix::fs::MetadataExt;
                     ensure!(stat.nlink() == 1, "native export has shared backing");
                     let proof = NarProof::inspect_compressed(&mut input, compression)?;
+                    declared.validate(compression, &proof)?;
                     Snapshot {
                         path: None,
                         descriptor: proof.descriptor()?,
@@ -1539,44 +1626,66 @@ fn stage_entries(
                     }
                 }))
             }
-            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                declared.validate(compression, &slot.get().original)?;
+                slot.into_mut()
+            }
         };
         ensure!(
             file_stamp(&input)? == stamp,
             "cache payload changed during preflight"
         );
-        declared.validate(compression, &snapshot.original)?;
-        let rewritten = rewritten_metadata(
-            &text,
-            &snapshot.descriptor,
-            (compression != Compression::Zstd).then_some(&snapshot.normalized.encoded),
-        )?;
-        let end = offset
-            .checked_add(rewritten.len() as u64)
-            .context("metadata staging offset overflow")?;
-        StagingWriter {
-            file: metadata,
-            budget,
+        if compression != Compression::Zstd || stamp.size != snapshot.normalized.encoded.size {
+            ensure_metadata_length(rewrite.length(snapshot.normalized.encoded.size) as u64)?;
         }
-        .write_all(rewritten.as_bytes())
-        .context("cannot stage cache metadata in TMPDIR")?;
         entries.insert(
-            basename.to_owned(),
+            basename,
             ImportEntry {
-                metadata: offset..end,
+                metadata: range,
                 metadata_stamp,
                 path,
                 stamp,
                 snapshot: snapshot.clone(),
-                references,
+                transcoded: compression != Compression::Zstd,
             },
         );
-        offset = end;
     }
     // Each file now lives only until its last dependent publication.
     drop(snapshots);
-    ensure!(!entries.is_empty(), "cache contains no narinfo files");
-    Ok(entries)
+    Ok((entries, order))
+}
+
+// Save replacement widths while the admitted fields are already parsed.
+struct ImportRewriteLength {
+    fixed: usize,
+    file_size: bool,
+}
+
+impl ImportRewriteLength {
+    fn new(text: &str, fields: &BTreeMap<&str, &str>, compression: Compression) -> Self {
+        let mut fixed = text.len() - fields["URL"].len();
+        let mut file_size = false;
+        if compression != Compression::Zstd {
+            fixed = fixed - fields["Compression"].len() + "zstd".len();
+            if let Some(hash) = fields.get("FileHash") {
+                fixed = fixed - hash.len() + "sha256:".len() + 52;
+            }
+            if let Some(size) = fields.get("FileSize") {
+                fixed -= size.len();
+                file_size = true;
+            }
+        }
+        Self { fixed, file_size }
+    }
+
+    fn length(&self, size: u64) -> usize {
+        let digits = if self.file_size {
+            size.max(1).ilog10() as usize + 1
+        } else {
+            0
+        };
+        self.fixed + nar_key_len(size) + digits
+    }
 }
 
 impl ImportEntry {
@@ -1670,26 +1779,10 @@ impl CacheDestination<'_> {
     }
 }
 
-async fn publish_directory(
-    repository: RegistryTarget<'_>,
-    settings: &TransportSettings,
-    files: cache_files::CacheFiles,
-    private_export: bool,
-) -> Result<Vec<String>> {
-    // Close completed snapshots during preflight. Large closures must not
-    // require an open file descriptor per path.
-    let staging = private_directory()?;
-    let mut metadata = tempfile::tempfile_in(staging.path())?;
-    let mut budget = StagingBudget::new(&metadata)?;
-    let mut entries = stage_entries(
-        &files,
-        (!private_export).then_some(staging.path()),
-        &mut metadata,
-        &mut budget,
-    )?;
+fn import_order(entries: &BTreeMap<String, ImportMetadata>) -> Result<Vec<String>> {
     let mut remaining = BTreeMap::new();
     let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (basename, entry) in &entries {
+    for (basename, entry) in entries {
         let mut count = 0usize;
         for reference in &entry.references {
             ensure!(
@@ -1725,8 +1818,26 @@ async fn publish_directory(
         order.len() == entries.len(),
         "cyclic cache references require explicit support"
     );
-    drop(dependents);
-    drop(remaining);
+    Ok(order)
+}
+
+async fn publish_directory(
+    repository: RegistryTarget<'_>,
+    settings: &TransportSettings,
+    files: cache_files::CacheFiles,
+    private_export: bool,
+) -> Result<Vec<String>> {
+    // Close completed snapshots during preflight. Large closures must not
+    // require an open file descriptor per path.
+    let staging = private_directory()?;
+    let mut metadata = tempfile::tempfile_in(staging.path())?;
+    let mut budget = StagingBudget::new(&metadata)?;
+    let (mut entries, order) = stage_entries(
+        &files,
+        (!private_export).then_some(staging.path()),
+        &mut metadata,
+        &mut budget,
+    )?;
     let mut published = vec![];
     let mut r = repository.open(settings, None).await?;
     for basename in order {
@@ -1737,12 +1848,19 @@ async fn publish_directory(
         let ImportEntry {
             metadata: range,
             snapshot,
+            transcoded,
             ..
         } = entry;
         let mut text = vec![0; (range.end - range.start) as usize];
         metadata.seek(SeekFrom::Start(range.start))?;
         metadata.read_exact(&mut text)?;
         let descriptor = &snapshot.descriptor;
+        let text = rewritten_metadata(
+            std::str::from_utf8(&text)?,
+            descriptor,
+            transcoded.then_some(&snapshot.normalized.encoded),
+        )?
+        .into_bytes();
         r.reference = Reference::with_tag(
             r.reference.registry().into(),
             r.reference.repository().into(),
@@ -1807,6 +1925,7 @@ pub(super) fn snapshot_import(
             file: output,
             budget: &mut budget,
         },
+        None,
     )
 }
 
@@ -1834,9 +1953,13 @@ fn snapshot_import_bounded(
     input: &mut File,
     compression: Compression,
     output: StagingWriter<'_>,
+    declared: Option<&ImportFields>,
 ) -> Result<(NarProof, NarProof)> {
     if compression == Compression::Zstd {
         let proof = verify_zstd(input, output)?;
+        if let Some(declared) = declared {
+            declared.validate(compression, &proof)?;
+        }
         return Ok((proof.clone(), proof));
     }
     let writer = oci_transport::IdentityWriter::new(output);
@@ -1858,6 +1981,9 @@ fn snapshot_import_bounded(
         raw,
         compression,
     };
+    if let Some(declared) = declared {
+        declared.validate(compression, &original)?;
+    }
     let (file, encoded) = encoder.finish()?.finish();
     let normalized = NarProof::inspect_with_encoded(file.file, Compression::Zstd, encoded)?;
     ensure!(
@@ -1974,13 +2100,41 @@ mod tempfile_followup_tests {
                 .await
                 .unwrap();
             uploads.remember(&repo, &r.auth, &fresh).unwrap();
+            // No availability request for a reusable proof that already
+            // contradicts the record. The first accepted reuse still needs HEAD.
+            let mut wrong = fresh.raw.clone();
+            wrong.hash[0] ^= 1;
+            let mut longer = fresh.raw.clone();
+            longer.size += 1;
+            let excess = MAX_METADATA_BYTES as usize + 1 - nar_key_len(fresh.encoded.size);
+            for (raw, deferred, diagnostic) in [
+                (&wrong, None, "NarHash"),
+                (&longer, None, "NarSize"),
+                (&fresh.raw, Some(excess), "metadata exceeds"),
+            ] {
+                let mut unknown = descriptor.clone();
+                unknown.size = -1;
+                let error = publication_proof(
+                    &r,
+                    &repo,
+                    unknown,
+                    fresh.encoded.hash,
+                    raw,
+                    deferred,
+                    Some(&uploads),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains(diagnostic), "{error:#}");
+            }
             let read = || {
                 publication_proof(
                     &r,
                     &repo,
                     descriptor.clone(),
                     fresh.encoded.hash,
-                    Compression::Zstd,
+                    &fresh.raw,
+                    None,
                     Some(&uploads),
                 )
             };
@@ -2109,13 +2263,15 @@ mod tempfile_followup_tests {
                 .await
                 .unwrap();
             let hash = sha256(&descriptor.digest).unwrap();
+            let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
             for _ in 0..2 {
                 let (proof, _) = publication_proof(
                     &r,
                     &repo,
                     descriptor.clone(),
                     hash,
-                    Compression::Zstd,
+                    &expected,
+                    None,
                     Some(&uploads),
                 )
                 .await
@@ -2143,8 +2299,18 @@ mod tempfile_followup_tests {
                 .await
                 .unwrap();
             let hash = sha256(&descriptor.digest).unwrap();
-            let read =
-                || publication_proof(&r, &repo, descriptor.clone(), hash, codec, Some(&uploads));
+            let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+            let read = || {
+                publication_proof(
+                    &r,
+                    &repo,
+                    descriptor.clone(),
+                    hash,
+                    &expected,
+                    None,
+                    Some(&uploads),
+                )
+            };
             let ((a, _), (b, _)) = tokio::try_join!(read(), read()).unwrap();
             assert_eq!(a, b);
             assert_eq!(a.raw.digest(), digest(&raw));
@@ -2192,7 +2358,7 @@ mod tempfile_followup_tests {
         let error = runtime()
             .unwrap()
             .block_on(update_signatures(
-                RegistryTarget::parse(&repository, false).unwrap(),
+                CacheDestination::parse(&repository).unwrap(),
                 &Default::default(),
                 hash,
                 text.into_bytes(),
@@ -2439,6 +2605,7 @@ mod staging_tests {
             error.to_string(),
             "native FileSize does not match encoded NAR"
         );
+        let before = budget.used;
         let mut large = format!("{base}NarHash: {}\nExtra: ", digest(b"a"));
         large.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - large.len() - 1));
         large.push('\n');
@@ -2447,7 +2614,133 @@ mod staging_tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
+        assert_eq!(budget.used, before);
+    }
+
+    #[test]
+    fn oversized_directory_record_rejects_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.narinfo", "a".repeat(32)));
+        let file = File::create(path).unwrap();
+        file.set_len(MAX_METADATA_BYTES + 1).unwrap();
+        let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+        let mut metadata = tempfile::tempfile().unwrap();
+        let mut budget = StagingBudget::new(&metadata).unwrap();
+        let error = stage_entries(&files, None, &mut metadata, &mut budget)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Strata metadata exceeds 16 MiB limit");
         assert_eq!(budget.used, 0);
+    }
+
+    #[test]
+    fn closure_rejection_precedes_payload_opens() {
+        let a = format!("{}-a", "a".repeat(32));
+        let b = format!("{}-b", "b".repeat(32));
+        for (references, second, expected) in [
+            (b.clone(), None, "cache closure is incomplete"),
+            (
+                format!("{}-other", "b".repeat(32)),
+                Some("".to_owned()),
+                "cache closure is incomplete",
+            ),
+            (
+                b.clone(),
+                Some(a.clone()),
+                "cyclic cache references require explicit support",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, refs) in
+                std::iter::once((&a, references)).chain(second.map(|refs| (&b, refs)))
+            {
+                let text = format!(
+                    "StorePath: /nix/store/{name}\nURL: absent.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: 1\nReferences: {refs}\n",
+                    digest(b"a")
+                );
+                std::fs::write(dir.path().join(format!("{}.narinfo", &name[..32])), text).unwrap();
+            }
+            let files = cache_files::CacheFiles::new(dir.path()).unwrap();
+            let mut metadata = tempfile::tempfile().unwrap();
+            let mut budget = StagingBudget::new(&metadata).unwrap();
+            let error = stage_entries(&files, None, &mut metadata, &mut budget)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(budget.used, metadata.metadata().unwrap().len());
+        }
+    }
+
+    #[test]
+    fn original_identity_rejection_precedes_normalized_output_reads() {
+        let raw = oci_transport::spool(&mut nar::regular_file().as_slice()).unwrap();
+        let mut input = encode(raw, Compression::Xz).unwrap();
+        let proof = NarProof::inspect(&mut input, Compression::Xz).unwrap();
+        input.rewind().unwrap();
+        let declared = ImportFields {
+            raw: FileIdentity {
+                hash: [0; 32],
+                size: proof.raw.size,
+            },
+            file_hash: Some(proof.encoded.hash),
+            file_size: Some(proof.encoded.size),
+        };
+        // A write-only output makes any premature normalized read fail
+        // independently of the declared identity mismatch.
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = File::create(dir.path().join("normalized.zst")).unwrap();
+        let mut budget = StagingBudget::new(&output).unwrap();
+        let error = snapshot_import_bounded(
+            &mut input,
+            Compression::Xz,
+            StagingWriter {
+                file: &mut output,
+                budget: &mut budget,
+            },
+            Some(&declared),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "native NarHash does not match decoded NAR"
+        );
+    }
+
+    #[test]
+    fn import_length_matches_each_rewrite() {
+        let descriptor =
+            artifact::config_descriptor(Compression::Zstd.media_type(), b"payload").unwrap();
+        for (name, codec) in [
+            ("none", Compression::None),
+            ("xz", Compression::Xz),
+            ("zstd", Compression::Zstd),
+        ] {
+            for optional in [
+                "",
+                "FileHash: sha256:old\n",
+                "FileSize: 0007\n",
+                "FileHash: sha256:old\nFileSize: 0007\n",
+            ] {
+                let text = format!(
+                    "URL: old.nar\nCompression: {}\n{optional}Extra: retained\n",
+                    name
+                );
+                let parsed = fields(&text).unwrap();
+                let predicted =
+                    ImportRewriteLength::new(&text, &parsed, codec).length(descriptor.size as u64);
+                let encoded = FileIdentity {
+                    hash: [1; 32],
+                    size: descriptor.size as u64,
+                };
+                let rewritten = rewritten_metadata(
+                    &text,
+                    &descriptor,
+                    (codec != Compression::Zstd).then_some(&encoded),
+                )
+                .unwrap();
+                assert_eq!(predicted, rewritten.len());
+            }
+        }
     }
 
     #[test]
@@ -2475,6 +2768,7 @@ mod staging_tests {
         let mut budget = StagingBudget::new(&metadata).unwrap();
         let entry = stage_entries(&files, None, &mut metadata, &mut budget)
             .unwrap()
+            .0
             .pop_first()
             .unwrap()
             .1;
@@ -2504,8 +2798,9 @@ mod staging_tests {
         let files = cache_files::CacheFiles::new(cache.path()).unwrap();
         let mut metadata = tempfile::tempfile().unwrap();
         let mut budget = StagingBudget::new(&metadata).unwrap();
-        let mut entries =
-            stage_entries(&files, Some(stage.path()), &mut metadata, &mut budget).unwrap();
+        let mut entries = stage_entries(&files, Some(stage.path()), &mut metadata, &mut budget)
+            .unwrap()
+            .0;
         for (name, entry) in entries.iter().rev() {
             let range = &entry.metadata;
             let mut bytes = vec![0; (range.end - range.start) as usize];

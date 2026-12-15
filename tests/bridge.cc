@@ -6,6 +6,7 @@ static_assert(strata_plugin::supportsDeterminate("3.24.5"));
 static_assert(!strata_plugin::supportsDeterminate("3.24.4"));
 
 #include <cassert>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -19,6 +20,14 @@ rust::Slice<const uint8_t> bytes(std::string_view s)
 
 struct Probe final : strata::Interrupt {
     bool interrupted() const noexcept override { return true; }
+};
+
+struct Unread final : strata::Input {
+    int32_t read(rust::Slice<uint8_t>, size_t &) noexcept override
+    {
+        assert(false && "rejected destination consumed input");
+        return -1;
+    }
 };
 
 struct Receipt {
@@ -56,6 +65,19 @@ int main()
         auto status = strata::fetch_source(*session, probe, std::move(source.source), fd);
         assert(status.code == -1 && fd == -1);
         assert(std::string(status.message).find("missing resolved source") != std::string::npos);
+
+        Unread input;
+        auto key = std::string("nar/") + std::string(52, '0') + ".nar.zst";
+        auto file = std::tmpfile();
+        assert(file);
+        for (auto suffix : {std::string(":latest"), std::string("@sha256:") + std::string(64, 'a')}) {
+            auto repo = "oci://example.invalid/cache" + suffix;
+            auto callback = strata::cache_put(*session, probe, bytes(repo), settings, bytes(key), input, 0, false);
+            auto spool = strata::cache_put_nar(*session, probe, bytes(repo), settings, bytes(key), fileno(file));
+            for (auto result : {&callback, &spool})
+                assert(result->code == -1 && std::string(result->message).find("without a tag or digest") != std::string::npos);
+        }
+        std::fclose(file);
 
         strata::submit_narinfo(*session, {}, settings, bytes("not-a-narinfo"), 1, std::make_unique<Done>(rejected));
         assert(rejected.calls == 1 && rejected.drops == 1 && rejected.thread == std::this_thread::get_id());

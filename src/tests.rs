@@ -1222,7 +1222,7 @@ fn narinfo_publication_rejects_decidable_errors_before_proof_lookup() {
     ] {
         let error = rt
             .block_on(cache_put_bytes(
-                RegistryTarget::cache("oci+http://127.0.0.1:1/cache").unwrap(),
+                CacheDestination::parse("oci+http://127.0.0.1:1/cache").unwrap(),
                 &Default::default(),
                 WriteKey::NarInfo(&h),
                 format!("{base}{suffix}").into_bytes(),
@@ -1245,4 +1245,84 @@ fn rewrite_only_replaces_exact_fields_in_validated_records() {
             &format!("\nURL: {}\n", nar_key(&descriptor))
         )
     );
+}
+
+#[test]
+fn cache_publication_rejects_selectors_before_consuming_input() {
+    let rt = runtime().unwrap();
+    let key = CString::new(format!("nar/{}.nar.zst", "0".repeat(52))).unwrap();
+    let settings = StrataTransportSettings {
+        netrc_file: c"".as_ptr(),
+        ca_file: c"".as_ptr(),
+        connect_timeout: 1,
+        stalled_download_timeout: 1,
+    };
+    for suffix in [":latest".into(), format!("@sha256:{}", "a".repeat(64))] {
+        let repo = format!("oci+http://127.0.0.1:1/cache{suffix}");
+        let error = rt
+            .block_on(cache_put(
+                &repo,
+                &Default::default(),
+                key.to_str().unwrap(),
+                tempfile::tempfile().unwrap(),
+                1,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("without a tag or digest"));
+        let repo = CString::new(repo).unwrap();
+        let mut input = std::io::Cursor::new(vec![0u8]);
+        let mut message = std::ptr::null_mut();
+        unsafe {
+            let code = strata_cache_put(
+                repo.as_ptr(),
+                &settings,
+                key.as_ptr(),
+                Some(cursor_source),
+                std::ptr::from_mut(&mut input).cast(),
+                1,
+                &mut message,
+            );
+            assert_eq!(code, -1);
+            assert!(!message.is_null());
+            assert!(
+                CStr::from_ptr(message)
+                    .to_str()
+                    .unwrap()
+                    .contains("without a tag or digest")
+            );
+            strata_free(message);
+        }
+        assert_eq!(input.position(), 0);
+    }
+}
+
+#[test]
+fn callback_spool_rejects_wrong_key_before_decode() {
+    let encoded = zstd::stream::encode_all(nar::regular_file().as_slice(), 3).unwrap();
+    let mut input = std::io::Cursor::new(encoded);
+    let (file, identity) = read_source(
+        Some(cursor_source),
+        std::ptr::from_mut(&mut input).cast(),
+        0,
+        false,
+    )
+    .unwrap();
+    let mut position = file.try_clone().unwrap();
+    position.rewind().unwrap();
+    let error = runtime()
+        .unwrap()
+        .block_on(cache_put_file(
+            CacheDestination::parse("oci+http://127.0.0.1:1/cache").unwrap(),
+            &Default::default(),
+            WriteKey::Nar([0; 32]),
+            file,
+            Some(identity),
+            None,
+        ))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "native NAR key does not match encoded bytes"
+    );
+    assert_eq!(position.stream_position().unwrap(), 0);
 }

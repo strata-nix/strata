@@ -53,6 +53,9 @@ pub(super) async fn consume_blob<T: Send + 'static>(
     }
 }
 
+/// Upload backing and byte identities for one complete, caller-supplied NAR.
+/// Both constructors require a native dump or an already validated archive.
+/// They hash and optionally compress the bytes without parsing NAR framing.
 pub struct PreparedSource {
     file: File,
     proof: NarProof,

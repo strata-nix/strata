@@ -342,6 +342,7 @@ unsafe fn cache_put_nar(
 ) -> Status {
     call(|| {
         use std::os::fd::BorrowedFd;
+        let repository = crate::RegistryTarget::parse(text(repository)?, true)?.repository()?;
         let file = std::fs::File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
         let key = crate::cache::WriteKey::parse(text(key)?)?;
         ensure!(
@@ -351,7 +352,7 @@ unsafe fn cache_put_nar(
         session.run_sync(
             Some(probe),
             session.recovery.scope(crate::cache::cache_put_file(
-                crate::RegistryTarget::parse(text(repository)?, true)?,
+                repository,
                 &settings.owned(session)?,
                 key,
                 file,
@@ -375,7 +376,7 @@ fn cache_put(
 ) -> Status {
     call(|| {
         let key = text(key)?;
-        let repository = crate::RegistryTarget::parse(text(repository)?, false)?;
+        let repository = crate::CacheDestination::parse(text(repository)?)?;
         let key = crate::cache::WriteKey::parse(key)?;
         if key.metadata() {
             let bytes = native::read_metadata_upload(

@@ -184,7 +184,17 @@ pub struct CacheDestination<'a>(RegistryTarget<'a>);
 
 impl<'a> CacheDestination<'a> {
     pub fn parse(value: &'a str) -> Result<Self> {
-        RegistryTarget::cache(value).map(Self)
+        RegistryTarget::parse(value, false)?.repository()
+    }
+
+    fn tagged(self, tag: String) -> RegistryTarget<'a> {
+        let mut target = self.0;
+        target.reference = Reference::with_tag(
+            target.reference.registry().into(),
+            target.reference.repository().into(),
+            tag,
+        );
+        target
     }
 
     pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
@@ -220,28 +230,18 @@ impl<'a> RegistryTarget<'a> {
         })
     }
 
-    fn cache(value: &'a str) -> Result<Self> {
-        Self::parse(value, false)?.repository()
-    }
-
-    fn repository(self) -> Result<Self> {
+    fn repository(self) -> Result<CacheDestination<'a>> {
         let (_, rest) = self.value.split_once("://").unwrap();
         let (_, path) = rest.split_once('/').unwrap();
         ensure!(
             !path.contains([':', '@']),
             "cache publication requires a repository without a tag or digest"
         );
-        Ok(self)
+        Ok(CacheDestination(self))
     }
 
     fn tagged(self, tag: String) -> Result<Self> {
-        let mut target = self.repository()?;
-        target.reference = Reference::with_tag(
-            target.reference.registry().into(),
-            target.reference.repository().into(),
-            tag,
-        );
-        Ok(target)
+        Ok(self.repository()?.tagged(tag))
     }
 
     async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
@@ -266,6 +266,16 @@ impl<'a> RegistryTarget<'a> {
 }
 
 impl Registry {
+    /// Validate a source publication selector before resolving credentials.
+    pub fn source_destination(value: &str, settings: &TransportSettings) -> Result<Self> {
+        let target = RegistryTarget::parse(value, false)?;
+        ensure!(
+            target.reference.tag().is_some() && target.reference.digest().is_none(),
+            "source publication requires a tag destination without a digest"
+        );
+        Self::connect(target.plaintext, target.reference, settings)
+    }
+
     pub fn new(value: &str, settings: &TransportSettings) -> Result<Self> {
         let target = RegistryTarget::parse(value, false)?;
         Self::connect(target.plaintext, target.reference, settings)

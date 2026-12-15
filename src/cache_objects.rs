@@ -101,7 +101,7 @@ fn metadata_identity(file: &mut File) -> Result<crate::FileIdentity> {
 }
 
 pub(crate) async fn put(
-    repository: crate::RegistryTarget<'_>,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -115,7 +115,7 @@ pub(crate) async fn put(
         None if kind.is_metadata() => metadata_identity(&mut file)?.descriptor(METADATA)?,
         None => crate::interrupt::identity(&mut file)?.descriptor(LOG)?,
     };
-    let r = repository.tagged(tag(key))?.open(settings, pool).await?;
+    let r = repository.tagged(tag(key)).open(settings, pool).await?;
     r.upload_blob(file, &descriptor).await?;
     r.publish_metadata(
         ARTIFACT,
@@ -128,7 +128,7 @@ pub(crate) async fn put(
 }
 
 pub(crate) async fn put_bytes(
-    repository: crate::RegistryTarget<'_>,
+    repository: crate::CacheDestination<'_>,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -137,7 +137,7 @@ pub(crate) async fn put_bytes(
 ) -> Result<()> {
     // Both native adapters admit these bytes through read_metadata_upload.
     let descriptor = artifact::config_descriptor(METADATA, &bytes)?;
-    let r = repository.tagged(tag(key))?.open(settings, pool).await?;
+    let r = repository.tagged(tag(key)).open(settings, pool).await?;
     if !r.available(&descriptor).await? {
         r.transport
             .push_blob(&r.reference, bytes, &descriptor.digest)

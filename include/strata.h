@@ -25,6 +25,9 @@ int strata_source_get_fd(const char *, const strata_transport_settings *settings
 int strata_cache_get(const char *, const strata_transport_settings *settings, const char *, strata_sink, void *, char **error);
 /* Read source returns 0 with bytes read, 0 bytes for EOF, -1 on failure. */
 typedef int (*strata_read_source)(void *, unsigned char *, size_t, size_t *);
+/* The destination must be a repository without a tag or digest.
+ * Supply one complete zstd-compressed NAR for archive writes. The caller
+ * validates NAR framing. Strata verifies encoded and decoded identities. */
 int strata_cache_put(const char *, const strata_transport_settings *settings, const char *, strata_read_source, void *, size_t size_hint, char **error);
 int strata_cache_has(const char *, const strata_transport_settings *settings, const char *, char **error);
 void strata_free(char *);
