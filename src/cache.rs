@@ -349,6 +349,12 @@ fn parse_oci_nar_name(name: &str) -> Result<OciDescriptor> {
 const MAX_UPLOAD_PROOFS: usize = 256;
 type ProofSlot = Arc<tokio::sync::OnceCell<NarProof>>;
 
+enum ProofLookup {
+    Shared(ProofSlot),
+    Pending(NarProof),
+    Private,
+}
+
 #[derive(Default)]
 struct ProofState {
     scope: Option<(
@@ -462,7 +468,7 @@ impl UploadProofs {
         auth: &RegistryAuth,
         hash: [u8; 32],
         codec: Compression,
-    ) -> Result<ProofSlot> {
+    ) -> Result<ProofLookup> {
         let mut state = self.scoped(repository, auth)?;
         Ok(Self::slot_locked(&mut state, hash, codec, None))
     }
@@ -472,7 +478,7 @@ impl UploadProofs {
         hash: [u8; 32],
         codec: Compression,
         fresh: Option<&NarProof>,
-    ) -> ProofSlot {
+    ) -> ProofLookup {
         let existing = state
             .entries
             .iter()
@@ -507,9 +513,8 @@ impl UploadProofs {
             }
             let slot = entry.2.clone();
             entries.push_back(entry);
-            return slot;
+            return ProofLookup::Shared(slot);
         }
-        let slot = Arc::new(tokio::sync::OnceCell::new_with(pending));
         if entries.len() == MAX_UPLOAD_PROOFS {
             // Pinned flights stay available to concurrent waiters. At
             // saturation fall back to an uncached verification.
@@ -517,12 +522,13 @@ impl UploadProofs {
                 .iter()
                 .position(|(_, _, v)| Arc::strong_count(v) == 1)
             else {
-                return slot;
+                return pending.map_or(ProofLookup::Private, ProofLookup::Pending);
             };
             entries.remove(i);
         }
+        let slot = Arc::new(tokio::sync::OnceCell::new_with(pending));
         entries.push_back((hash, codec, slot.clone()));
-        slot
+        ProofLookup::Shared(slot)
     }
 }
 
@@ -901,19 +907,27 @@ async fn publication_proof(
 ) -> Result<OciDescriptor> {
     let compression = Compression::Zstd;
     let inspect = |size| inspect_remote_proof(r, &descriptor, hash, compression, size);
-    let (slot, single);
-    let mut fetched = uploads.is_none();
-    let proof = if let Some(uploads) = uploads {
+    let lookup = match uploads {
+        Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
+        None => ProofLookup::Private,
+    };
+    let mut fetched = false;
+    let single;
+    let proof = match &lookup {
         // A shared proof must be independent of any one caller's NarSize.
-        slot = uploads.slot(repository, &r.auth, hash, compression)?;
-        slot.get_or_try_init(|| {
+        ProofLookup::Shared(slot) => {
+            slot.get_or_try_init(|| {
+                fetched = true;
+                inspect(None)
+            })
+            .await?
+        }
+        ProofLookup::Pending(proof) => proof,
+        ProofLookup::Private => {
             fetched = true;
-            inspect(None)
-        })
-        .await?
-    } else {
-        single = inspect(Some(raw.size)).await?;
-        &single
+            single = inspect(Some(raw.size)).await?;
+            &single
+        }
     };
     // Keep the canonical registry digest and bind the proof in binary.
     let size = i64::try_from(proof.encoded.size)?;
@@ -2160,6 +2174,15 @@ fn snapshot_import_bounded(
 mod tempfile_followup_tests {
     use super::*;
 
+    impl ProofLookup {
+        fn shared(self) -> ProofSlot {
+            let Self::Shared(slot) = self else {
+                panic!("expected reusable proof slot")
+            };
+            slot
+        }
+    }
+
     #[test]
     fn distinct_pending_uploads_survive_reusable_cache_pressure() {
         let uploads = UploadProofs::default();
@@ -2203,7 +2226,8 @@ mod tempfile_followup_tests {
             assert_eq!(decoded, Some(expected.encoded.hash));
             let slot = uploads
                 .slot("one", &auth, decoded.unwrap(), Compression::Zstd)
-                .unwrap();
+                .unwrap()
+                .shared();
             assert_eq!(slot.get(), Some(&expected));
         }
         drop(second);
@@ -2216,6 +2240,7 @@ mod tempfile_followup_tests {
             uploads
                 .slot("one", &auth, last.encoded.hash, Compression::Zstd)
                 .unwrap()
+                .shared()
                 .get()
                 .is_none()
         );
@@ -2306,7 +2331,8 @@ mod tempfile_followup_tests {
                 id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
                 uploads
                     .slot(&repo, &r.auth, id.hash, Compression::Zstd)
-                    .unwrap();
+                    .unwrap()
+                    .shared();
             }
             for _ in 0..2 {
                 assert_eq!(nar_key(&read().await.unwrap()), nar_key(&descriptor));
@@ -2353,7 +2379,10 @@ mod tempfile_followup_tests {
         };
         let auth = RegistryAuth::Anonymous;
         let slot = |repo: &str, hash: [u8; 32]| {
-            uploads.slot(repo, &auth, hash, Compression::None).unwrap()
+            uploads
+                .slot(repo, &auth, hash, Compression::None)
+                .unwrap()
+                .shared()
         };
         let shared = slot("one", hash);
         shared.set(proof.clone()).unwrap();
@@ -2363,6 +2392,7 @@ mod tempfile_followup_tests {
             uploads
                 .slot("one", &auth, hash, Compression::Zstd)
                 .unwrap()
+                .shared()
                 .get()
                 .is_none()
         );
@@ -2370,6 +2400,7 @@ mod tempfile_followup_tests {
             UploadProofs::default()
                 .slot("one", &auth, hash, Compression::None)
                 .unwrap()
+                .shared()
                 .get()
                 .is_none()
         );
@@ -2394,6 +2425,7 @@ mod tempfile_followup_tests {
                     Compression::None
                 )
                 .unwrap()
+                .shared()
                 .get()
                 .is_none()
         );
@@ -2434,6 +2466,67 @@ mod tempfile_followup_tests {
                     nar_key(&descriptor)
                 );
             }
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn saturated_proofs_bound_private_reads_and_reuse_pending_uploads() {
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let descriptor =
+            artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let hash = sha256(&descriptor.digest).unwrap();
+        let expected = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+        let (repo, server) = crate::tests::registry_responses(vec![
+            ("GET", 200, encoded.clone()),
+            ("GET", 200, encoded.clone()),
+            ("HEAD", 200, encoded),
+        ]);
+        runtime().unwrap().block_on(async {
+            let uploads = UploadProofs::default();
+            let _operation = uploads.begin();
+            let r = Registry::open(&repo, &Default::default(), None)
+                .await
+                .unwrap();
+            let pinned: Vec<_> = (0..MAX_UPLOAD_PROOFS)
+                .map(|i| {
+                    let mut other = [0; 32];
+                    other[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    uploads
+                        .slot(&repo, &r.auth, other, Compression::Zstd)
+                        .unwrap()
+                        .shared()
+                })
+                .collect();
+            let read = |raw| {
+                publication_proof(
+                    &r,
+                    &repo,
+                    descriptor.clone(),
+                    hash,
+                    raw,
+                    None,
+                    Some(&uploads),
+                )
+            };
+            let short = FileIdentity {
+                size: 96,
+                hash: [0; 32],
+            };
+            let failure = read(&short).await.unwrap_err();
+            assert!(failure.to_string().contains("NarSize"), "{failure:#}");
+            // The successful private GET supplies a pending proof, even
+            // though every reusable slot remains pinned on the next call.
+            for _ in 0..2 {
+                assert_eq!(
+                    nar_key(&read(&expected).await.unwrap()),
+                    nar_key(&descriptor)
+                );
+            }
+            let state = uploads.state.lock().unwrap();
+            assert_eq!(state.entries.len(), pinned.len());
+            assert!(state.entries.iter().all(|(key, _, _)| *key != hash));
         });
         server.join().unwrap();
     }
