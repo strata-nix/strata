@@ -162,17 +162,32 @@ struct OCIStore final : virtual BinaryCacheStore {
             diskCache->upsertRealisation(config->getReference().render(/*withParams=*/false), info);
     }
 
+    static constexpr auto compressionError =
+        "Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches";
+
+    // The SDK hashes and spools before its first transport callback. Admit
+    // the repository locally, leaving credentials and availability to I/O.
+    std::optional<Error> packageError() const
+    {
+        if (config->compression != CompressionAlgo::zstd)
+            return Error(compressionError);
+        auto result = strata::admit_destination(*readSession, bridgeBytes(config->repositoryURL));
+        if (result.code != 0)
+            return Error("Strata OCI upload failed: %s", result.message.c_str());
+        return std::nullopt;
+    }
+
     // Graph workers do not inherit thread locals. Keep the proof scope
     // alive until the SDK joins them, including when it unwinds.
     void addMultipleToStore(PathsSource && paths, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override
     {
         // uploadData is non-virtual in both SDKs and publishes side files
         // before the NAR. Preserve native skips before admitting production.
-        if (config->compression != CompressionAlgo::zstd) {
+        if (auto error = packageError()) {
             for (auto & item : paths) {
                 checkInterrupt();
                 if (repair || !isValidPath(item.first.path))
-                    requirePackageCompression();
+                    throw *error;
             }
             return;
         }
@@ -183,10 +198,10 @@ struct OCIStore final : virtual BinaryCacheStore {
     using BinaryCacheStore::addToStore;
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override
     {
-        if (config->compression != CompressionAlgo::zstd) {
+        if (auto error = packageError()) {
             if (!repair && isValidPath(info.path))
                 return;
-            requirePackageCompression();
+            throw *error;
         }
         auto operation = strata::begin_publication(*readSession);
         BinaryCacheStore::addToStore(info, source, repair, checkSigs);
@@ -195,7 +210,8 @@ struct OCIStore final : virtual BinaryCacheStore {
     StorePath addToStore(std::string_view name, const SourcePath & path, ContentAddressMethod method,
         HashAlgorithm algo, const StorePathSet & refs, PathFilter & filter, RepairFlag repair) override
     {
-        requirePackageCompression();
+        if (auto error = packageError())
+            throw *error;
         auto operation = strata::begin_publication(*readSession);
         return BinaryCacheStore::addToStore(name, path, method, algo, refs, filter, repair);
     }
@@ -207,7 +223,8 @@ struct OCIStore final : virtual BinaryCacheStore {
 #endif
     ) override
     {
-        requirePackageCompression();
+        if (auto error = packageError())
+            throw *error;
         auto operation = strata::begin_publication(*readSession);
         return BinaryCacheStore::addToStoreFromDump(dump, name, format, method, algo, refs, repair
 #ifdef STRATA_DETERMINATE
@@ -236,7 +253,7 @@ struct OCIStore final : virtual BinaryCacheStore {
     void requirePackageCompression() const
     {
         if (config->compression != CompressionAlgo::zstd)
-            throw Error("Strata OCI package publishing requires compression=zstd; use native nix copy to transcode input caches");
+            throw Error(compressionError);
     }
 
     void upsertFile(const std::string & path, RestartableSource & source, const std::string &, uint64_t sizeHint) override

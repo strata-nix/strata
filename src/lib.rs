@@ -223,6 +223,7 @@ impl<'a> CacheDestination<'a> {
 }
 
 // Only publication proofs need the original spelling of the repository.
+#[derive(Clone)]
 struct RegistryEndpoint {
     plaintext: bool,
     reference: Reference,
@@ -564,6 +565,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
 #[derive(Default)]
 pub struct CacheReadSession {
     uploads: cache::UploadProofs,
+    destination: std::sync::OnceLock<(String, Result<RegistryEndpoint>)>,
     helpers: CredentialHelpers,
     metadata: Mutex<Option<metadata::Runner>>,
     interrupt: tokio::sync::watch::Sender<()>,

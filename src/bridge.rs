@@ -59,6 +59,7 @@ pub(crate) mod ffi {
         type CacheReadSession;
         type NarSlot;
         type Publication;
+        fn admit_destination(session: &CacheReadSession, repository: &[u8]) -> Status;
         fn begin_publication(session: &CacheReadSession) -> Box<Publication>;
         fn native_session(
             policy: NarRecoverySettings,
@@ -153,6 +154,17 @@ pub(crate) mod ffi {
 unsafe impl Send for ffi::Completion {}
 
 impl CacheReadSession {
+    // Each native store has a fixed repository. Only producers initialize
+    // this slot, so opening the store never forces repository admission.
+    fn destination<'a>(&'a self, repository: &'a [u8]) -> Result<crate::CacheDestination<'a>> {
+        if let Some((scope, Ok(endpoint))) = self.destination.get()
+            && scope.as_bytes() == repository
+        {
+            return Ok(crate::CacheDestination(endpoint.clone(), scope));
+        }
+        crate::RegistryTarget::parse(text(repository)?, true)?.repository()
+    }
+
     fn configure_helpers(&mut self, mappings: &[u8]) -> Result<()> {
         self.helpers = crate::CredentialHelpers::from_nix(text(mappings)?)?;
         Ok(())
@@ -209,6 +221,20 @@ fn native_session(
     Box::new(CacheReadSession {
         recovery: Arc::new(recovery),
         ..Default::default()
+    })
+}
+
+fn admit_destination(session: &CacheReadSession, repository: &[u8]) -> Status {
+    call(|| {
+        let value = text(repository)?;
+        let (scope, endpoint) = session
+            .destination
+            .get_or_init(|| (value.to_owned(), RegistryEndpoint::native_read(value)));
+        ensure!(scope == value, "store publication destination changed");
+        endpoint
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
     })
 }
 
@@ -301,7 +327,8 @@ fn cache_has(
 ) -> Status {
     let mut exists = false;
     let mut status = call(|| {
-        let request = CacheRead::parse_native(text(repository)?, text(key)?, true)?;
+        let request =
+            CacheRead::with_endpoint(text(key)?, || Ok(session.destination(repository)?.0))?;
         let settings = settings.owned(session)?;
         exists = session.run_sync(
             Some(probe),
@@ -350,7 +377,7 @@ unsafe fn cache_put_nar(
 ) -> Status {
     call(|| {
         use std::os::fd::BorrowedFd;
-        let repository = crate::RegistryTarget::parse(text(repository)?, true)?.repository()?;
+        let repository = session.destination(repository)?;
         let key = crate::cache::WriteKey::parse(text(key)?)?;
         ensure!(
             matches!(key, crate::cache::WriteKey::Nar(_)),
@@ -385,7 +412,7 @@ fn cache_put(
 ) -> Status {
     call(|| {
         let key = text(key)?;
-        let repository = crate::CacheDestination::parse(text(repository)?)?;
+        let repository = session.destination(repository)?;
         let key = crate::cache::WriteKey::parse(key)?;
         let metadata = key.metadata();
         let size = native::UploadSize::new(size_hint, metadata)?;

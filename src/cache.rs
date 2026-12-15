@@ -1052,6 +1052,15 @@ impl<'a> CacheRead<'a> {
     }
 
     pub(super) fn parse_native(repository: &'a str, key: &'a str, native: bool) -> Result<Self> {
+        Self::with_endpoint(key, || {
+            Ok(RegistryTarget::parse(repository, native)?.repository()?.0)
+        })
+    }
+
+    pub(super) fn with_endpoint(
+        key: &'a str,
+        endpoint: impl FnOnce() -> Result<RegistryEndpoint>,
+    ) -> Result<Self> {
         let object = if let Some(name) = key.strip_prefix("nar/") {
             ReadKey::Nar(parse_nar_name(name)?.0)
         } else if let Some(kind) = cache_objects::kind(key) {
@@ -1063,7 +1072,7 @@ impl<'a> CacheRead<'a> {
             )?)
         };
         Ok(Self {
-            repository: RegistryTarget::parse(repository, native)?.repository()?.0,
+            repository: endpoint()?,
             key: object,
         })
     }

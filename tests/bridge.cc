@@ -69,20 +69,30 @@ int main()
 
         Unread input;
         auto key = std::string("nar/") + std::string(52, '0') + ".nar.zst";
+        auto destination = bytes("oci://example.invalid/cache");
+        assert(strata::admit_destination(*session, destination).code == 0);
         auto invalid = settings;
         invalid.netrc_file = bytes("/ordinary/invalid-\xff");
         for (auto name : {key, std::string(32, '0') + ".narinfo"}) {
-            auto rejected = strata::cache_put(*session, probe, bytes("oci://example.invalid/cache"),
-                invalid, bytes(name), input, 0, false);
+            auto rejected = strata::cache_put(*session, probe, destination, invalid, bytes(name), input, 0, false);
             assert(rejected.code == -1 && std::string(rejected.message).find("utf-8") != std::string::npos);
         }
         auto file = std::tmpfile();
         assert(file);
+        auto lookup = strata::cache_has(*session, probe, destination, invalid, bytes(key));
+        auto upload = strata::cache_put_nar(*session, probe, destination, invalid, bytes(key), fileno(file));
+        for (auto result : {&lookup, &upload})
+            assert(result->code == -1 && std::string(result->message).find("utf-8") != std::string::npos);
+        auto empty = strata::native_session({}, false, 0, {});
+        auto missing = strata::admit_destination(*empty, bytes("https://example.invalid"));
+        assert(missing.code == -1 && std::string(missing.message).find("repository") != std::string::npos);
         for (auto suffix : {std::string(":latest"), std::string("@sha256:") + std::string(64, 'a')}) {
             auto repo = "oci://example.invalid/cache" + suffix;
+            auto store = strata::native_session({}, false, 0, {});
+            auto admission = strata::admit_destination(*store, bytes(repo));
             auto callback = strata::cache_put(*session, probe, bytes(repo), settings, bytes(key), input, 0, false);
             auto spool = strata::cache_put_nar(*session, probe, bytes(repo), settings, bytes(key), fileno(file));
-            for (auto result : {&callback, &spool})
+            for (auto result : {&admission, &callback, &spool})
                 assert(result->code == -1 && std::string(result->message).find("without a tag or digest") != std::string::npos);
         }
         std::fclose(file);
