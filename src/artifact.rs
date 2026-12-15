@@ -106,6 +106,19 @@ impl Compression {
             Self::Xz => "application/vnd.nix.nar+xz",
         }
     }
+    // Necessary framing bounds for a nonempty package, independent of the
+    // decoded identity. The decoder still owns actual frame validation.
+    pub(crate) fn check_package_size(self, size: u64) -> Result<()> {
+        let possible = match self {
+            Self::None => crate::nar::possible_size(size),
+            // A standard frame header, block header and at least one data byte.
+            Self::Zstd => size >= 6 + 3 + 1,
+            // Stream header/footer, index and a nonempty, padded block.
+            Self::Xz => size >= 12 + 12 + 8 + 8 + 4 && size.is_multiple_of(4),
+        };
+        ensure!(possible, "invalid cache NAR layer size");
+        Ok(())
+    }
     pub(crate) fn from_media_type(value: &str) -> Result<Self> {
         match value {
             NAR => Ok(Self::None),
@@ -154,7 +167,9 @@ pub(crate) fn decode_verified_manifest(
         "unexpected artifact layer media type"
     );
     if kind == CACHE {
-        ensure!(m.layers[0].size > 0, "empty cache NAR layer");
+        let layer = &m.layers[0];
+        ensure!(layer.size > 0, "empty cache NAR layer");
+        Compression::from_media_type(&layer.media_type)?.check_package_size(layer.size as u64)?;
     }
     Ok((m, actual, wire.config.data))
 }
@@ -285,7 +300,7 @@ mod tests {
 
     #[test]
     fn signing_serialization_keeps_the_subject_and_annotations() {
-        let layer = config_descriptor(NAR, b"nar").unwrap();
+        let layer = config_descriptor(NAR, &crate::nar::regular_file()).unwrap();
         let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"prior").unwrap();
         let (m, _, _) =
             decode_verified_manifest(&bytes, digest(&bytes), None, CACHE, &[NARINFO], &[NAR])
@@ -318,7 +333,13 @@ mod tests {
     #[test]
     fn source_and_cache_manifest_roundtrip() {
         for (kind, config_type) in [(SOURCE, SOURCE_CONFIG_V2), (CACHE, NARINFO)] {
-            check_embedded_roundtrip(kind, config_type, b"metadata", NAR, b"native NAR");
+            check_embedded_roundtrip(
+                kind,
+                config_type,
+                b"metadata",
+                NAR,
+                &crate::nar::regular_file(),
+            );
         }
     }
 
@@ -331,6 +352,26 @@ mod tests {
             let err = decode_manifest(&bytes, &digest(&bytes), None, CACHE, &[NARINFO], &[media])
                 .unwrap_err();
             assert_eq!(err.to_string(), "empty cache NAR layer");
+        }
+    }
+
+    #[test]
+    fn impossible_package_sizes_stop_at_manifest_admission() {
+        for (codec, size) in [
+            (Compression::None, 88),
+            (Compression::None, 97),
+            (Compression::Zstd, 5),
+            (Compression::Zstd, 9),
+            (Compression::Xz, 11),
+            (Compression::Xz, 40),
+            (Compression::Xz, 45),
+        ] {
+            let media = codec.media_type();
+            let layer = config_descriptor(media, &vec![0; size]).unwrap();
+            let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"metadata").unwrap();
+            let error = decode_manifest(&bytes, &digest(&bytes), None, CACHE, &[NARINFO], &[media])
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid cache NAR layer size");
         }
     }
 
@@ -376,7 +417,7 @@ mod tests {
         for size in [0, MAX_EMBEDDED_CONFIG_BYTES, MAX_EMBEDDED_CONFIG_BYTES + 1] {
             let config = vec![b'x'; size];
             let c = config_descriptor(NARINFO, &config).unwrap();
-            let n = config_descriptor(NAR, b"native NAR").unwrap();
+            let n = config_descriptor(NAR, &crate::nar::regular_file()).unwrap();
             let (bytes, _) = encode_manifest(CACHE, NARINFO, n.clone(), &config).unwrap();
             let id = digest(&bytes);
             let (manifest, actual, data) =
@@ -412,7 +453,7 @@ mod tests {
 
     #[test]
     fn verified_manifest_still_requires_the_pin_and_unique_descriptor_fields() {
-        let layer = config_descriptor(NAR, b"nar").unwrap();
+        let layer = config_descriptor(NAR, &crate::nar::regular_file()).unwrap();
         let (bytes, _) = encode_manifest(CACHE, NARINFO, layer, b"config").unwrap();
         assert!(
             decode_verified_manifest(
@@ -470,6 +511,6 @@ mod tests {
     fn embedded_native_metadata_is_byte_preserving() {
         let config =
             b"References: a b\nSig: first:one\nSig: second:two\nCA: fixed:r:sha256:example\n";
-        check_embedded_roundtrip(CACHE, NARINFO, config, NAR, b"native NAR");
+        check_embedded_roundtrip(CACHE, NARINFO, config, NAR, &crate::nar::regular_file());
     }
 }

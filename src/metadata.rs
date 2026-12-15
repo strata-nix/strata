@@ -277,11 +277,12 @@ mod tests {
         use std::net::TcpListener;
 
         let hash = "0123456789abcdfghijklmnpqrsvwxyz";
-        let layer = artifact::config_descriptor(NAR, b"payload").unwrap();
+        let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
         let text = format!(
-            "StorePath: /nix/store/{hash}-example\nURL: {}\nCompression: none\nFileSize: 7\nNarHash: {}\nNarSize: 7\nReferences: \n",
+            "StorePath: /nix/store/{hash}-example\nURL: {}\nCompression: none\nFileSize: {size}\nNarHash: {}\nNarSize: {size}\nReferences: \n",
             nar_key(&layer),
-            layer.digest
+            layer.digest,
+            size = layer.size
         );
         let text = format!("{text}Comment: {}\n", "x".repeat(1200));
         let (inline, config) =

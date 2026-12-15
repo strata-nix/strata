@@ -141,7 +141,7 @@ pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Comp
     check_narinfo_path(f, hash)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(f.contains_key("NarHash"), "incomplete narinfo");
-    nar_size(f)?;
+    ensure!(nar::possible_size(nar_size(f)?), "invalid native NarSize");
     Ok(compression)
 }
 
@@ -757,11 +757,13 @@ pub(super) async fn update_signatures(
 ) -> Result<()> {
     let text = String::from_utf8(bytes)?;
     let (f, proposed) = signing_fields(&text)?;
+    let compression = check_narinfo(&f, hash)?;
     ensure!(
-        f.get("Compression") == Some(&"zstd"),
+        compression == Compression::Zstd,
         "package OCI writes require zstd"
     );
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
+    let size = publication_size(named.size, f.get("FileSize").copied())?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
     let (r, manifest, data) =
@@ -771,7 +773,6 @@ pub(super) async fn update_signatures(
     let layer = &manifest.layers[0];
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
-    let size = publication_size(named.size, f.get("FileSize").copied())?;
     ensure!(
         named.digest == layer.digest
             && layer.media_type == Compression::Zstd.media_type()
@@ -785,7 +786,8 @@ pub(super) async fn update_signatures(
     );
     let previous = String::from_utf8(r.config_bytes(&manifest, data).await?)?;
     let (old, existing) = signing_fields(&previous)?;
-    let compression = check_narinfo(&old, hash)?;
+    // signature_update requires the stored fields (including NarSize) to
+    // match the admitted proposal. Only the URL may need normalization.
     check_narinfo_layer(&old, compression, layer, None)?;
     let mut candidate = f;
     candidate.insert("URL", old["URL"]);
@@ -805,11 +807,18 @@ pub(super) async fn update_signatures(
 }
 
 fn publication_size(url_size: i64, file_size: Option<&str>) -> Result<i64> {
-    let Some(value) = file_size else {
-        return Ok(url_size);
+    let size = if let Some(value) = file_size {
+        let size = i64::try_from(value.parse::<u64>()?)?;
+        ensure!(url_size == -1 || url_size == size, "invalid FileSize");
+        size
+    } else {
+        url_size
     };
-    let size = i64::try_from(value.parse::<u64>()?)?;
-    ensure!(url_size == -1 || url_size == size, "invalid FileSize");
+    // Only a native URL without FileSize lacks a known encoded length.
+    if size != -1 {
+        ensure!(size != 0, "empty zstd NAR");
+        Compression::Zstd.check_package_size(size.try_into()?)?;
+    }
     Ok(size)
 }
 
@@ -838,7 +847,6 @@ async fn put_narinfo_text(
         n.media_type = compression.media_type().into();
     }
     n.size = publication_size(n.size, f.get("FileSize").copied())?;
-    ensure!(n.size != 0, "empty zstd NAR");
     let encoded_hash = decoded.map_or_else(|| sha256(&n.digest), Ok)?;
     // Only native URLs carry a validated Nix32 stem immediately after "nar/".
     let native_hash = decoded.map(|_| &url["nar/".len()..][..52]);
@@ -851,6 +859,7 @@ async fn put_narinfo_text(
         )?;
     }
     let raw = declared_nar(&f)?;
+    ensure!(nar::possible_size(raw.size), "invalid native NarSize");
     let fixed = text.len() - url.len();
     // With no FileSize, admit the shortest possible URL first. Finish
     // admission when the proof supplies the actual decimal width.
@@ -1173,36 +1182,21 @@ pub(super) async fn read_narinfo(
     pool: Option<&ReadPool>,
 ) -> Result<String> {
     let (r, m, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool).await?;
-    checked_narinfo(&r, &m, data, hash, pool.is_some()).await
-}
-
-async fn checked_narinfo(
-    r: &Registry,
-    m: &ManifestDescriptors,
-    data: Option<String>,
-    hash: &str,
-    native: bool,
-) -> Result<String> {
     let bytes = r
-        .config_bytes(m, data)
+        .config_bytes(&m, data)
         .await
         .context(ExistingCacheArtifact)?;
     let text = String::from_utf8(bytes)?;
-    if native {
-        check_transport_fields(&text, hash, &m.layers[0])?;
-    } else {
-        let f = fields(&text)?;
-        let compression = check_narinfo(&f, hash)?;
-        check_narinfo_layer(&f, compression, &m.layers[0], None)?;
-    }
+    check_transport_fields(&text, hash, &m.layers[0])?;
     Ok(text)
 }
 
-// Native NarInfo owns scalar interpretation. Borrow only the five fields
-// needed for OCI binding, while retaining duplicate detection for extensions.
+// Both read paths need the same layer binding. Leave signatures, references
+// and content-address interpretation to Nix and preserve the original bytes.
 fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Result<()> {
     let (mut path, mut compression, mut url, mut file_size, mut file_hash) =
         (None, None, None, None, None);
+    let (mut nar_size, mut nar_hash) = (None, None);
     let mut others = std::collections::BTreeSet::new();
     for line in narinfo_syntax::framed_lines(text)? {
         let (key, value) = field(line)?;
@@ -1212,6 +1206,8 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
             "URL" => &mut url,
             "FileSize" => &mut file_size,
             "FileHash" => &mut file_hash,
+            "NarSize" => &mut nar_size,
+            "NarHash" => &mut nar_hash,
             "Sig" => continue,
             _ => {
                 ensure!(others.insert(key), "duplicate narinfo field");
@@ -1221,15 +1217,25 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
         ensure!(slot.replace(value).is_none(), "duplicate narinfo field");
     }
     check_path(path, hash)?;
-    check_layer(
-        Compression::parse(compression.context("missing Compression")?)?,
-        url,
-        file_size,
-        file_hash,
-        layer,
-        None,
-    )?;
-    Ok(())
+    let codec = Compression::parse(compression.context("missing Compression")?)?;
+    let size = nar_size.context("missing NarSize")?.parse::<u64>()?;
+    let hash = nar_hash.context("missing NarHash")?;
+    let decoded = if codec == Compression::None {
+        // The plain layer already has a feasible NAR length. Its bytes are
+        // also the decoded NAR, even when FileSize and FileHash are omitted.
+        ensure!(size == layer.size as u64, "plain NAR size mismatch");
+        if hash == layer.digest {
+            None
+        } else {
+            let digest = sha256(&layer.digest)?;
+            ensure!(sha256(hash)? == digest, "plain NAR hash mismatch");
+            Some(digest)
+        }
+    } else {
+        ensure!(nar::possible_size(size), "invalid native NarSize");
+        None
+    };
+    check_layer(codec, url, file_size, file_hash, layer, decoded)
 }
 
 async fn narinfo_manifest(
@@ -1266,7 +1272,7 @@ fn check_layer(
     decoded: Option<[u8; 32]>,
 ) -> Result<()> {
     ensure!(
-        compression == Compression::from_media_type(&descriptor.media_type)?,
+        compression.media_type() == descriptor.media_type,
         "cache layer compression mismatch"
     );
     ensure!(
@@ -1308,7 +1314,7 @@ pub(super) fn validate_cache_descriptor(
     )?;
     Ok(())
 }
-// Plain receipts already decoded and checked the verified descriptor identity.
+// Reuse the binary digest when plain NAR binding already needed it.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
@@ -1324,6 +1330,9 @@ fn check_file_fields(
     let Some(value) = hash else {
         return Ok(());
     };
+    if value == descriptor.digest {
+        return Ok(());
+    }
     let decoded = decoded.map_or_else(|| sha256(&descriptor.digest), Ok)?;
     ensure!(
         sha256(value)? == decoded,
@@ -1380,7 +1389,8 @@ impl NativeClosure {
         for (path, info) in &paths {
             store_basename(path)?;
             ensure!(
-                info.nar_size > 0 && info.references.iter().all(|r| paths.contains_key(r)),
+                nar::possible_size(info.nar_size)
+                    && info.references.iter().all(|r| paths.contains_key(r)),
                 "incomplete native closure"
             );
         }
@@ -2521,11 +2531,12 @@ mod tempfile_followup_tests {
             )
             .unwrap();
         });
-        let layer =
-            artifact::config_descriptor("application/vnd.nix.nar+zstd", b"fixture").unwrap();
+        let layer = artifact::config_descriptor("application/vnd.nix.nar+zstd", b"encoded fixture")
+            .unwrap();
         let text = format!(
-            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nSig: fixture:c2ln\n",
-            nar_key(&layer)
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: 96\nSig: fixture:c2ln\n",
+            nar_key(&layer),
+            digest(b"nar")
         );
         let error = runtime()
             .unwrap()
@@ -2542,13 +2553,43 @@ mod tempfile_followup_tests {
     }
 
     #[test]
+    fn impossible_signing_sizes_precede_manifest_lookup() {
+        let hash = "0".repeat(32);
+        for (raw, encoded, reason) in [
+            (97, 42, "invalid native NarSize"),
+            (96, 5, "invalid cache NAR layer size"),
+        ] {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-item\nURL: nar/{}.nar.zst\nCompression: zstd\nNarHash: {}\nNarSize: {raw}\nFileSize: {encoded}\nSig: new:bmV3\n",
+                "0".repeat(52),
+                digest(b"nar")
+            );
+            let error = runtime()
+                .unwrap()
+                .block_on(update_signatures(
+                    CacheDestination::parse("oci+http://127.0.0.1:1/cache").unwrap(),
+                    &Default::default(),
+                    &hash,
+                    text.into_bytes(),
+                    None,
+                ))
+                .unwrap_err();
+            assert_eq!(error.to_string(), reason);
+        }
+    }
+
+    #[test]
     fn signing_manifest_rejections_skip_external_config_reads() {
         let hash = "00000000000000000000000000000000";
         for case in [
+            "empty-config",
+            "short-layer",
+            "bad-nar-size",
             "digest",
             "size",
             "urls",
             "native-size",
+            "native-unknown",
             "native-suffix",
             "raw",
             "xz",
@@ -2560,21 +2601,38 @@ mod tempfile_followup_tests {
                 "xz" => (Compression::Xz, "xz"),
                 _ => (Compression::Zstd, "zstd"),
             };
-            let layer = artifact::config_descriptor(codec.media_type(), b"fixture").unwrap();
+            let raw = nar::regular_file();
+            let mut encoded = Vec::new();
+            encode(oci_transport::spool(&mut raw.as_slice()).unwrap(), codec)
+                .unwrap()
+                .read_to_end(&mut encoded)
+                .unwrap();
+            if case == "short-layer" {
+                encoded.truncate(5);
+            }
+            let layer = artifact::config_descriptor(codec.media_type(), &encoded).unwrap();
+            let size = if case == "bad-nar-size" {
+                97
+            } else {
+                raw.len()
+            };
             let previous = format!(
-                "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: {}\nNarHash: {}\nNarSize: 3\nSig: old:b2xk\n",
+                "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: {}\nNarHash: {}\nNarSize: {size}\nSig: old:b2xk\n",
                 nar_key(&layer),
                 compression,
-                digest(b"nar")
+                digest(&raw)
             );
             let previous = if matches!(case, "native" | "native-size") {
-                format!("{previous}FileSize: 7\n")
+                format!("{previous}FileSize: {}\n", layer.size)
             } else {
                 previous
             };
             let rewritten = format!("{previous}Sig: new:bmV3\n");
-            let accepted = matches!(case, "native" | "sized");
+            let accepted = matches!(case, "native" | "native-unknown" | "sized");
             let mut config = artifact::config_descriptor(NARINFO, previous.as_bytes()).unwrap();
+            if case == "empty-config" {
+                config = artifact::config_descriptor(NARINFO, b"").unwrap();
+            }
             if case == "urls" {
                 config.urls = Some(vec!["https://fixture.invalid/config".into()]);
             }
@@ -2595,6 +2653,9 @@ mod tempfile_followup_tests {
             if case == "size" {
                 named.size += 1;
             }
+            if case == "short-layer" {
+                named.size = 42;
+            }
             let url = if case.starts_with("native") {
                 let suffix = if case == "native-suffix" { "xz" } else { "zst" };
                 format!(
@@ -2609,13 +2670,21 @@ mod tempfile_followup_tests {
                 "Compression: zstd",
             );
             if case == "native-size" {
-                proposed = proposed.replace("FileSize: 7", "FileSize: 8");
+                proposed = proposed.replace(
+                    &format!("FileSize: {}", layer.size),
+                    &format!("FileSize: {}", layer.size + 1),
+                );
+            }
+            if case == "bad-nar-size" {
+                proposed = proposed.replace("NarSize: 97", &format!("NarSize: {}", raw.len()));
             }
             let mut replies = vec![("GET", 200, manifest)];
+            if accepted || case == "bad-nar-size" {
+                replies.push(("GET", 200, previous.as_bytes().to_vec()));
+            }
             if accepted {
                 replies.extend([
-                    ("GET", 200, previous.as_bytes().to_vec()),
-                    ("HEAD", 200, b"fixture".to_vec()),
+                    ("HEAD", 200, encoded),
                     ("HEAD", 200, rewritten.as_bytes().to_vec()),
                     ("PUT", 201, vec![]),
                 ]);
@@ -2630,17 +2699,18 @@ mod tempfile_followup_tests {
             ));
             if !accepted {
                 let error = result.unwrap_err();
-                let expected = if case == "urls" {
-                    "external config URLs"
-                } else {
-                    "current NAR layer differs"
+                let expected = match case {
+                    "urls" => "external config URLs",
+                    "empty-config" => "empty Strata config",
+                    "short-layer" => "invalid cache NAR layer size",
+                    "bad-nar-size" => "signing conflict",
+                    _ => "current NAR layer differs",
                 };
-                assert!(error.to_string().contains(expected), "{case}: {error:#}");
+                assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
             } else {
                 result.unwrap();
             }
-            // Rejected cases serve one manifest GET. Accepted signing serves
-            // that GET, one config GET, two HEADs and the manifest PUT.
+            // Only accepted signing reaches availability checks and manifest PUT.
             server.join().unwrap();
         }
     }
@@ -2799,10 +2869,12 @@ mod publication_tests {
     #[test]
     fn publication_binds_optional_file_size_to_the_nar_key() {
         assert_eq!(publication_size(-1, None).unwrap(), -1);
-        assert_eq!(publication_size(7, None).unwrap(), 7);
-        assert_eq!(publication_size(-1, Some("007")).unwrap(), 7);
-        assert_eq!(publication_size(7, Some("7")).unwrap(), 7);
-        assert!(publication_size(7, Some("8")).is_err());
+        assert_eq!(publication_size(42, None).unwrap(), 42);
+        assert_eq!(publication_size(-1, Some("0042")).unwrap(), 42);
+        assert_eq!(publication_size(42, Some("42")).unwrap(), 42);
+        assert!(publication_size(42, Some("43")).is_err());
+        assert!(publication_size(5, None).is_err());
+        assert!(publication_size(-1, Some("5")).is_err());
         assert!(publication_size(-1, Some("-1")).is_err());
         assert!(publication_size(-1, Some("9223372036854775808")).is_err());
     }
@@ -2810,13 +2882,16 @@ mod publication_tests {
     #[test]
     fn native_binding_keeps_duplicate_checks_and_multiple_signatures() {
         let hash = "a".repeat(32);
-        let layer = artifact::config_descriptor(NAR, b"payload").unwrap();
+        let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
         let text = format!(
-            "StorePath: /nix/store/{hash}-fixture\nURL: {}\nCompression: none\nFileSize: 7\nFileHash: {}\nExtra: one\nSig: a:b25l\nSig: b:dHdv\n",
+            "StorePath: /nix/store/{hash}-fixture\nURL: {}\nCompression: none\nFileSize: {size}\nFileHash: {digest}\nNarSize: {size}\nNarHash: {digest}\nExtra: one\nSig: a:b25l\nSig: b:dHdv\n",
             nar_key(&layer),
-            layer.digest
+            size = layer.size,
+            digest = layer.digest
         );
         check_transport_fields(&text, &hash, &layer).unwrap();
+        let native = format!("sha256:{}", nix_base32(&sha256(&layer.digest).unwrap()));
+        check_transport_fields(&text.replace(&layer.digest, &native), &hash, &layer).unwrap();
         signing_fields(&text).unwrap();
         for invalid in [
             text.replace("\n", "\r\n"),
@@ -2840,10 +2915,10 @@ mod publication_tests {
         let path = format!("/nix/store/{name}");
         let raw = FileIdentity {
             hash: [42; 32],
-            size: 7,
+            size: 96,
         };
         let ca = format!("fixed:r:sha256:{}", nix_base32(&raw.hash));
-        let json = serde_json::json!({&path: {"narHash":raw.sri(), "narSize":7, "references":[path], "ca":ca}});
+        let json = serde_json::json!({&path: {"narHash":raw.sri(), "narSize":raw.size, "references":[path], "ca":ca}});
         let bytes = serde_json::to_vec(&json).unwrap();
         assert_eq!(
             NativeClosure::parse(b"", &[]).err().unwrap().to_string(),
@@ -2851,19 +2926,28 @@ mod publication_tests {
         );
         assert!(NativeClosure::parse(&bytes, &["missing".into()]).is_err());
         let snapshot = NativeClosure::parse(&bytes, std::slice::from_ref(&path)).unwrap();
+        let mut impossible = json;
+        impossible[&path]["narSize"] = 97.into();
+        assert!(
+            NativeClosure::parse(
+                &serde_json::to_vec(&impossible).unwrap(),
+                std::slice::from_ref(&path)
+            )
+            .is_err()
+        );
         let mut input = Vec::new();
         snapshot.write_paths(&mut input).unwrap();
         assert_eq!(input, format!("{path}\n").as_bytes());
         let info = &snapshot.0[&path];
         let text = format!(
-            "StorePath: {path}\nNarSize: 7\nNarHash: {}\nReferences: {name}\nCA: {ca}\n",
+            "StorePath: {path}\nNarSize: 96\nNarHash: {}\nReferences: {name}\nCA: {ca}\n",
             raw.digest()
         );
         info.check(&path, &fields(&text).unwrap()).unwrap();
         for (key, value) in [
             ("StorePath", "other"),
             ("NarHash", &digest(b"another")),
-            ("NarSize", "8"),
+            ("NarSize", "112"),
             ("References", ""),
             ("CA", ""),
         ] {

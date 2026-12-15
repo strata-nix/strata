@@ -1007,7 +1007,8 @@ fn native_cache_path_basename() {
 fn native_metadata() {
     let h = "00000000000000000000000000000000";
     let text = format!(
-        "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-10.nar\nCompression: none\nNarHash: sha256:abc\nNarSize: 10\nReferences: \nSig: key:one\nSig: key:two\n"
+        "StorePath: /nix/store/{h}-hello\nURL: nar/0000000000000000000000000000000000000000000000000000000000000000-96.nar\nCompression: none\nNarHash: sha256:{}\nNarSize: 96\nReferences: \nSig: key:one\nSig: key:two\n",
+        "0".repeat(64)
     );
     check_narinfo(&fields(&text).unwrap(), h).unwrap();
     assert_oci_nar_key(fields(&text).unwrap()["URL"]);
@@ -1174,9 +1175,10 @@ fn raw_source_checks_declared_identity_before_transfer_and_preserves_registry_fa
 #[test]
 fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
     let hash = "00000000000000000000000000000000";
-    let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
+    let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
     let text = format!(
-        "StorePath: /nix/store/{hash}-fixture\nNarSize: 7\nNarHash: {}\nURL: {}\nCompression: none\nExtra: vendor: value\nSig: a:b25l\nSig: b:dHdv\n",
+        "StorePath: /nix/store/{hash}-fixture\nNarSize: {}\nNarHash: {}\nURL: {}\nCompression: none\nExtra: vendor: value\nSig: a:b25l\nSig: b:dHdv\n",
+        layer.size,
         layer.digest,
         nar_key(&layer)
     );
@@ -1198,29 +1200,142 @@ fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
 }
 
 #[test]
+fn package_reads_and_probes_bind_plain_identity_and_decoded_size() {
+    let raw = nar::regular_file();
+    let id = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
+    let hash = "0".repeat(32);
+    let key = format!("{hash}.narinfo");
+    let settings = TransportSettings::default();
+    let pool = ReadPool::default();
+    let rt = runtime().unwrap();
+    let plain = id.descriptor(NAR).unwrap();
+    let zstd = artifact::config_descriptor(
+        Compression::Zstd.media_type(),
+        &zstd::stream::encode_all(raw.as_slice(), 3).unwrap(),
+    )
+    .unwrap();
+    for (layer, codec, size, nar_hash, expected) in [
+        (&plain, "none", id.size, id.sri(), None),
+        (&plain, "none", id.size + 8, id.sri(), Some("plain NAR")),
+        (&plain, "none", id.size, digest(b"other"), Some("plain NAR")),
+        (&zstd, "zstd", id.size, id.sri(), None),
+        (&zstd, "zstd", 88, id.sri(), Some("invalid native NarSize")),
+        (&zstd, "zstd", 97, id.sri(), Some("invalid native NarSize")),
+    ] {
+        for optional in [
+            String::new(),
+            format!("FileSize: {}\nFileHash: {}\n", layer.size, layer.digest),
+        ] {
+            let text = format!(
+                "StorePath: /nix/store/{hash}-fixture\nNarSize: {size}\nNarHash: {nar_hash}\nURL: {}\nCompression: {codec}\n{optional}",
+                nar_key(layer)
+            );
+            let (manifest, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer.clone(), text.as_bytes()).unwrap();
+            for session in [None, Some(&pool)] {
+                let (repo, server) = registry_responses(vec![("GET", 200, manifest.clone()); 2]);
+                let read = rt
+                    .block_on(cache_get_read(&repo, &settings, &key, session))
+                    .map(|_| true);
+                let exists = rt.block_on(cache_has_read(&repo, &settings, &key, session));
+                for result in [read, exists] {
+                    if let Some(reason) = expected {
+                        let error = result.unwrap_err();
+                        assert!(error.to_string().contains(reason), "{error:#}");
+                    } else {
+                        assert!(result.unwrap());
+                    }
+                }
+                server.join().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn compressed_receipts_require_possible_sizes_before_availability() {
+    let raw = nar::regular_file();
+    let path = format!("/nix/store/{}-fixture", "0".repeat(32));
+    let local =
+        serde_json::json!({&path:{"narSize":raw.len(),"narHash":digest(&raw),"references":[]}});
+    let settings = TransportSettings::default();
+    let rt = runtime().unwrap();
+    for (codec, name) in [(Compression::Zstd, "zstd"), (Compression::Xz, "xz")] {
+        let mut encoded = Vec::new();
+        encode(spool(&mut raw.as_slice()).unwrap(), codec)
+            .unwrap()
+            .read_to_end(&mut encoded)
+            .unwrap();
+        for len in [5, encoded.len()] {
+            let layer = artifact::config_descriptor(codec.media_type(), &encoded[..len]).unwrap();
+            let text = format!(
+                "StorePath: {path}\nNarSize: {}\nNarHash: {}\nURL: {}\nCompression: {name}\n",
+                raw.len(),
+                digest(&raw),
+                nar_key(&layer)
+            );
+            let (manifest, _) =
+                artifact::encode_manifest(CACHE, NARINFO, layer, text.as_bytes()).unwrap();
+            let external: OciImageManifest = serde_json::from_slice(&manifest).unwrap();
+            let bytes = serde_json::to_vec(&external).unwrap();
+            let id = digest(&bytes);
+            let mut replies = vec![("GET", 200, bytes)];
+            if len == encoded.len() {
+                replies.extend([
+                    ("GET", 200, text.into_bytes()),
+                    ("HEAD", 200, encoded.clone()),
+                ]);
+            }
+            let (repo, server) = registry_responses(replies);
+            let closure = NativeClosure::parse(
+                &serde_json::to_vec(&local).unwrap(),
+                std::slice::from_ref(&path),
+            )
+            .unwrap();
+            let result = rt.block_on(
+                CacheDestination::parse(&repo)
+                    .unwrap()
+                    .cache_references(&settings, closure),
+            );
+            if len == encoded.len() {
+                assert_eq!(result.unwrap(), [format!("{repo}@{id}")]);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "invalid cache NAR layer size"
+                );
+            }
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
 fn plain_receipt_checks_both_native_identities_before_availability() {
     check_plain_receipts(false);
     check_plain_receipts(true);
 }
 
 fn check_plain_receipts(external: bool) {
+    let raw = nar::regular_file();
+    let len = raw.len();
     for (hash_matches, size, file_matches, ending, status) in [
-        (false, 7, None, "\n", None),
-        (true, 8, None, "\n", None),
-        (true, 7, None, "\n", Some(404)),
-        (false, 7, Some(true), "\n", None),
-        (true, 8, Some(true), "\n", None),
-        (true, 7, Some(false), "\n", None),
-        (true, 7, None, "", None),
-        (true, 7, None, "\r\n", None),
-        (true, 7, Some(true), "\n", Some(404)),
-        (true, 7, Some(true), "\n", Some(200)),
-        (true, 7, None, "\n", Some(200)),
-        (true, 7, None, "\nProvenance: vendor: value\n", Some(200)),
+        (false, len, None, "\n", None),
+        (true, len + 8, None, "\n", None),
+        (true, len, None, "\n", Some(404)),
+        (false, len, Some(true), "\n", None),
+        (true, len + 8, Some(true), "\n", None),
+        (true, len, Some(false), "\n", None),
+        (true, len, None, "", None),
+        (true, len, None, "\r\n", None),
+        (true, len, Some(true), "\n", Some(404)),
+        (true, len, Some(true), "\n", Some(200)),
+        (true, len, None, "\n", Some(200)),
+        (true, len, None, "\nProvenance: vendor: value\n", Some(200)),
     ] {
         let hash = "00000000000000000000000000000000";
         let path = format!("/nix/store/{hash}-fixture");
-        let layer = artifact::config_descriptor(NAR, b"fixture").unwrap();
+        let layer = artifact::config_descriptor(NAR, &raw).unwrap();
         let native = if hash_matches {
             layer.digest.clone()
         } else {
@@ -1243,7 +1358,7 @@ fn check_plain_receipts(external: bool) {
         let mut replies = if external {
             let parsed: OciImageManifest = serde_json::from_slice(&manifest).unwrap();
             let mut replies = vec![("GET", 200, serde_json::to_vec(&parsed).unwrap())];
-            if hash_matches && size == 7 {
+            if hash_matches && size == len {
                 replies.push(("GET", 200, text.into_bytes()));
             }
             replies
@@ -1251,7 +1366,7 @@ fn check_plain_receipts(external: bool) {
             vec![("GET", 200, manifest)]
         };
         if let Some(status) = status {
-            replies.push(("HEAD", status, b"fixture".to_vec()));
+            replies.push(("HEAD", status, raw.clone()));
         }
         let (repo, server) = registry_responses(replies);
         let destination = CacheDestination::parse(&repo).unwrap();
@@ -1383,19 +1498,27 @@ fn narinfo_publication_rejects_decidable_errors_before_proof_lookup() {
     let h = "0".repeat(32);
     let url = format!("nar/{}.nar.zst", "0".repeat(52));
     let base = format!("StorePath: /nix/store/{h}-test\nURL: {url}\nCompression: zstd\n");
-    let raw = format!("NarHash: sha256:{}\nNarSize: 1\n", "0".repeat(52));
-    let mut large = format!("{raw}FileSize: 1\nExtra: ");
+    let raw = format!("NarHash: sha256:{}\nNarSize: 96\n", "0".repeat(52));
+    let mut large = format!("{raw}FileSize: 10\nExtra: ");
     large.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - base.len() - large.len() - 1));
     large.push('\n');
     for (suffix, expected) in [
         (large, "Strata metadata exceeds 16 MiB limit"),
         (format!("{raw}FileSize: 0\n"), "empty zstd NAR"),
         (
+            format!("{raw}FileSize: 5\n"),
+            "invalid cache NAR layer size",
+        ),
+        (
+            raw.replace("NarSize: 96", "NarSize: 97"),
+            "invalid native NarSize",
+        ),
+        (
             format!("{raw}FileHash: sha256:{}\n", "1".repeat(64)),
             "native FileHash",
         ),
         (
-            raw.replace("NarSize: 1", "NarSize: 0"),
+            raw.replace("NarSize: 96", "NarSize: 0"),
             "invalid native NarSize",
         ),
         ("NarSize: 1\n".into(), "missing NarHash"),
