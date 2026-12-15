@@ -51,6 +51,8 @@ Supported netrc syntax is explicit `machine` entries with `login` and `password`
 
 Keep the file private (mode `0600`). The `machine` field is the registry hostname, without its port. Username/password or personal access token (PAT) credentials support standard Basic authentication and the registry's challenge-based Bearer token exchange. Strata does not discover Docker credentials or search `PATH` for helpers.
 
+Transfers may fail if a registry requires different authentication schemes for manifests and blobs.
+
 The native plugin reads Nix's `fileTransferSettings.netrcFile`. The companion CLI reads transfer settings together with `nix config show --json`. Credential management reads only `nix config show netrc-file`. A substituting daemon uses its administrator-owned Nix configuration; an untrusted client's `netrc-file` override cannot replace this restricted daemon setting. Give the daemon its own read-only registry identity. Never put a personal token in a shared or world-readable netrc file.
 
 The companion CLI can manage a dedicated **user-owned** credential file. First create a private directory and configure its absolute file path as `netrc-file` in your user Nix configuration:
