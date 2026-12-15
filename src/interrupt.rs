@@ -42,7 +42,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let signal = SIGNAL.try_with(Clone::clone).ok();
-    let options = oci_transport::RequestOptions::current();
+    let options = oci_transport::RequestOptions::for_client();
     tokio::task::spawn_blocking(move || {
         options.sync_scope(|| match signal {
             Some(signal) => SIGNAL.sync_scope(signal, || {

@@ -34,8 +34,15 @@ tokio::task_local! {
 }
 
 impl RequestOptions {
-    pub fn current() -> Self {
-        OPTIONS.try_with(Clone::clone).unwrap_or_default()
+    /// Client construction needs pacing only. The HTTP service borrows the
+    /// suffix from the operation that actually sends each request.
+    pub fn for_client() -> Self {
+        Self {
+            download_kib: OPTIONS
+                .try_with(|options| options.download_kib)
+                .unwrap_or(0),
+            ..Self::default()
+        }
     }
 
     pub fn sync_scope<T>(self, create: impl FnOnce() -> T) -> T {
@@ -263,12 +270,15 @@ impl PoolPolicy {
         if config.tls_certs_only.is_empty() {
             return None;
         }
-        Self::with_separate_roots(config, scope)
+        Self::with_separate_roots(config, || scope.to_owned())
     }
 
     /// Only for callers that also key on the complete explicit CA bundle.
     /// The caller must freshly resolve and compare those bytes on every read.
-    pub fn with_separate_roots(config: &ClientConfig, scope: impl Into<String>) -> Option<Self> {
+    pub fn with_separate_roots(
+        config: &ClientConfig,
+        scope: impl FnOnce() -> String,
+    ) -> Option<Self> {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
@@ -295,7 +305,7 @@ impl PoolPolicy {
         {
             return None;
         }
-        Some(Self::from_config(config, scope))
+        Some(Self::from_config(config, scope()))
     }
 
     fn from_config(config: &ClientConfig, scope: impl Into<String>) -> Self {
@@ -350,6 +360,10 @@ mod tests {
         };
         let suffix = options.agent_suffix.as_ptr();
         options.sync_scope(|| {
+            let client_options = RequestOptions::for_client();
+            assert_eq!(client_options.download_kib, 128);
+            assert!(client_options.agent_suffix.is_empty());
+            client_options.sync_scope(|| assert!(paced()));
             OPTIONS.with(|active| {
                 assert_eq!(active.agent_suffix.as_ptr(), suffix);
                 assert_eq!(active.download_kib, 128);
@@ -423,7 +437,9 @@ mod tests {
             data: b"fixture certificate".to_vec(),
         }];
         config.https_proxy = Some("https://proxy.example".into());
-        assert!(PoolPolicy::with_separate_roots(&config, "registry.example/cache").is_none());
+        assert!(
+            PoolPolicy::with_separate_roots(&config, || panic!("unused proxy scope")).is_none()
+        );
         assert!(PoolPolicy::resolved(&config, "registry.example/cache").is_none());
     }
 }
