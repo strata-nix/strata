@@ -103,19 +103,14 @@ pub struct Registry {
     pub protocol: String,
 }
 
-// Only for explicit domains, host:port or localhost. Recognize a strict subset
+// Given an admitted domain, host:port or localhost, recognize a strict subset
 // of oci-spec 0.10.0's reference grammar without compiling its regex. A miss
 // always defers to the original parser, including Docker Hub normalization.
-fn simple_cache_reference(authority: &str, path: &str) -> Option<Reference> {
+fn simple_cache_reference(authority: &str, host: &str, path: &str) -> Option<Reference> {
     let word = |s: &str| {
         !s.is_empty()
             && s.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    };
-    let host = match authority.split_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-        None if authority.contains('.') || authority == "localhost" => authority,
-        _ => return None,
     };
     if matches!(host, "docker.io" | "index.docker.io") || !host.split(['.', '-']).all(word) {
         return None;
@@ -146,10 +141,26 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
         !authority.contains('@') && !authority.is_empty() && !path.is_empty(),
         "invalid registry authority"
     );
-    if let Some((_, port)) = authority.split_once(':') {
+    let (host, has_port) = if let Some((host, port)) = authority.split_once(':') {
+        // u16 accepts a leading '+' but OCI ports are digits only.
+        ensure!(!port.starts_with('+'), "invalid registry port");
         port.parse::<u16>().context("invalid registry port")?;
+        (host, true)
+    } else {
+        (authority, false)
+    };
+    let suffix = host.rsplit_once('.').map(|(_, label)| label);
+    let bare = !has_port && suffix.is_none() && host != "localhost";
+    // A digit-leading final label can trigger URL IPv4 parsing (including
+    // octal and hex). Check representability without rewriting the registry.
+    if !bare
+        && suffix
+            .unwrap_or(host)
+            .starts_with(|c: char| c.is_ascii_digit())
+    {
+        url::Host::parse(host).context("invalid registry authority")?;
     }
-    let reference = if !authority.contains(['.', ':']) && authority != "localhost" {
+    let reference = if bare {
         // A bare DNS label in an explicitly qualified URI is a registry, not
         // a Docker Hub repository prefix. Validate the host and have the OCI
         // parser validate the complete reference with an explicit dummy port.
@@ -175,7 +186,7 @@ fn parse_explicit_reference(rest: &str, native_read: bool) -> Result<(&str, Refe
             (Some(tag), None) => Reference::with_tag(registry, repository, tag.to_owned()),
             (None, None) => bail!("invalid OCI reference"),
         }
-    } else if native_read && let Some(reference) = simple_cache_reference(authority, path) {
+    } else if native_read && let Some(reference) = simple_cache_reference(authority, host, path) {
         reference
     } else {
         rest.parse().context("invalid OCI reference")?
@@ -195,7 +206,7 @@ fn registry_ports_must_fit_the_transport() {
             let (_, reference) = parse_explicit_reference(&value, native_read).unwrap();
             assert_eq!(reference.registry(), format!("registry.example:{port}"));
         }
-        for port in ["65536", "99999999999999999999"] {
+        for port in ["", "+443", "65536", "99999999999999999999"] {
             let value = format!("registry.example:{port}/cache");
             assert!(parse_explicit_reference(&value, native_read).is_err());
         }

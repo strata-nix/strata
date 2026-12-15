@@ -48,12 +48,42 @@ fn explicit_registry_references_preserve_authority() {
 }
 
 #[test]
+fn registry_reference_admission_matches_transport_hosts() {
+    for authority in [
+        "127.0.0.1:5000",
+        "127.1",
+        "0x7f.01:00443",
+        "registry.1st",
+        "registry.256",
+        "127.0.0.256:5000",
+        "127.08",
+        "registry.0Xff",
+        "4294967296:443",
+    ] {
+        let valid = url::Url::parse(&format!("https://{authority}/v2/")).is_ok();
+        let source = format!("oci://{authority}/team/source:release");
+        let cache = format!("oci+http://{authority}/team/cache");
+        for target in [
+            RegistryTarget::source_destination(&source),
+            RegistryTarget::parse(&cache, true),
+        ] {
+            assert_eq!(target.is_ok(), valid, "{authority}");
+            if let Ok(target) = target {
+                assert_eq!(target.reference.registry(), authority);
+            }
+        }
+        assert_eq!(validate_cache_destination(&cache).is_ok(), valid, "{cache}");
+    }
+}
+
+#[test]
 fn simple_cache_references_preserve_identity() {
     let hash = "yny85c6c9zy1kgyqgzyz1s08dxd9xv7i";
     for authority in ["127.0.0.1:15001", "localhost", "reg:443", "cache-1.example"] {
+        let host = authority.split(':').next().unwrap();
         for repo in ["cache", "team/a.b_c-d", "other/a.b_c-d", &"a".repeat(255)] {
             for path in [repo.to_owned(), format!("{repo}:{hash}")] {
-                let direct = simple_cache_reference(authority, &path).unwrap();
+                let direct = simple_cache_reference(authority, host, &path).unwrap();
                 let value = format!("{authority}/{path}");
                 let expected = parse_explicit_reference(&value, false).unwrap();
                 assert_eq!((authority, direct), expected);
