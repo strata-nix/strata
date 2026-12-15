@@ -707,10 +707,11 @@ pub(super) async fn cache_put_file(
     let descriptor = proof.descriptor()?;
     interrupt::check()?;
     if let Some(uploads) = uploads {
+        let auth = r.proof_auth()?;
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
-        uploads.remember(scope, &r.auth, &proof)?;
+        uploads.remember(scope, auth, &proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
@@ -948,7 +949,7 @@ async fn publication_proof(
     let compression = Compression::Zstd;
     let inspect = |size| inspect_remote_proof(r, descriptor.transfer(), hash, compression, size);
     let lookup = match uploads {
-        Some(uploads) => uploads.slot(repository, &r.auth, hash, compression)?,
+        Some(uploads) => uploads.slot(repository, r.proof_auth()?, hash, compression)?,
         None => ProofLookup::Private,
     };
     let mut fetched = false;
@@ -989,7 +990,9 @@ async fn publication_proof(
         );
     } else if let Some(uploads) = uploads {
         // A warm blob may have no upload callback for any of its paths.
-        uploads.scoped(repository, &r.auth)?.retain_proof(proof);
+        uploads
+            .scoped(repository, r.proof_auth()?)?
+            .retain_proof(proof);
     }
     Ok(descriptor)
 }
@@ -2388,7 +2391,9 @@ mod tempfile_followup_tests {
             let r = Registry::open(&repo, &Default::default(), Some(&uploads.pool))
                 .await
                 .unwrap();
-            uploads.remember(&repo, &r.auth, &fresh).unwrap();
+            uploads
+                .remember(&repo, r.proof_auth().unwrap(), &fresh)
+                .unwrap();
             // No availability request for a reusable proof that already
             // contradicts the record. The first accepted reuse still needs HEAD.
             let mut wrong = fresh.raw.clone();
@@ -2431,7 +2436,7 @@ mod tempfile_followup_tests {
             for n in 0..MAX_UPLOAD_PROOFS {
                 id.hash[..8].copy_from_slice(&(n as u64).to_le_bytes());
                 uploads
-                    .slot(&repo, &r.auth, id.hash, Compression::Zstd)
+                    .slot(&repo, r.proof_auth().unwrap(), id.hash, Compression::Zstd)
                     .unwrap()
                     .shared();
             }
@@ -2563,11 +2568,11 @@ mod tempfile_followup_tests {
         ]);
         runtime().unwrap().block_on(async {
             let uploads = UploadProofs::default();
-            let r = Registry::open(&repo, &Default::default(), None)
-                .await
-                .unwrap();
             // Only an unshared read stops before comparing the complete hash.
             for (pool, error) in [(None, "NarSize"), (Some(&uploads), "NarHash")] {
+                let r = Registry::open(&repo, &Default::default(), pool.map(|u| &u.pool))
+                    .await
+                    .unwrap();
                 let read = |raw| {
                     publication_proof(&r, &repo, proof_request(&descriptor), hash, raw, None, pool)
                 };
@@ -2599,7 +2604,7 @@ mod tempfile_followup_tests {
         runtime().unwrap().block_on(async {
             let uploads = UploadProofs::default();
             let _operation = uploads.begin();
-            let r = Registry::open(&repo, &Default::default(), None)
+            let r = Registry::open(&repo, &Default::default(), Some(&uploads.pool))
                 .await
                 .unwrap();
             let pinned: Vec<_> = (0..MAX_UPLOAD_PROOFS)
@@ -2607,7 +2612,7 @@ mod tempfile_followup_tests {
                     let mut other = [0; 32];
                     other[..8].copy_from_slice(&(i as u64).to_le_bytes());
                     uploads
-                        .slot(&repo, &r.auth, other, Compression::Zstd)
+                        .slot(&repo, r.proof_auth().unwrap(), other, Compression::Zstd)
                         .unwrap()
                         .shared()
                 })

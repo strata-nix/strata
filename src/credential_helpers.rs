@@ -348,6 +348,7 @@ mod tests {
                 .block_on(Registry::open(url, &fallback, Some(&pool)))
                 .unwrap()
                 .auth
+                .unwrap()
                 .as_ref(),
             &local
         );
@@ -364,6 +365,7 @@ mod tests {
                 .block_on(Registry::open(url, &settings, Some(&pool)))
                 .unwrap()
                 .auth
+                .unwrap()
         };
         let snapshot = pooled();
         assert_eq!(*snapshot, initial.auth);

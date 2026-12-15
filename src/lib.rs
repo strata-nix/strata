@@ -99,8 +99,58 @@ pub struct Registry<A = RegistryAuth> {
     pub protocol: String,
 }
 
-// Internal sessions share the immutable credential snapshot used for proof scope.
-type SharedRegistry = Registry<Arc<RegistryAuth>>;
+// Only pooled connections need a credential snapshot for publication proofs.
+// A fresh unpooled client already owns its binding.
+type SharedRegistry = Registry<Option<Arc<RegistryAuth>>>;
+
+impl SharedRegistry {
+    fn proof_auth(&self) -> Result<&Arc<RegistryAuth>> {
+        self.auth
+            .as_ref()
+            .context("publication requires a pooled connection")
+    }
+}
+
+#[test]
+fn unpooled_connections_bind_without_retaining_a_proof_snapshot() {
+    let url = "oci+http://registry.example/cache";
+    let netrc = tempfile::NamedTempFile::new().unwrap();
+    let settings = TransportSettings {
+        netrc_file: netrc.path().to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let rt = runtime().unwrap();
+    for expected in [
+        RegistryAuth::Anonymous,
+        RegistryAuth::Basic("reader".into(), "first".into()),
+        RegistryAuth::Basic("reader".into(), "second".into()),
+    ] {
+        if let RegistryAuth::Basic(user, password) = &expected {
+            std::fs::write(
+                netrc.path(),
+                format!("machine registry.example login {user} password {password}"),
+            )
+            .unwrap();
+        }
+        let owned: RegistryAuth = Registry::new(url, &settings).unwrap().auth;
+        assert_eq!(owned, expected);
+        let reader = rt.block_on(Registry::open(url, &settings, None)).unwrap();
+        assert!(reader.auth.is_none());
+        let other = RegistryAuth::Bearer("other".into());
+        assert!(
+            reader
+                .transport
+                .try_clone_for_read(&reader.reference, &other)
+                .is_none()
+        );
+        assert!(
+            reader
+                .transport
+                .try_clone_for_read(&reader.reference, &expected)
+                .is_some()
+        );
+    }
+}
 
 // Given an admitted domain, host:port or localhost, recognize a strict subset
 // of oci-spec 0.10.0's reference grammar without compiling its regex. A miss
@@ -327,12 +377,7 @@ impl RegistryEndpoint {
         let Some(pool) = pool else {
             let settings = settings.clone();
             return interrupt::blocking(move || {
-                SharedRegistry::connect_with(
-                    plaintext,
-                    reference,
-                    &settings,
-                    std::convert::identity,
-                )
+                SharedRegistry::connect_with(plaintext, reference, &settings, |_| None, |_| None)
             })
             .await;
         };
@@ -340,7 +385,7 @@ impl RegistryEndpoint {
         Ok(Registry {
             transport,
             reference,
-            auth,
+            auth: Some(auth),
             protocol: if plaintext { "oci+http" } else { "oci" }.into(),
         })
     }
@@ -362,7 +407,13 @@ impl Registry {
         settings: &TransportSettings,
     ) -> Result<Self> {
         // Public callers own the credentials and can move them out of Registry.
-        Self::connect_with(plaintext, reference, settings, Arc::unwrap_or_clone)
+        Self::connect_with(
+            plaintext,
+            reference,
+            settings,
+            Arc::unwrap_or_clone,
+            std::convert::identity,
+        )
     }
 
     #[cfg(test)]
@@ -384,22 +435,20 @@ impl<A> Registry<A> {
         reference: Reference,
         settings: &TransportSettings,
         from_helper: impl FnOnce(Arc<RegistryAuth>) -> A,
-    ) -> Result<Self>
-    where
-        A: From<RegistryAuth> + std::borrow::Borrow<RegistryAuth>,
-    {
+        from_netrc: impl FnOnce(RegistryAuth) -> A,
+    ) -> Result<Self> {
         let authority = reference.registry();
         let (transport, auth) =
             if let Some(auth) = settings.credential_helpers.resolve(&reference, plaintext)? {
-                (
-                    transport::for_helper(authority, settings)?,
-                    from_helper(auth),
-                )
+                let transport = transport::for_helper(authority, settings)?;
+                transport.bind(&reference, &auth)?;
+                (transport, from_helper(auth))
             } else {
                 let auth = netrc::registry_auth(authority, &settings.netrc_file)?;
-                (transport::new(plaintext, settings)?, auth.into())
+                let transport = transport::new(plaintext, settings)?;
+                transport.bind(&reference, &auth)?;
+                (transport, from_netrc(auth))
             };
-        transport.bind(&reference, auth.borrow())?;
         Ok(Self {
             transport,
             reference,
