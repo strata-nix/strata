@@ -132,6 +132,16 @@ fn provenance(mut item: &serde_json::Value) -> Result<()> {
     }
 }
 
+// Hex and Nix32 are subsets of the base64 alphabet. Two symbols before
+// padding establish at least one byte without imposing an algorithm or size.
+pub(crate) fn has_hash_data(hash: &str) -> bool {
+    let payload = hash
+        .split_once(':')
+        .or_else(|| hash.split_once('-'))
+        .map_or(hash, |(_, value)| value);
+    matches!(payload.get(..2).map(base64_size), Some(Ok(1)))
+}
+
 // Native base64 accepts missing padding and stops at the first '='. Signature
 // length and verification belong to Nix's configured trusted public keys.
 fn base64_size(value: &str) -> Result<usize> {

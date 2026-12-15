@@ -152,9 +152,16 @@ pub async fn source_get_checked(
 
 const URI_MISMATCH: &str = "source narHash does not match fetched native NAR";
 
+#[cfg(test)]
+thread_local! {
+    static SOURCE_HASH_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Standalone source declarations must match FileIdentity::sri() exactly.
 fn source_hash(value: &str) -> Option<[u8; 32]> {
     use base64::Engine;
+    #[cfg(test)]
+    SOURCE_HASH_DECODES.set(SOURCE_HASH_DECODES.get() + 1);
     let mut hash = [0; 32];
     let n = base64::engine::general_purpose::STANDARD
         .decode_slice(value.strip_prefix("sha256-")?, &mut hash)
@@ -162,15 +169,27 @@ fn source_hash(value: &str) -> Option<[u8; 32]> {
     (n == hash.len()).then_some(hash)
 }
 
+// Keep the canonical SRI inline so the request need not borrow the caller's
+// hash after parse. SHA-256 has 44 padded base64 characters.
+pub(super) struct SourceHash {
+    sri: [u8; "sha256-".len() + 44],
+    hash: [u8; 32],
+}
+
 pub struct SourceRequest<'a> {
     target: RegistryTarget<'a>,
-    hash: Option<[u8; 32]>,
+    hash: Option<SourceHash>,
 }
 
 impl<'a> SourceRequest<'a> {
     pub fn parse(reference: &'a str, uri_hash: Option<&str>) -> Result<Self> {
         let hash = uri_hash
-            .map(|s| source_hash(s).context(URI_MISMATCH))
+            .map(|s| -> Result<_> {
+                Ok(SourceHash {
+                    sri: s.as_bytes().try_into().context(URI_MISMATCH)?,
+                    hash: source_hash(s).context(URI_MISMATCH)?,
+                })
+            })
             .transpose()?;
         let target = RegistryTarget::parse(reference, false)?;
         if let Some(pin) = target.reference.digest() {
@@ -199,8 +218,8 @@ impl<'a> SourceRequest<'a> {
         Ok((source, id))
     }
 
-    pub async fn read(self, settings: &TransportSettings) -> Result<(File, String)> {
-        let hash = self.hash;
+    pub async fn read(mut self, settings: &TransportSettings) -> Result<(File, String)> {
+        let hash = self.hash.take();
         let (source, id) = self.resolve(settings).await?;
         let (file, _) = source.fetch(SourceRead::Standalone(hash)).await?;
         Ok((file, id))
@@ -223,7 +242,7 @@ pub(super) enum SourceRead<'a> {
         expected: Option<[u8; 32]>,
         mismatch: &'a mut String,
     },
-    Standalone(Option<[u8; 32]>),
+    Standalone(Option<SourceHash>),
     WithIdentity,
 }
 
@@ -237,10 +256,10 @@ impl ResolvedSource {
     pub(super) async fn fetch(self, mode: SourceRead<'_>) -> Result<(File, Option<FileIdentity>)> {
         let standalone = !matches!(mode, SourceRead::Native { .. });
         let return_identity = matches!(mode, SourceRead::WithIdentity);
-        let (uri_hash, mismatch) = match mode {
-            SourceRead::Native { expected, mismatch } => (expected, Some(mismatch)),
-            SourceRead::Standalone(hash) => (hash, None),
-            SourceRead::WithIdentity => (None, None),
+        let (uri_hash, uri_sri, mismatch) = match mode {
+            SourceRead::Native { expected, mismatch } => (expected, None, Some(mismatch)),
+            SourceRead::Standalone(Some(hash)) => (Some(hash.hash), Some(hash.sri), None),
+            SourceRead::Standalone(None) | SourceRead::WithIdentity => (None, None, None),
         };
         let Self {
             registry: r,
@@ -307,7 +326,14 @@ impl ResolvedSource {
                 .and_then(|v| v.as_str())
                 .context("missing source narHash")?;
             ensure!(expected_size > 0, "invalid source narSize");
-            let expected_hash = source_hash(nar_hash);
+            let expected_hash = if uri_sri
+                .as_ref()
+                .is_some_and(|sri| sri == nar_hash.as_bytes())
+            {
+                uri_hash
+            } else {
+                source_hash(nar_hash)
+            };
             if uri_hash.is_some() && uri_hash != expected_hash {
                 if let Some(out) = mismatch {
                     // A raw layer already matched its descriptor. A conflicting config is invalid.
@@ -870,12 +896,23 @@ mod tests {
                     Some(hash),
                 ))
             };
+            SOURCE_HASH_DECODES.set(0);
             let (mut file, id) = fetch(source.nar_hash()).unwrap();
+            assert_eq!(SOURCE_HASH_DECODES.get(), 1);
             assert_eq!(id, digest(&manifest));
             let mut received = Vec::new();
             file.read_to_end(&mut received).unwrap();
             assert_eq!(received, raw);
+            SOURCE_HASH_DECODES.set(0);
             let error = fetch(&wrong).unwrap_err();
+            assert_eq!(
+                SOURCE_HASH_DECODES.get(),
+                if compression == Compression::None {
+                    1
+                } else {
+                    2
+                }
+            );
             assert!(
                 error.to_string().contains("source narHash does not match"),
                 "{error:#}"
@@ -898,6 +935,38 @@ mod tests {
             assert_eq!(mismatch, source.nar_hash());
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn matching_uri_and_config_still_require_the_decoded_source_hash() {
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+        let other = oci_transport::reader_identity(&mut b"other".as_slice())
+            .unwrap()
+            .sri();
+        let config = serde_json::json!({"version":2,"narSize":raw.len(),"narHash":other});
+        let (manifest, _) = artifact::encode_manifest(
+            SOURCE,
+            SOURCE_CONFIG_V2,
+            layer,
+            &serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let (repo, server) =
+            crate::tests::registry_responses(vec![("GET", 200, manifest), ("GET", 200, encoded)]);
+        SOURCE_HASH_DECODES.set(0);
+        let error = runtime()
+            .unwrap()
+            .block_on(source_get_checked(
+                &format!("{repo}:fixture"),
+                &Default::default(),
+                Some(&other),
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "decoded source NAR identity mismatch");
+        assert_eq!(SOURCE_HASH_DECODES.get(), 1);
+        server.join().unwrap();
     }
 
     #[test]

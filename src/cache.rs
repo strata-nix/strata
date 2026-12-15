@@ -821,11 +821,21 @@ pub(super) async fn update_signatures(
     );
     let previous = String::from_utf8(r.config_bytes(&manifest, data, minimum).await?)?;
     let (old, existing) = signing_fields(&previous)?;
-    // signature_update requires the stored fields (including NarSize) to
-    // match the admitted proposal. Only the URL may need normalization.
-    check_narinfo_layer(&old, compression, layer, None)?;
+    let checked = check_narinfo_layer(&old, compression, layer, None)?;
     let mut candidate = f;
     candidate.insert("URL", old["URL"]);
+    // A stored FileHash in a different spelling was already decoded and
+    // bound to this layer. Check the proposal before normalizing its spelling.
+    if let Some(digest) = checked
+        && let Some(proposal) = candidate.get_mut("FileHash")
+        && *proposal != old["FileHash"]
+    {
+        ensure!(
+            *proposal == layer.digest || sha256(proposal).ok() == Some(digest),
+            "signing conflict: current FileHash differs"
+        );
+        *proposal = old["FileHash"];
+    }
     let rewritten =
         signature_update(&previous, (old, existing), (candidate, proposed))?.into_bytes();
     ensure!(
@@ -1299,15 +1309,13 @@ fn check_transport_fields(
         }
     } else {
         if standalone {
-            // Require a payload in either algorithm:hash or SRI form. Nix
-            // owns algorithm selection and decoding for compressed reads.
-            let payload = hash.split_once([':', '-']).map_or(hash, |(_, value)| value);
-            ensure!(!payload.trim().is_empty(), "empty NarHash");
+            ensure!(narinfo_syntax::has_hash_data(hash), "empty NarHash");
         }
         ensure!(nar::possible_size(size), "invalid native NarSize");
         None
     };
-    check_layer(codec, url, file_size, file_hash, layer, plain)
+    check_layer(codec, url, file_size, file_hash, layer, plain)?;
+    Ok(())
 }
 
 // Bind the wire minimum to the admitted layer before consuming config.
@@ -1352,7 +1360,7 @@ fn check_narinfo_layer(
     compression: Compression,
     descriptor: &OciDescriptor,
     plain: Option<(&str, [u8; 32])>,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     check_layer(
         compression,
         f.get("URL").copied(),
@@ -1369,7 +1377,7 @@ fn check_layer(
     hash: Option<&str>,
     descriptor: &OciDescriptor,
     plain: Option<(&str, [u8; 32])>,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     ensure!(
         compression.media_type() == descriptor.media_type,
         "cache layer compression mismatch"
@@ -1413,13 +1421,14 @@ pub(super) fn validate_cache_descriptor(
     )?;
     Ok(())
 }
+// Return the verified FileHash bytes when comparison required a decode.
 // Plain NAR binding may already have verified this exact hash spelling.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
     plain: Option<(&str, [u8; 32])>,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     if let Some(size) = size {
         ensure!(
             size.parse::<u64>()? == descriptor.size as u64,
@@ -1427,13 +1436,13 @@ fn check_file_fields(
         );
     }
     let Some(value) = hash else {
-        return Ok(());
+        return Ok(None);
     };
     if value == descriptor.digest {
-        return Ok(());
+        return Ok(None);
     }
     let decoded = match plain {
-        Some((nar_hash, _)) if value == nar_hash => return Ok(()),
+        Some((nar_hash, digest)) if value == nar_hash => return Ok(Some(digest)),
         Some((_, digest)) => digest,
         None => sha256(&descriptor.digest)?,
     };
@@ -1441,7 +1450,7 @@ fn check_file_fields(
         sha256(value)? == decoded,
         "cache FileHash descriptor mismatch"
     );
-    Ok(())
+    Ok(Some(decoded))
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3162,7 +3171,16 @@ mod publication_tests {
             );
             check_transport_fields(&text, &hash, &layer, standalone)
         };
-        for value in ["", "sha256:", "sha256-", "sha1:  "] {
+        for value in [
+            "",
+            "sha256:",
+            "sha256-",
+            "sha1:  ",
+            "sha256-=",
+            "sha256:==",
+            "sha256-A=",
+            "sha1-=AAAA",
+        ] {
             assert!(
                 check(value, true)
                     .unwrap_err()
@@ -3177,6 +3195,7 @@ mod publication_tests {
             id.sri(),
             id.sri().replace("sha256-", "sha256:"),
             id.sri().trim_end_matches('=').to_owned(),
+            format!("{}ignored", id.sri()),
             format!("sha1:{}", "0".repeat(40)),
         ] {
             check(&value, true).unwrap();
@@ -3926,6 +3945,56 @@ mod staging_tests {
         .unwrap_err();
         assert!(error.to_string().contains("after staging 3 bytes"));
         assert_eq!(b.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn signing_binds_imported_file_hash_once_and_checks_the_proposal() {
+        let hash = "0".repeat(32);
+        let raw = nar::regular_file();
+        let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        let file = oci_transport::reader_identity(&mut encoded.as_slice()).unwrap();
+        let layer = file.descriptor(Compression::Zstd.media_type()).unwrap();
+        let current = format!(
+            "StorePath: /nix/store/{hash}-item\nURL: {}\nCompression: zstd\nNarHash: {}\nNarSize: {}\nFileHash: {}\n",
+            nar_key(&layer),
+            digest(&raw),
+            raw.len(),
+            file.sri()
+        );
+        let (manifest, _) =
+            artifact::encode_manifest(CACHE, NARINFO, layer, current.as_bytes()).unwrap();
+        let signed = format!("{current}Sig: new:bmV3\n");
+        for (proposal, accepted, decodes) in [
+            (file.sri(), true, 2),
+            (format!("sha256:{}", nix_base32(&file.hash)), true, 3),
+            (file.digest(), true, 2),
+            (digest(&raw), false, 3),
+        ] {
+            let mut replies = vec![("GET", 200, manifest.clone())];
+            if accepted {
+                replies.extend([
+                    ("HEAD", 200, encoded.clone()),
+                    ("HEAD", 200, signed.as_bytes().to_vec()),
+                    ("PUT", 201, vec![]),
+                ]);
+            }
+            let (repo, server) = crate::tests::registry_responses(replies);
+            HASH_DECODES.set(0);
+            let result = runtime().unwrap().block_on(update_signatures(
+                CacheDestination::parse(&repo).unwrap(),
+                &Default::default(),
+                &hash,
+                signed.replace(&file.sri(), &proposal).into_bytes(),
+                None,
+            ));
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("signing conflict"));
+            }
+            assert_eq!(HASH_DECODES.get(), decodes, "{proposal}");
+            server.join().unwrap();
+        }
     }
 
     #[test]
