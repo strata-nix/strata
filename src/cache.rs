@@ -47,7 +47,7 @@ pub fn store_hash(value: &str) -> Result<&str> {
     Ok(value)
 }
 // Both pinned Nix SDKs require a 32-character hash and a 1..=211-byte
-// native name. Validate complete basenames for checked directory imports.
+// native name.
 pub(super) fn native_store_path_hash(basename: &str) -> Result<&str> {
     let (hash, name) = basename
         .split_once('-')
@@ -126,19 +126,23 @@ fn sha256(value: &str) -> Result<[u8; 32]> {
     }
     Ok(hash)
 }
-pub(super) fn check_narinfo_path(f: &BTreeMap<&str, &str>, hash: &str) -> Result<()> {
-    check_path(f.get("StorePath").copied(), hash)
-}
-fn check_path(path: Option<&str>, hash: &str) -> Result<()> {
-    let path = path.context("missing StorePath")?;
-    ensure!(
-        path.starts_with(&format!("/nix/store/{hash}-")) && !path[11..].contains('/'),
-        "narinfo store path mismatch"
-    );
+fn check_path(path: Option<&str>, hash: &str, standalone: bool) -> Result<()> {
+    // The key already supplied a validated store hash. Nix parses the name
+    // on plugin routes, while standalone callers need the complete basename.
+    let name = path
+        .context("missing StorePath")?
+        .strip_prefix("/nix/store/")
+        .and_then(|s| s.strip_prefix(hash))
+        .and_then(|s| s.strip_prefix('-'))
+        .context("narinfo store path mismatch")?;
+    if standalone {
+        return check_store_name(name);
+    }
+    ensure!(!name.contains('/'), "narinfo store path mismatch");
     Ok(())
 }
 pub(super) fn check_narinfo(f: &BTreeMap<&str, &str>, hash: &str) -> Result<Compression> {
-    check_narinfo_path(f, hash)?;
+    check_path(f.get("StorePath").copied(), hash, false)?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(f.contains_key("NarHash"), "incomplete narinfo");
     ensure!(nar::possible_size(nar_size(f)?), "invalid native NarSize");
@@ -826,7 +830,7 @@ async fn put_narinfo_text(
     uploads: Option<&UploadProofs>,
 ) -> Result<()> {
     let f = fields(&text)?;
-    check_narinfo_path(&f, hash)?;
+    check_path(f.get("StorePath").copied(), hash, uploads.is_none())?;
     let compression = Compression::parse(f.get("Compression").context("missing Compression")?)?;
     ensure!(
         compression == Compression::Zstd,
@@ -1182,13 +1186,18 @@ pub(super) async fn read_narinfo(
         .await
         .context(ExistingCacheArtifact)?;
     let text = String::from_utf8(bytes)?;
-    check_transport_fields(&text, hash, &m.layers[0])?;
+    check_transport_fields(&text, hash, &m.layers[0], pool.is_none())?;
     Ok(text)
 }
 
 // Both read paths need the same layer binding. Leave signatures, references
 // and content-address interpretation to Nix and preserve the original bytes.
-fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Result<()> {
+fn check_transport_fields(
+    text: &str,
+    hash: &str,
+    layer: &OciDescriptor,
+    standalone: bool,
+) -> Result<()> {
     let (mut path, mut compression, mut url, mut file_size, mut file_hash) =
         (None, None, None, None, None);
     let (mut nar_size, mut nar_hash) = (None, None);
@@ -1211,11 +1220,11 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
         };
         ensure!(slot.replace(value).is_none(), "duplicate narinfo field");
     }
-    check_path(path, hash)?;
+    check_path(path, hash, standalone)?;
     let codec = Compression::parse(compression.context("missing Compression")?)?;
     let size = nar_size.context("missing NarSize")?.parse::<u64>()?;
     let hash = nar_hash.context("missing NarHash")?;
-    let decoded = if codec == Compression::None {
+    let plain = if codec == Compression::None {
         // The plain layer already has a feasible NAR length. Its bytes are
         // also the decoded NAR, even when FileSize and FileHash are omitted.
         ensure!(size == layer.size as u64, "plain NAR size mismatch");
@@ -1224,13 +1233,16 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
         } else {
             let digest = sha256(&layer.digest)?;
             ensure!(sha256(hash)? == digest, "plain NAR hash mismatch");
-            Some(digest)
+            Some((hash, digest))
         }
     } else {
+        if standalone {
+            ensure!(!hash.is_empty(), "empty NarHash");
+        }
         ensure!(nar::possible_size(size), "invalid native NarSize");
         None
     };
-    check_layer(codec, url, file_size, file_hash, layer, decoded)
+    check_layer(codec, url, file_size, file_hash, layer, plain)
 }
 
 async fn narinfo_manifest(
@@ -1247,7 +1259,7 @@ fn check_narinfo_layer(
     f: &BTreeMap<&str, &str>,
     compression: Compression,
     descriptor: &OciDescriptor,
-    decoded: Option<[u8; 32]>,
+    plain: Option<(&str, [u8; 32])>,
 ) -> Result<()> {
     check_layer(
         compression,
@@ -1255,7 +1267,7 @@ fn check_narinfo_layer(
         f.get("FileSize").copied(),
         f.get("FileHash").copied(),
         descriptor,
-        decoded,
+        plain,
     )
 }
 fn check_layer(
@@ -1264,7 +1276,7 @@ fn check_layer(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-    decoded: Option<[u8; 32]>,
+    plain: Option<(&str, [u8; 32])>,
 ) -> Result<()> {
     ensure!(
         compression.media_type() == descriptor.media_type,
@@ -1274,7 +1286,7 @@ fn check_layer(
         url == Some(nar_key(descriptor).as_str()),
         "NAR URL does not match OCI descriptor"
     );
-    check_file_fields(size, hash, descriptor, decoded)
+    check_file_fields(size, hash, descriptor, plain)
 }
 
 // This is a Strata metadata budget, independent of encoded/decoded NAR sizes.
@@ -1309,12 +1321,12 @@ pub(super) fn validate_cache_descriptor(
     )?;
     Ok(())
 }
-// Reuse the binary digest when plain NAR binding already needed it.
+// Plain NAR binding may already have verified this exact hash spelling.
 fn check_file_fields(
     size: Option<&str>,
     hash: Option<&str>,
     descriptor: &OciDescriptor,
-    decoded: Option<[u8; 32]>,
+    plain: Option<(&str, [u8; 32])>,
 ) -> Result<()> {
     if let Some(size) = size {
         ensure!(
@@ -1328,7 +1340,11 @@ fn check_file_fields(
     if value == descriptor.digest {
         return Ok(());
     }
-    let decoded = decoded.map_or_else(|| sha256(&descriptor.digest), Ok)?;
+    let decoded = match plain {
+        Some((nar_hash, _)) if value == nar_hash => return Ok(()),
+        Some((_, digest)) => digest,
+        None => sha256(&descriptor.digest)?,
+    };
     ensure!(
         sha256(value)? == decoded,
         "cache FileHash descriptor mismatch"
@@ -1398,11 +1414,12 @@ fn reference_set(value: &str) -> std::collections::BTreeSet<&str> {
 }
 
 impl NativePath {
-    fn check(&self, path: &str, f: &BTreeMap<&str, &str>) -> Result<()> {
+    fn check<'a>(&self, path: &str, f: &BTreeMap<&str, &'a str>) -> Result<&'a str> {
+        let nar_hash = *f.get("NarHash").context("missing NarHash")?;
         let refs = reference_set(f.get("References").copied().unwrap_or(""));
         ensure!(
             f.get("StorePath") == Some(&path)
-                && sha256(f.get("NarHash").context("missing NarHash")?)? == self.nar_hash
+                && sha256(nar_hash)? == self.nar_hash
                 && f.get("NarSize")
                     .context("missing NarSize")?
                     .parse::<u64>()?
@@ -1418,7 +1435,7 @@ impl NativePath {
                     .all(|r| refs.contains(&r["/nix/store/".len()..])),
             "published NAR identity, references or content address differ for {path}"
         );
-        Ok(())
+        Ok(nar_hash)
     }
 }
 
@@ -1445,9 +1462,9 @@ impl Registry {
         };
         let text = String::from_utf8(self.config_bytes(&manifest, data).await?)?;
         let f = narinfo_syntax::receipt_fields(&text)?;
-        expected.check(&path, &f)?;
+        let nar_hash = expected.check(&path, &f)?;
         let codec = Compression::parse(f.get("Compression").context("missing Compression")?)?;
-        check_narinfo_layer(&f, codec, layer, decoded)?;
+        check_narinfo_layer(&f, codec, layer, decoded.map(|digest| (nar_hash, digest)))?;
         ensure!(
             self.available(layer).await?,
             "published NAR unavailable for {path}"
@@ -2588,6 +2605,7 @@ mod tempfile_followup_tests {
         let hash = "00000000000000000000000000000000";
         for case in [
             "empty-config",
+            "short-config",
             "short-layer",
             "bad-nar-size",
             "digest",
@@ -2637,6 +2655,8 @@ mod tempfile_followup_tests {
             let mut config = artifact::config_descriptor(NARINFO, previous.as_bytes()).unwrap();
             if case == "empty-config" {
                 config = artifact::config_descriptor(NARINFO, b"").unwrap();
+            } else if case == "short-config" {
+                config = artifact::config_descriptor(NARINFO, b"StorePath: \n").unwrap();
             }
             if case == "urls" {
                 config.urls = Some(vec!["https://fixture.invalid/config".into()]);
@@ -2707,6 +2727,7 @@ mod tempfile_followup_tests {
                 let expected = match case {
                     "urls" => "external config URLs",
                     "empty-config" => "empty Strata config",
+                    "short-config" => "undersized Strata config",
                     "short-layer" => "invalid cache NAR layer size",
                     "bad-nar-size" => "signing conflict",
                     _ => "current NAR layer differs",
@@ -2930,9 +2951,19 @@ mod publication_tests {
             size = layer.size,
             digest = layer.digest
         );
-        check_transport_fields(&text, &hash, &layer).unwrap();
+        let check = |record: &str| check_transport_fields(record, &hash, &layer, false);
+        check(&text).unwrap();
         let native = format!("sha256:{}", nix_base32(&sha256(&layer.digest).unwrap()));
-        check_transport_fields(&text.replace(&layer.digest, &native), &hash, &layer).unwrap();
+        let aliases = text.replace(&layer.digest, &native);
+        check(&aliases).unwrap();
+        let sri = FileIdentity {
+            hash: sha256(&layer.digest).unwrap(),
+            size: layer.size as u64,
+        }
+        .sri();
+        check(&aliases.replacen(&native, &sri, 1)).unwrap();
+        let wrong = aliases.replacen(&native, &digest(b"other"), 1);
+        assert!(check(&wrong).is_err());
         signing_fields(&text).unwrap();
         for invalid in [
             text.replace("\n", "\r\n"),
@@ -2940,13 +2971,13 @@ mod publication_tests {
             format!("{text}Extra2: \0\n"),
         ] {
             assert!(fields(&invalid).is_err());
-            assert!(check_transport_fields(&invalid, &hash, &layer).is_err());
+            assert!(check(&invalid).is_err());
             assert!(signing_fields(&invalid).is_err());
             assert!(narinfo_syntax::receipt_fields(&invalid).is_err());
             assert!(narinfo_syntax::import_fields(&invalid).is_err());
         }
         for line in text.lines().filter(|line| !line.starts_with("Sig: ")) {
-            assert!(check_transport_fields(&format!("{text}{line}\n"), &hash, &layer).is_err());
+            assert!(check(&format!("{text}{line}\n")).is_err());
         }
     }
 

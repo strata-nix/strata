@@ -1294,6 +1294,56 @@ fn standalone_and_pooled_narinfo_reads_preserve_the_original_bytes() {
 }
 
 #[test]
+fn standalone_narinfo_requires_a_store_name_and_nar_hash() {
+    let rt = runtime().unwrap();
+    let hash = "0".repeat(32);
+    let key = format!("{hash}.narinfo");
+    let settings = TransportSettings::default();
+    let raw = nar::regular_file();
+    let encoded = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+    let layer = artifact::config_descriptor(Compression::Zstd.media_type(), &encoded).unwrap();
+    let text = format!(
+        "StorePath: /nix/store/{hash}-fixture\nNarSize: {}\nNarHash: {}\nURL: {}\nCompression: zstd\n",
+        raw.len(),
+        digest(&raw),
+        nar_key(&layer)
+    );
+    for (record, reason) in [
+        (text.replace("fixture", ""), "store path name"),
+        (text.replace("fixture", ".-item"), "store path name"),
+        (text.replace("fixture", "two words"), "store path name"),
+        (text.replace(&hash, &"1".repeat(32)), "store path mismatch"),
+        (text.replace(&digest(&raw), ""), "NarHash"),
+        (text.replace("NarHash:", "Other:"), "NarHash"),
+        // Matching the raw spelling cannot establish compressed identity.
+        (format!("{text}FileHash: {}\n", digest(&raw)), "FileHash"),
+    ] {
+        let (manifest, _) =
+            artifact::encode_manifest(CACHE, NARINFO, layer.clone(), record.as_bytes()).unwrap();
+        let (repo, server) = registry_responses(vec![("GET", 200, manifest); 3]);
+        let file = spool(&mut record.as_bytes()).unwrap();
+        for result in [
+            rt.block_on(cache_get(&repo, &settings, &key)).map(drop),
+            rt.block_on(cache_get_bytes(&repo, &settings, &key))
+                .map(drop),
+            rt.block_on(cache_has(&repo, &settings, &key)).map(drop),
+            rt.block_on(cache_put(&repo, &settings, &key, file, 0)),
+            rt.block_on(cache_put_bytes(
+                CacheDestination::parse(&repo).unwrap(),
+                &settings,
+                WriteKey::parse(&key).unwrap(),
+                record.into_bytes(),
+                None,
+            )),
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn package_reads_and_probes_bind_plain_identity_and_decoded_size() {
     let raw = nar::regular_file();
     let id = oci_transport::reader_identity(&mut raw.as_slice()).unwrap();
@@ -1418,6 +1468,7 @@ fn plain_receipt_checks_both_native_identities_before_availability() {
 fn check_plain_receipts(external: bool) {
     let raw = nar::regular_file();
     let len = raw.len();
+    let identity = reader_identity(&mut raw.as_slice()).unwrap();
     for (hash_matches, size, file_matches, ending, status) in [
         (false, len, None, "\n", None),
         (true, len + 8, None, "\n", None),
@@ -1434,14 +1485,19 @@ fn check_plain_receipts(external: bool) {
     ] {
         let hash = "00000000000000000000000000000000";
         let path = format!("/nix/store/{hash}-fixture");
-        let layer = artifact::config_descriptor(NAR, &raw).unwrap();
-        let native = if hash_matches {
+        let layer = identity.descriptor(NAR).unwrap();
+        let alias = if external {
+            identity.sri()
+        } else {
             layer.digest.clone()
+        };
+        let native = if hash_matches {
+            alias.clone()
         } else {
             digest(b"another")
         };
         let file = match file_matches {
-            Some(true) => format!("FileHash: {}\n", layer.digest),
+            Some(true) => format!("FileHash: {alias}\n"),
             Some(false) => format!("FileHash: {}\n", digest(b"another")),
             None => String::new(),
         };

@@ -438,10 +438,19 @@ mod tests {
 
     #[test]
     fn empty_source_config_is_rejected_only_when_consumed() {
+        check_short_source_config(b"", "empty Strata config");
+    }
+
+    #[test]
+    fn undersized_source_config_is_rejected_only_when_consumed() {
+        check_short_source_config(b"1", "undersized Strata config");
+    }
+
+    fn check_short_source_config(config: &[u8], expected: &str) {
         let rt = runtime().unwrap();
         for kind in [SOURCE_CONFIG, SOURCE_CONFIG_V2] {
             let layer = artifact::config_descriptor(NAR, &nar::regular_file()).unwrap();
-            let (inline, _) = artifact::encode_manifest(SOURCE, kind, layer, b"").unwrap();
+            let (inline, _) = artifact::encode_manifest(SOURCE, kind, layer, config).unwrap();
             let external: OciImageManifest = serde_json::from_slice(&inline).unwrap();
             let bytes = serde_json::to_vec(&external).unwrap();
             let (repo, server) = crate::tests::registry_responses(vec![("GET", 200, bytes)]);
@@ -452,7 +461,7 @@ mod tests {
             let error = rt
                 .block_on(resolved.fetch(SourceRead::Standalone(None)))
                 .unwrap_err();
-            assert_eq!(error.to_string(), "empty Strata config");
+            assert_eq!(error.to_string(), expected);
         }
     }
 

@@ -355,9 +355,18 @@ mod tests {
 
     #[test]
     fn empty_external_config_is_an_incomplete_artifact_on_read_and_probe() {
+        check_short_external_config(b"", "empty Strata config");
+    }
+
+    #[test]
+    fn undersized_external_config_stops_before_blob_lookup() {
+        check_short_external_config(b"{}", "undersized Strata config");
+    }
+
+    fn check_short_external_config(config: &[u8], expected: &str) {
         let key = "00000000000000000000000000000000.ls";
         let layer = artifact::config_descriptor(METADATA, b"{}").unwrap();
-        let (inline, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, b"").unwrap();
+        let (inline, _) = artifact::encode_manifest(ARTIFACT, CONFIG, layer, config).unwrap();
         let manifest: oci_transport::OciImageManifest = serde_json::from_slice(&inline).unwrap();
         let external = serde_json::to_vec(&manifest).unwrap();
         let settings = TransportSettings::default();
@@ -372,7 +381,7 @@ mod tests {
             let exists = crate::cache_has(&repo, &settings, key).await.unwrap_err();
             for error in [read, exists] {
                 assert!(error.is::<ExistingCacheArtifact>());
-                assert_eq!(error.root_cause().to_string(), "empty Strata config");
+                assert_eq!(error.root_cause().to_string(), expected);
             }
         });
         server.join().unwrap();

@@ -418,9 +418,14 @@ impl Registry {
         manifest: &ManifestDescriptors,
         data: Option<String>,
     ) -> Result<Vec<u8>> {
-        // Native source resolution may finish without consuming the config.
+        // Check only on consumption. The legacy source config is the shortest
+        // typed record. V2 and side files require more fields, as does narinfo.
         let d = &manifest.config;
-        ensure!(d.size != 0, "empty Strata config");
+        ensure!(
+            d.size >= br#"{"version":1}"#.len() as i64,
+            "{} Strata config",
+            if d.size == 0 { "empty" } else { "undersized" }
+        );
         if let Some(data) = data {
             ensure_metadata_size(d)?;
             artifact::verify_embedded_config(d, &data)
