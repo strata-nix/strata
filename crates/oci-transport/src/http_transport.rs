@@ -262,7 +262,7 @@ impl PoolPolicy {
 
     /// Only for callers that also key on the complete explicit CA bundle.
     /// The caller must freshly resolve and compare those bytes on every read.
-    pub fn with_separate_roots(config: &ClientConfig, scope: &str) -> Option<Self> {
+    pub fn with_separate_roots(config: &ClientConfig, scope: impl Into<String>) -> Option<Self> {
         // Do not retain an implicitly loaded system trust snapshot or an
         // ambient proxy policy across operations. Fresh standard construction
         // remains the fallback for these policies and on other platforms.
@@ -292,9 +292,9 @@ impl PoolPolicy {
         Some(Self::from_config(config, scope))
     }
 
-    fn from_config(config: &ClientConfig, scope: &str) -> Self {
+    fn from_config(config: &ClientConfig, scope: impl Into<String>) -> Self {
         Self {
-            scope: scope.to_owned(),
+            scope: scope.into(),
             https: matches!(config.protocol, ClientProtocol::Https),
             user_agent: config.user_agent,
             connect_timeout: config.connect_timeout,
@@ -375,7 +375,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let original = PoolPolicy::from_config(&config, "registry.example/cache");
+        let scope = String::from("registry.example/cache");
+        let buffer = scope.as_ptr();
+        let original = PoolPolicy::from_config(&config, scope);
+        assert_eq!(original.scope.as_ptr(), buffer);
         assert!(original == PoolPolicy::from_config(&config, "registry.example/cache"));
         assert!(original != PoolPolicy::from_config(&config, "registry.example/other"));
         let original_timeout = config.connect_timeout;

@@ -537,9 +537,13 @@ impl<A> Registry<A> {
         recovery::read(|| blob.pull_file(&self.transport, &self.reference)).await
     }
     async fn available(&self, descriptor: &OciDescriptor) -> Result<bool> {
+        self.blob_available(&descriptor.digest, descriptor.size.try_into().ok())
+            .await
+    }
+    async fn blob_available(&self, digest: &str, size: Option<u64>) -> Result<bool> {
         recovery::read(|| {
             self.transport
-                .descriptor_exists(&self.reference, descriptor)
+                .blob_exists_with_size(&self.reference, digest, size)
         })
         .await
         .or_else(missing_as_false)

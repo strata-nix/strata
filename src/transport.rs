@@ -114,7 +114,7 @@ impl ReadPool {
             return load().await;
         }
         let scope = format!("{}/{}", reference.registry(), reference.repository());
-        let Some(key) = PoolPolicy::with_separate_roots(&base_config(plaintext, settings), &scope)
+        let Some(key) = PoolPolicy::with_separate_roots(&base_config(plaintext, settings), scope)
         else {
             return load().await;
         };
@@ -203,7 +203,7 @@ impl ReadPool {
         // Compare the complete input to the PEM splitter. A match is valid
         // only against a previously parsed, successfully constructed client.
         let scope = format!("{}/{}", reference.registry(), reference.repository());
-        let Some(transport) = PoolPolicy::with_separate_roots(&config, &scope) else {
+        let Some(transport) = PoolPolicy::with_separate_roots(&config, scope) else {
             if !plaintext {
                 config.tls_certs_only = bundle_certificates(&bundle)?;
             }

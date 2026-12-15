@@ -709,16 +709,21 @@ pub(super) async fn cache_put_file(
         check_key(&proof.encoded)?;
         proof
     };
-    let descriptor = proof.descriptor()?;
+    // The narinfo writer builds the layer. Enforce its size range before any upload.
+    let digest = proof.encoded.digest();
+    let size = i64::try_from(proof.encoded.size)?;
     interrupt::check()?;
-    if let Some(uploads) = uploads {
-        let auth = r.proof_auth()?;
-        r.transport
-            .push_blob_file(&r.reference, file, &descriptor)
-            .await?;
+    let pending = match uploads {
+        Some(uploads) => Some((uploads, r.proof_auth()?)),
+        None if r.blob_available(&digest, Some(proof.encoded.size)).await? => return Ok(()),
+        None => None,
+    };
+    file.rewind()?;
+    r.transport
+        .push_positioned_blob_by_digest(&r.reference, file, &digest, size)
+        .await?;
+    if let Some((uploads, auth)) = pending {
         uploads.remember(scope, auth, &proof)?;
-    } else {
-        r.upload_blob(file, &descriptor).await?;
     }
     Ok(())
 }
@@ -1028,10 +1033,10 @@ async fn publication_proof(
         ensure_metadata_length((fixed + nar_key_len(proof.encoded.size)) as u64)?;
     }
     descriptor.size = size;
-    let descriptor = descriptor.into_descriptor();
     if !fetched {
         ensure!(
-            r.available(&descriptor).await?,
+            r.blob_available(descriptor.digest.as_str(), Some(proof.encoded.size))
+                .await?,
             "native NAR blob must be uploaded before narinfo"
         );
     } else if let Some(uploads) = uploads {
@@ -1040,7 +1045,7 @@ async fn publication_proof(
             .scoped(repository, r.proof_auth()?)?
             .retain_proof(proof);
     }
-    Ok(descriptor)
+    Ok(descriptor.into_descriptor())
 }
 
 fn proof_identity(decoded: &mut dyn Read, declared_size: Option<u64>) -> Result<FileIdentity> {
@@ -1179,7 +1184,9 @@ impl<'a> CacheRead<'a> {
         match self.key {
             ReadKey::Nar(descriptor) => {
                 let r = self.repository.into_owned().open(settings, pool).await?;
-                return r.available(&descriptor.into_descriptor()).await;
+                return r
+                    .blob_available(descriptor.digest.as_str(), descriptor.size.try_into().ok())
+                    .await;
             }
             ReadKey::SideFile(key, kind) => {
                 cache_objects::exists_verified(&self.repository, settings, key, kind, pool)

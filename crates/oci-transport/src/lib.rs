@@ -372,15 +372,22 @@ impl Transport {
         file: File,
         descriptor: &OciDescriptor,
     ) -> Result<()> {
+        self.push_positioned_blob_by_digest(reference, file, &descriptor.digest, descriptor.size)
+            .await
+    }
+
+    /// Upload an already positioned blob without constructing a manifest layer.
+    pub async fn push_positioned_blob_by_digest(
+        &self,
+        reference: &Reference,
+        file: File,
+        digest: &str,
+        size: i64,
+    ) -> Result<()> {
         let stream = ReaderStream::new(tokio::fs::File::from_std(file))
             .map_err(oci_client::errors::OciDistributionError::IoError);
         self.client
-            .push_blob_stream(
-                reference,
-                stream,
-                &descriptor.digest,
-                Some(descriptor.size.try_into()?),
-            )
+            .push_blob_stream(reference, stream, digest, Some(size.try_into()?))
             .await?;
         Ok(())
     }
@@ -390,9 +397,19 @@ impl Transport {
         reference: &Reference,
         d: &OciDescriptor,
     ) -> Result<bool> {
+        self.blob_exists_with_size(reference, &d.digest, d.size.try_into().ok())
+            .await
+    }
+
+    pub async fn blob_exists_with_size(
+        &self,
+        reference: &Reference,
+        digest: &str,
+        size: Option<u64>,
+    ) -> Result<bool> {
         Ok(self
             .client
-            .blob_exists_with_size(reference, &d.digest, d.size.try_into().ok())
+            .blob_exists_with_size(reference, digest, size)
             .await?)
     }
 

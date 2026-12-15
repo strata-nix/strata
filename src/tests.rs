@@ -499,6 +499,29 @@ fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
 }
 
 #[test]
+fn nar_probes_check_only_known_encoded_sizes() {
+    use oci_client::errors::OciDistributionError;
+
+    let rt = runtime().unwrap();
+    let pool = ReadPool::default();
+    let settings = TransportSettings::default();
+    let hash = Sha256::digest(b"blob");
+    let probe = |key: String| {
+        let (repo, server) = registry_responses(vec![("HEAD", 200, b"blob".to_vec())]);
+        let result = rt.block_on(cache_has_read(&repo, &settings, &key, Some(&pool)));
+        server.join().unwrap();
+        result
+    };
+    assert!(probe(format!("nar/{}.nar.zst", nix_base32(&hash))).unwrap());
+    assert!(probe(format!("nar/{hash:x}-4.nar")).unwrap());
+    let error = probe(format!("nar/{hash:x}-0.nar")).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<OciDistributionError>(),
+        Some(OciDistributionError::SpecViolationError(_))
+    ));
+}
+
+#[test]
 fn cache_put_uploads_a_missing_nar_once_without_discovery() {
     use std::io::{BufRead, BufReader};
 
