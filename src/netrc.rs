@@ -471,15 +471,15 @@ impl Editor {
                 &self.parent,
                 &self.name,
             )
-            .context("unable to atomically replace selected netrc")?;
-            self.parent
-                .sync_all()
-                .context("unable to synchronize netrc parent directory")?;
-            Ok(())
+            .context("unable to atomically replace selected netrc")
         })();
-        // Creation, replacement and cleanup all use the same directory handle.
-        let _ = unlinkat(&self.parent, temporary_name.as_str(), AtFlags::empty());
-        result
+        if let Err(error) = result {
+            let _ = unlinkat(&self.parent, temporary_name.as_str(), AtFlags::empty());
+            return Err(error);
+        }
+        self.parent
+            .sync_all()
+            .context("unable to synchronize netrc parent directory")
     }
 }
 
@@ -531,13 +531,21 @@ impl RegistryHost {
 }
 
 impl NetrcEdit<'_> {
-    pub fn login(&self, username: &str, password: &str) -> Result<()> {
+    /// Check that a login name can be stored and used for HTTP Basic authentication.
+    pub fn validate_username(username: &str) -> Result<()> {
+        ensure!(!username.is_empty(), "username is required");
         ensure!(
-            !username.is_empty()
-                && !password.is_empty()
-                && !username.contains('\0')
-                && !password.contains('\0'),
-            "registry username and password must be nonempty and contain no NUL bytes"
+            !username.contains([':', '\0']),
+            "registry username must not contain a colon or NUL byte"
+        );
+        Ok(())
+    }
+
+    pub fn login(&self, username: &str, password: &str) -> Result<()> {
+        Self::validate_username(username)?;
+        ensure!(
+            !password.is_empty() && !password.contains('\0'),
+            "registry password must be nonempty and contain no NUL bytes"
         );
         let editor = Editor::open(self)?;
         let document = Document::parse(&editor.text)?;
@@ -649,6 +657,25 @@ mod tests {
     }
     fn nonroot() -> bool {
         rustix::process::geteuid().as_raw() != 0
+    }
+
+    #[test]
+    fn login_reserves_colons_for_the_password() {
+        if !nonroot() {
+            return;
+        }
+        let (_dir, file) = fixture();
+        let host = RegistryHost::parse("registry.example").unwrap();
+        let edit = host.edit(&file, || Ok(&file)).unwrap();
+        for name in ["", "user:name", "user\0name"] {
+            assert!(edit.login(name, "password").is_err());
+        }
+        assert!(!file.exists());
+        edit.login("user name", "a:b:c").unwrap();
+        assert_eq!(
+            registry_auth("registry.example", file.to_str().unwrap()).unwrap(),
+            RegistryAuth::Basic("user name".into(), "a:b:c".into())
+        );
     }
 
     #[test]
@@ -813,7 +840,7 @@ mod tests {
         if !nonroot() {
             return;
         }
-        let (_dir, file) = fixture();
+        let (dir, file) = fixture();
         std::fs::create_dir(&file).unwrap();
         assert!(login("registry.example", &file, &file, "user", "password").is_err());
         std::fs::remove_dir(&file).unwrap();
@@ -825,6 +852,7 @@ mod tests {
         std::fs::write(&file, external).unwrap();
         assert!(editor.write("replacement").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), external);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

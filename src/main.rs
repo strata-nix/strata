@@ -267,7 +267,12 @@ fn dump_nar(command: &mut Command, compression: Compression) -> Result<PreparedS
 fn tree_dump_command(path: &Path) -> Command {
     // Legacy nix-store classifies positional arguments again after option parsing.
     let mut command = Command::new("nix-store");
-    command.arg("--dump").arg(Path::new(".").join(path));
+    command.arg("--dump");
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        command.arg(Path::new(".").join(path));
+    } else {
+        command.arg(path);
+    }
     command
 }
 fn dump_store_path(path: &Path, compression: Compression) -> Result<PreparedSource> {
@@ -626,10 +631,13 @@ fn login_username(value: Option<String>) -> Result<String> {
     }
     eprint!("Username: ");
     std::io::stderr().flush()?;
+    read_username(std::io::stdin().lock())
+}
+fn read_username(mut input: impl std::io::BufRead) -> Result<String> {
     let mut value = String::new();
-    std::io::stdin().read_line(&mut value)?;
-    let value = value.trim_end_matches(['\r', '\n']).to_owned();
-    ensure!(!value.is_empty(), "username is required");
+    input.read_line(&mut value)?;
+    value.truncate(value.trim_end_matches(['\r', '\n']).len());
+    strata::NetrcEdit::validate_username(&value)?;
     Ok(value)
 }
 fn login_password(from_stdin: bool) -> Result<String> {
@@ -661,10 +669,9 @@ fn validate_login_input(command: &Commands, is_terminal: impl FnOnce() -> bool) 
             },
     } = command
     {
-        ensure!(
-            username.as_ref().is_none_or(|u| !u.is_empty()),
-            "username is required"
-        );
+        if let Some(username) = username {
+            strata::NetrcEdit::validate_username(username)?;
+        }
         if (username.is_none() || !password_stdin) && !is_terminal() {
             ensure!(
                 username.is_some(),
@@ -860,10 +867,25 @@ mod tests {
     use super::*;
     #[test]
     fn native_source_operands_preserve_the_selection() {
-        for (path, operand) in [("my tree", "./my tree"), ("/tmp/my tree", "/tmp/my tree")] {
+        use std::os::unix::ffi::OsStrExt;
+
+        for (path, operand) in [
+            ("my tree", "my tree"),
+            ("/tmp/my tree", "/tmp/my tree"),
+            ("./-tree", "./-tree"),
+            ("-tree", "./-tree"),
+            ("--", "./--"),
+            ("-", "./-"),
+        ] {
             let command = tree_dump_command(Path::new(path));
             assert_eq!(command.get_args().collect::<Vec<_>>(), ["--dump", operand]);
         }
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"-\xff"));
+        let command = tree_dump_command(path);
+        assert_eq!(command.get_args().last().unwrap().as_bytes(), b"./-\xff");
+        let error = tree_dump_command(Path::new("a\0b")).output().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
         for operation in ["metadata", "prefetch"] {
             let flake = "path:./project?dir=app";
             let command = flake_command(operation, flake);
@@ -1065,6 +1087,16 @@ mod tests {
     }
 
     #[test]
+    fn prompted_username_preserves_spaces_and_stops_at_one_line() {
+        let mut input = " α name \r\nnext\n".as_bytes();
+        assert_eq!(read_username(&mut input).unwrap(), " α name ");
+        assert_eq!(input, b"next\n");
+        for line in ["\n", "user:name\n", "user\0name\n"] {
+            assert!(read_username(line.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn noninteractive_login_requires_explicit_input() {
         let login = [
             "strata",
@@ -1085,6 +1117,10 @@ mod tests {
         let cli = Cli::try_parse_from(login.into_iter().chain(credentials)).unwrap();
         let no_probe = || panic!("unexpected stdin terminal query");
         validate_login_input(&cli.command, no_probe).unwrap();
+        for name in ["", "user:name", "user\0name"] {
+            let cli = Cli::try_parse_from(login.into_iter().chain(["--username", name])).unwrap();
+            assert!(validate_login_input(&cli.command, no_probe).is_err());
+        }
         let cli = Cli::try_parse_from(["strata", "registry", "status", "example.com"]).unwrap();
         validate_login_input(&cli.command, no_probe).unwrap();
     }
