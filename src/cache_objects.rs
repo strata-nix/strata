@@ -114,7 +114,7 @@ pub(crate) async fn put(
         None if kind.is_metadata() => metadata_identity(&mut file)?.descriptor(METADATA)?,
         None => crate::interrupt::identity(&mut file)?.descriptor(LOG)?,
     };
-    let r = repository.tagged(tag(key)).open(settings, pool).await?;
+    let r = repository.0.tagged(tag(key)).open(settings, pool).await?;
     crate::interrupt::check()?;
     if !r.available(&descriptor).await? {
         file.rewind()?;
@@ -142,7 +142,7 @@ pub(crate) async fn put_bytes(
 ) -> Result<()> {
     // Both native adapters admit these bytes through UploadSize::read_metadata.
     let descriptor = artifact::config_descriptor(METADATA, &bytes)?;
-    let r = repository.tagged(tag(key)).open(settings, pool).await?;
+    let r = repository.0.tagged(tag(key)).open(settings, pool).await?;
     if !r.available(&descriptor).await? {
         r.transport
             .push_blob(&r.reference, bytes, &descriptor.digest)
@@ -159,7 +159,7 @@ pub(crate) async fn put_bytes(
 }
 
 async fn object_manifest(
-    repository: crate::CacheDestination<'_>,
+    repository: crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     media_type: &str,
@@ -194,7 +194,7 @@ async fn check_config(
 }
 
 pub(crate) async fn get_bytes(
-    repository: crate::CacheDestination<'_>,
+    repository: crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -210,7 +210,7 @@ pub(crate) async fn get_bytes(
 }
 
 pub(crate) async fn exists_verified(
-    repository: crate::CacheDestination<'_>,
+    repository: crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     kind: Kind,
@@ -232,7 +232,7 @@ pub(crate) async fn exists_verified(
 }
 
 pub(crate) async fn get_build_log(
-    repository: crate::CacheDestination<'_>,
+    repository: crate::RegistryEndpoint,
     settings: &TransportSettings,
     key: &str,
     pool: Option<&ReadPool>,
@@ -357,7 +357,7 @@ mod tests {
         let settings = TransportSettings::default();
         crate::runtime().unwrap().block_on(async {
             let read = get_bytes(
-                crate::CacheDestination::parse(&repo).unwrap(),
+                crate::CacheDestination::parse(&repo).unwrap().0,
                 &settings,
                 key,
                 kind,
@@ -455,7 +455,7 @@ mod tests {
                             .unwrap()
                             .reference;
                     assert_eq!(
-                        target().repository().unwrap().tagged(tag).reference,
+                        target().repository().unwrap().0.tagged(tag).reference,
                         expected
                     );
                 }

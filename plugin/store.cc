@@ -316,9 +316,9 @@ struct OCIStore final : virtual BinaryCacheStore {
     {
         if (path == "nix-cache-info")
             return true;
+        checkEnabled();
         NativeTransportSettings transport;
         NativeInterrupt probe;
-        checkEnabled();
         auto result = strata::cache_has(*readSession, probe,
             bridgeBytes(config->repositoryURL),
             transport.value, bridgeBytes(path));
@@ -440,6 +440,7 @@ struct OCIStore final : virtual BinaryCacheStore {
         auto & sink = destination;
 #endif
 
+        checkEnabled();
         // Both copyNAR and restorePath parse exactly one NAR. Hold at most
         // the final eight bytes of the parser's last nonempty read.
         // Neither EOF on the destination nor a fresh NarSize lookup is a fence.
@@ -484,7 +485,6 @@ struct OCIStore final : virtual BinaryCacheStore {
             if (result.code != 0)
                 throw Error("Strata OCI transfer failed: %s", result.message.empty() ? "unknown transport error" : result.message.c_str());
         };
-        checkEnabled();
         auto stream = strata::nar_open(*readSession,
             bridgeBytes(config->repositoryURL),
             transport.value, recovery, bridgeBytes(info->url), info->fileSize, status);
@@ -512,10 +512,10 @@ struct OCIStore final : virtual BinaryCacheStore {
             sink("StoreDir: " + storeDir + "\nWantMassQuery: 0\nPriority: 40\n");
             return;
         }
+        checkEnabled();
         Transfer transfer{sink};
         NativeTransportSettings transport;
         NativeInterrupt probe;
-        checkEnabled();
         auto result = strata::cache_get(*readSession, probe,
             bridgeBytes(config->repositoryURL),
             transport.value, bridgeBytes(path), transfer);

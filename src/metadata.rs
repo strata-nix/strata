@@ -53,7 +53,7 @@ pub(super) enum Key {
 }
 
 struct Request {
-    repository: CacheDestination<'static>,
+    repository: RegistryEndpoint,
     settings: TransportSettings,
     key: Key,
     interrupt: tokio::sync::watch::Receiver<()>,
@@ -74,7 +74,7 @@ impl Request {
 }
 
 async fn callback_text(
-    repository: CacheDestination<'_>,
+    repository: RegistryEndpoint,
     settings: &TransportSettings,
     key: &Key,
     pool: &ReadPool,
@@ -128,20 +128,26 @@ impl CacheReadSession {
     // Cached narinfo can make a body the first asynchronous read. Keep the
     // runtime moving even while all native consumers are inside their sinks.
     pub(super) fn ensure_read_driver(&self) -> Result<()> {
-        self.metadata_sender().map(drop)
+        self.with_read_driver(|_| ())
     }
 
     fn metadata_sender(&self) -> Result<(mpsc::Sender<Job>, bool)> {
+        self.with_read_driver(|driver| {
+            let reentrant = driver
+                .thread
+                .as_ref()
+                .is_some_and(|t| t.thread().id() == thread::current().id());
+            (driver.sender.as_ref().unwrap().clone(), reentrant)
+        })
+    }
+
+    fn with_read_driver<T>(&self, f: impl FnOnce(&Runner) -> T) -> Result<T> {
         let mut slot = self
             .metadata
             .lock()
             .map_err(|_| anyhow::anyhow!("metadata driver unavailable"))?;
         if let Some(driver) = slot.as_ref() {
-            let reentrant = driver
-                .thread
-                .as_ref()
-                .is_some_and(|t| t.thread().id() == thread::current().id());
-            return Ok((driver.sender.as_ref().unwrap().clone(), reentrant));
+            return Ok(f(driver));
         }
         let runtime = self.runtime()?;
         let pool = self.pool.clone();
@@ -149,11 +155,11 @@ impl CacheReadSession {
         let thread = thread::Builder::new()
             .name("strata-read".into())
             .spawn(move || run(runtime, pool, receiver))?;
-        *slot = Some(Runner {
-            sender: Some(sender.clone()),
+        let driver = slot.insert(Runner {
+            sender: Some(sender),
             thread: Some(thread),
         });
-        Ok((sender, false))
+        Ok(f(driver))
     }
 }
 
@@ -221,7 +227,7 @@ pub(super) fn submit(
             let key = bridge::text(key)?;
             let key = validate_key(key)?;
             let request = Request {
-                repository: CacheDestination::native_read(bridge::text(repository)?)?,
+                repository: RegistryEndpoint::native_read(bridge::text(repository)?)?,
                 settings: settings.owned(session)?,
                 key,
                 interrupt: session.interrupt.subscribe(),
@@ -329,7 +335,7 @@ mod tests {
         for _ in 0..2 {
             let result = runtime
                 .block_on(recovery.run(callback_text(
-                    CacheDestination::native_read(&repo).unwrap(),
+                    RegistryEndpoint::native_read(&repo).unwrap(),
                     &TransportSettings {
                         stalled_download_timeout: 1,
                         ..Default::default()
@@ -535,7 +541,7 @@ mod tests {
                 bridge::interrupt(&session);
             }
             let request = Request {
-                repository: CacheDestination::native_read("oci://example.invalid/cache").unwrap(),
+                repository: RegistryEndpoint::native_read("oci://example.invalid/cache").unwrap(),
                 settings: TransportSettings {
                     netrc_file: ".".into(),
                     ..Default::default()

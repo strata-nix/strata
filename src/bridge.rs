@@ -1,7 +1,7 @@
 //! Synchronous CXX entry points. The existing session drives asynchronous work.
 use crate::cache::Publication;
 use crate::{
-    CacheDestination, CacheRead, CacheReadSession, NarStream, TransportSettings, is_missing,
+    CacheRead, CacheReadSession, NarStream, RegistryEndpoint, TransportSettings, is_missing,
     metadata, native, recovery, stream_descriptor,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -494,7 +494,7 @@ pub(super) fn nar_open(
     let mut out = Box::new(NarSlot::Empty);
     *status = call(|| {
         let d = stream_descriptor(text(key)?, file_size)?;
-        let repository = match CacheDestination::native_read(text(repository)?) {
+        let repository = match RegistryEndpoint::native_read(text(repository)?) {
             Ok(repository) => repository,
             Err(error) => {
                 // Invalid settings are synchronous open errors even on this path.
@@ -515,7 +515,7 @@ pub(super) fn nar_open(
                 biased;
                 Ok(()) = interrupt.changed() => bail!("NAR transfer interrupted"),
                 result = crate::interrupt::scoped(signal, failures.run(async {
-                    let r = repository.0.open(&settings, Some(&pool)).await?;
+                    let r = repository.open(&settings, Some(&pool)).await?;
                     // Nix may start a read on its 512 KiB copy coroutine.
                     // Keep the transfer state off that stack across polls.
                     Box::pin(r.transport.stage_blob(

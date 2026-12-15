@@ -265,6 +265,7 @@ fn native_nar_stream_recovers_but_requires_the_final_digest() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
+    let session = CacheReadSession::default();
     for (suffix, expected_status) in [("ob", 0), ("xx", -1)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let repository = CString::new(format!(
@@ -294,7 +295,6 @@ fn native_nar_stream_recovers_but_requires_the_final_digest() {
                 }
             }
         });
-        let session = CacheReadSession::default();
         let settings = bridge::ffi::Settings {
             netrc_file: b"/dev/null",
             ca_file: b"",
@@ -320,6 +320,7 @@ fn native_nar_stream_recovers_but_requires_the_final_digest() {
             &mut status,
         );
         assert_eq!(status.code, 0);
+        drop(repository);
         let mut bytes = Vec::new();
         let mut buffer = [0; 4];
         let end = loop {

@@ -41,7 +41,6 @@ use oci_client::{
     secrets::RegistryAuth,
 };
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::File,
@@ -204,34 +203,36 @@ fn registry_ports_must_fit_the_transport() {
 }
 
 /// A checked cache repository with credentials resolved only when connecting.
-pub struct CacheDestination<'a>(RegistryTarget<'a>);
+pub struct CacheDestination<'a>(RegistryEndpoint, &'a str);
 
 impl<'a> CacheDestination<'a> {
     pub fn parse(value: &'a str) -> Result<Self> {
         RegistryTarget::parse(value, false)?.repository()
     }
 
-    fn tagged(self, tag: String) -> RegistryTarget<'a> {
-        let mut target = self.0;
-        target.reference = Reference::with_tag(
-            target.reference.registry().into(),
-            target.reference.repository().into(),
+    pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
+        Registry::connect(self.0.plaintext, self.0.reference, settings)
+    }
+}
+
+// Only publication proofs need the original spelling of the repository.
+struct RegistryEndpoint {
+    plaintext: bool,
+    reference: Reference,
+}
+
+impl RegistryEndpoint {
+    fn native_read(value: &str) -> Result<Self> {
+        Ok(RegistryTarget::parse(value, true)?.repository()?.0)
+    }
+
+    fn tagged(mut self, tag: String) -> Self {
+        self.reference = Reference::with_tag(
+            self.reference.registry().into(),
+            self.reference.repository().into(),
             tag,
         );
-        target
-    }
-
-    pub fn connect(self, settings: &TransportSettings) -> Result<Registry> {
-        self.0.connect(settings)
-    }
-
-    // A queued native read outlives the borrowed C++ repository string.
-    fn native_read(value: &str) -> Result<CacheDestination<'static>> {
-        let target = RegistryTarget::parse(value, true)?.repository()?.0;
-        Ok(CacheDestination(RegistryTarget {
-            value: Cow::Owned(value.to_owned()),
-            ..target
-        }))
+        self
     }
 }
 
@@ -243,7 +244,7 @@ pub fn validate_cache_destination(value: &str) -> Result<()> {
 
 /// A parsed registry target. Credentials are resolved only on connection.
 pub struct RegistryTarget<'a> {
-    value: Cow<'a, str>,
+    value: &'a str,
     plaintext: bool,
     reference: Reference,
 }
@@ -256,7 +257,7 @@ impl<'a> RegistryTarget<'a> {
         let plaintext = protocol_is_plaintext(protocol)?;
         let (_, reference) = parse_explicit_reference(rest, native_read)?;
         Ok(Self {
-            value: Cow::Borrowed(value),
+            value,
             plaintext,
             reference,
         })
@@ -282,14 +283,27 @@ impl<'a> RegistryTarget<'a> {
             !path.contains([':', '@']),
             "cache access requires a repository without a tag or digest"
         );
-        Ok(CacheDestination(self))
+        let scope = self.value;
+        Ok(CacheDestination(self.into_endpoint(), scope))
     }
 
+    fn into_endpoint(self) -> RegistryEndpoint {
+        RegistryEndpoint {
+            plaintext: self.plaintext,
+            reference: self.reference,
+        }
+    }
+
+    async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
+        self.into_endpoint().open(settings, pool).await
+    }
+}
+
+impl RegistryEndpoint {
     async fn open(self, settings: &TransportSettings, pool: Option<&ReadPool>) -> Result<Registry> {
         let Self {
             plaintext,
             reference,
-            ..
         } = self;
         let Some(pool) = pool else {
             let settings = settings.clone();

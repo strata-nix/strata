@@ -104,10 +104,12 @@ impl ReadPool {
         settings: &TransportSettings,
         reference: &Reference,
     ) -> Result<(Transport, RegistryAuth)> {
-        let pool = self.clone();
-        let args = (settings.clone(), reference.clone());
-        let load =
-            move || crate::interrupt::blocking(move || pool.reader(plaintext, &args.0, &args.1));
+        let load = || {
+            let pool = self.clone();
+            let settings = settings.clone();
+            let reference = reference.clone();
+            crate::interrupt::blocking(move || pool.reader(plaintext, &settings, &reference))
+        };
         if !plaintext && settings.ca_file.is_empty() {
             return load().await;
         }
@@ -429,7 +431,9 @@ mod policy_tests {
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(first.as_mut().poll(&mut cx).is_pending());
                 let flight = pool.resolving.lock().unwrap().upgrade().unwrap();
+                let readers = Arc::strong_count(&pool.state);
                 assert!(second.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(Arc::strong_count(&pool.state), readers);
                 assert!(Arc::ptr_eq(
                     &flight,
                     &pool.resolving.lock().unwrap().upgrade().unwrap()

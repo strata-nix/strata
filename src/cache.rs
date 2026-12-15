@@ -654,8 +654,7 @@ pub(super) async fn cache_put_file(
     if let Some(id) = &encoded {
         check_key(id)?;
     }
-    let mut repository = repository.0;
-    let scope = std::mem::take(&mut repository.value);
+    let CacheDestination(repository, scope) = repository;
     let r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
     let proof = if let Some(encoded) = encoded {
         NarProof::inspect_with_encoded(&mut file, Compression::Zstd, encoded)?
@@ -676,7 +675,7 @@ pub(super) async fn cache_put_file(
         r.transport
             .push_blob_file(&r.reference, file, &descriptor)
             .await?;
-        uploads.remember(&scope, &r.auth, &proof)?;
+        uploads.remember(scope, &r.auth, &proof)?;
     } else {
         r.upload_blob(file, &descriptor).await?;
     }
@@ -765,9 +764,10 @@ pub(super) async fn update_signatures(
     let named = any_nar_descriptor(f.get("URL").context("missing NAR URL")?)?;
     // Re-read and verify the current typed artifact, including the config
     // bytes and its exact binding to this layer. No arbitrary put uses this.
-    let (r, mut manifest, data) = narinfo_manifest(repository.tagged(hash.into()), settings, pool)
-        .await
-        .context("cannot read current signing target")?;
+    let (r, mut manifest, data) =
+        narinfo_manifest(repository.0.tagged(hash.into()), settings, pool)
+            .await
+            .context("cannot read current signing target")?;
     let layer = &manifest.layers[0];
     // Nix may cache the producer's Nix32 URL. Only normalize the URL
     // after comparing its digest, codec and any declared size.
@@ -855,11 +855,9 @@ async fn put_narinfo_text(
     // admission when the proof supplies the actual decimal width.
     ensure_metadata_length((fixed + nar_key_len(n.size.max(1) as u64)) as u64)?;
     let deferred = (n.size < 0).then_some(fixed);
-    let mut repository = repository.0;
-    let scope = std::mem::take(&mut repository.value);
+    let CacheDestination(repository, scope) = repository;
     let mut r = repository.open(settings, uploads.map(|u| &u.pool)).await?;
-    let descriptor =
-        publication_proof(&r, &scope, n, encoded_hash, &raw, deferred, uploads).await?;
+    let descriptor = publication_proof(&r, scope, n, encoded_hash, &raw, deferred, uploads).await?;
     // The field map borrows the URL directly from this record.
     let span = native_hash.map(|_| {
         let start = url.as_ptr().addr() - text.as_ptr().addr();
@@ -996,7 +994,7 @@ pub enum CacheContent {
 /// A locally parsed cache read. Configuration and credentials are needed only
 /// when the admitted request is executed.
 pub struct CacheRead<'a> {
-    repository: CacheDestination<'a>,
+    repository: RegistryEndpoint,
     key: ReadKey<'a>,
 }
 enum ReadKey<'a> {
@@ -1021,7 +1019,7 @@ impl<'a> CacheRead<'a> {
             )?)
         };
         Ok(Self {
-            repository: RegistryTarget::parse(repository, native)?.repository()?,
+            repository: RegistryTarget::parse(repository, native)?.repository()?.0,
             key: object,
         })
     }
@@ -1037,7 +1035,7 @@ impl<'a> CacheRead<'a> {
     ) -> Result<bool> {
         let result = match self.key {
             ReadKey::Nar(descriptor) => {
-                let r = self.repository.0.open(settings, pool).await?;
+                let r = self.repository.open(settings, pool).await?;
                 r.available(&descriptor).await
             }
             ReadKey::SideFile(key, kind) => {
@@ -1062,7 +1060,7 @@ impl<'a> CacheRead<'a> {
     ) -> Result<CacheContent> {
         match self.key {
             ReadKey::Nar(descriptor) => {
-                let r = self.repository.0.open(settings, pool).await?;
+                let r = self.repository.open(settings, pool).await?;
                 Ok(CacheContent::File(r.blob_optional_size(&descriptor).await?))
             }
             ReadKey::SideFile(key, cache_objects::Kind::BuildLog) => Ok(CacheContent::File(
@@ -1119,7 +1117,7 @@ pub async fn cache_get_bytes(
     );
     if let Some(kind) = kind {
         return cache_objects::get_bytes(
-            CacheDestination::parse(repository)?,
+            CacheDestination::parse(repository)?.0,
             settings,
             key,
             kind,
@@ -1132,7 +1130,7 @@ pub async fn cache_get_bytes(
         .context("unsupported cache key")?;
     let hash = store_hash(hash)?;
     Ok(
-        read_narinfo(CacheDestination::parse(repository)?, settings, hash, None)
+        read_narinfo(CacheDestination::parse(repository)?.0, settings, hash, None)
             .await?
             .into_bytes(),
     )
@@ -1150,7 +1148,7 @@ pub(super) async fn cache_get_read(
 }
 
 pub(super) async fn read_narinfo(
-    repository: CacheDestination<'_>,
+    repository: RegistryEndpoint,
     settings: &TransportSettings,
     hash: &str,
     pool: Option<&ReadPool>,
@@ -1216,7 +1214,7 @@ fn check_transport_fields(text: &str, hash: &str, layer: &OciDescriptor) -> Resu
 }
 
 async fn narinfo_manifest(
-    target: RegistryTarget<'_>,
+    target: RegistryEndpoint,
     settings: &TransportSettings,
     pool: Option<&ReadPool>,
 ) -> Result<(Registry, OciImageManifest, Option<String>)> {
@@ -1916,7 +1914,7 @@ fn import_order(entries: &BTreeMap<String, ImportMetadata>) -> Result<Vec<String
 }
 
 async fn publish_directory(
-    repository: RegistryTarget<'_>,
+    repository: RegistryEndpoint,
     settings: &TransportSettings,
     files: cache_files::CacheFiles,
     private_export: bool,
