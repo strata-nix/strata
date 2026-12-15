@@ -1,0 +1,2024 @@
+{
+  "workflow_run": 48560982226,
+  "commit": "ced046111854570cb82f989e9da98c5a35ef6deb",
+  "harness_sha256": "021bfc0f13d542c16c77b0f75a70ce2ba53604fca01b7f209d75c7bf78c79df7",
+  "source": {
+    "path": "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source",
+    "narHash": "sha256-8ehs9HBh7oK1iGvdapu8UGjIUTRAJosdNWYHoFPjI2E=",
+    "narSize": 16969960,
+    "payload_files": 1024,
+    "payload_bytes": 16777216
+  },
+  "jobs": [
+    {
+      "artifact": "lazy-nar-macos-15-determinate",
+      "receipt_sha256": "94ea00c81a5995c7374acad78d2671fde01d497d4e95e2e71d1a9e5b4732da12",
+      "platform": {
+        "system": "Darwin",
+        "machine": "arm64",
+        "release": "24.6.0"
+      },
+      "runtime": "nix (Determinate Nix 3.24.5) 2.35.6",
+      "plugins_sha256": {
+        "eager": "71561f32e3a9c5c4b4ac2cfca9d16311a8312519f27916232bde1ba138648427",
+        "lazy": "b0d4b3956b006435af03c840f6bc09367303793a9747063f4bcf0198bec23067"
+      },
+      "derivation": {
+        "path": "/nix/store/7gw7q56mrpdngl8f6c4jpj91awjx6pns-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "1b52d26ff404b801c6d4ea2f6ca638e1325a24900374083ad5b128332b7e7b80"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.31660629099997095,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.08096954200004802,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.25500216600016756,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.08954649999986941,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.24907887499989556,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.0824287920002007,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.3280180829999608,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.08761779199994635,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.323867041000085,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.0887061249998169,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.265272707999884,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.08773283300001822,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.08319224999991093,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.06021312500001841,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.08343333300013,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.22022562500001186,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33767424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.08425416700015376,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.22593687500011583,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33767424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.08874562500000138,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.06032129100003658,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.08632187500006694,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.06013687499989828,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.09054366700001992,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.1947277500000837,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33767424
+          }
+        }
+      ]
+    },
+    {
+      "artifact": "lazy-nar-macos-15-upstream",
+      "receipt_sha256": "aa29f69405938fc9be7771cd92bb40192ef00596b77144d15445953c3260fd21",
+      "platform": {
+        "system": "Darwin",
+        "machine": "arm64",
+        "release": "24.6.0"
+      },
+      "runtime": "nix (Nix) 2.36.0",
+      "plugins_sha256": {
+        "eager": "5b2bcf06bb16a9e2229beaddbe551a18a29a87b891f5533a8b592b49b2a76364",
+        "lazy": "22e4294d4feda35b1b52d52756ee5696f538a83decd88a0ca1d5826c6af6e03b"
+      },
+      "derivation": {
+        "path": "/nix/store/7gw7q56mrpdngl8f6c4jpj91awjx6pns-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "1b52d26ff404b801c6d4ea2f6ca638e1325a24900374083ad5b128332b7e7b80"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.3462541669999837,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.05333583300000555,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.2790289590000157,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.08208591699997214,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.2476677079999945,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.06708679200005463,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.35897187500006567,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.051130917000023146,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.30824858400001176,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.05228500000009717,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.2472609999999804,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.07240174999992632,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.05071087500004978,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.04529704200001561,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16805888
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.060631624999928135,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.1771660830000883,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33779712
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.062471332999962215,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.1879240830000981,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33779712
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.2476544170000352,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.06137024999998175,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16805888
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.0495357500000182,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16793600
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.04801358299994263,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16805888
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.07370554199997059,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16973824
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.20416112500004147,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33779712
+          }
+        }
+      ]
+    },
+    {
+      "artifact": "lazy-nar-ubuntu-24.04-arm-determinate",
+      "receipt_sha256": "9dda74acf5b9142c93a815577e089dd4975fd24c348f435acd8e6e325dfbbe61",
+      "platform": {
+        "system": "Linux",
+        "machine": "aarch64",
+        "release": "7.0.0-1020-azure"
+      },
+      "runtime": "nix (Determinate Nix 3.24.5) 2.35.6",
+      "plugins_sha256": {
+        "eager": "03353af8b52072983e0c5ddf020707bb8b36868d7a887b77416e6411ed5b4708",
+        "lazy": "44c733158be5144d2800c095b5dc0f9ac5a4a4f2a037cf98e4f3e08a5b184e5a"
+      },
+      "derivation": {
+        "path": "/nix/store/gqrfk1q17cry5b8nr3l5c7nck3x581ds-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "75ce54bac89d9f931727a0f0099223adaf3dd9db2689ba0cd1c12b40e6b3d354"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.2583993749999536,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.04978098600031444,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.28527047199986555,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.05637301099977776,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.27768292000018846,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.05935491199988974,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.2557857120000335,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.048721157999807474,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.22599261699997442,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.043481142000018735,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.2902497459999722,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.059021140999902855,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.04604009600006975,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.024417858000106207,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.05394819599996481,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.11212686599992594,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.08041817200000878,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.12122873499993148,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.04231212400009099,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.023616949999905046,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.04478496499996254,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.025560553000104846,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.051698222999675636,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.11433679999981905,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        }
+      ]
+    },
+    {
+      "artifact": "lazy-nar-ubuntu-24.04-arm-upstream",
+      "receipt_sha256": "c15a3a3a11afd6c49fef55bc16faec7e921b14df8d324be1be27a0bde96f7342",
+      "platform": {
+        "system": "Linux",
+        "machine": "aarch64",
+        "release": "7.0.0-1020-azure"
+      },
+      "runtime": "nix (Nix) 2.36.0",
+      "plugins_sha256": {
+        "eager": "96683c87f989b38452b2e4902913751bff048c89325590c03b9b599ee30138f2",
+        "lazy": "457209821b38e9edd7db683311ec59cc95c4938bca2edfe15d0b2782c3e163bf"
+      },
+      "derivation": {
+        "path": "/nix/store/gqrfk1q17cry5b8nr3l5c7nck3x581ds-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "75ce54bac89d9f931727a0f0099223adaf3dd9db2689ba0cd1c12b40e6b3d354"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.24398455199997215,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.033453634000011334,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.22921226599999045,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.042062614999963444,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.3335360259999902,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.0446576200000095,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.2480542909999599,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.030900161999966258,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.24165407299994968,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.026797503000011602,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.19979291100003138,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.040439447999972344,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.03032228399996484,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.028568108999991182,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.040605364999976246,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.08630609199997252,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.040096396000024015,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.08569743100002825,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.0276604029999703,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.026356377000013254,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.02844430900000816,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.02848293800002466,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.0444000919999894,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.08678415099996073,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        }
+      ]
+    },
+    {
+      "artifact": "lazy-nar-ubuntu-24.04-determinate",
+      "receipt_sha256": "9e617a2da420d4e8f20290c2b81d6e1b6dbad09470940577e6a2f173b3cb614e",
+      "platform": {
+        "system": "Linux",
+        "machine": "x86_64",
+        "release": "7.0.0-1020-azure"
+      },
+      "runtime": "nix (Determinate Nix 3.24.5) 2.35.6",
+      "plugins_sha256": {
+        "eager": "842f667cf69ac793475f18cc765da888ccc8db2452a72ef4595143221192e844",
+        "lazy": "6f867e49abbf3e2e44636a6630d90bc406f4a8fe05a7bb765b5e21fef1ab2a41"
+      },
+      "derivation": {
+        "path": "/nix/store/448kb49i8v7h3insshp7l8f2lxmlflh7-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "60179afa1be5b5e2f472f4bb2f5f73ec27c47ea224abec7681f7245afbd43f3c"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.2290700300000026,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.06384431499964194,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.27288850100012496,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.06823896900004911,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.23514038899975276,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.06517123799994806,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.27454518800004735,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.06258314199976667,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.2731550419998712,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.05927129000019704,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.2329452570002104,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.07013996900013808,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.05495290299995759,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.03866585300011138,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.06332843399968624,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.1483613969999169,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.06313579400011804,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.15376865500002168,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.050611185999969166,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.041316432999792596,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.058029033999901,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.04819059900000866,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.0675288420002289,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.14992229200015572,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1049,
+            "allocated_bytes": 33845248
+          }
+        }
+      ]
+    },
+    {
+      "artifact": "lazy-nar-ubuntu-24.04-upstream",
+      "receipt_sha256": "0426d9aaa8f1f9e96c3aa663151273cc203dcf0f57f708bc392acd2986f8fdd2",
+      "platform": {
+        "system": "Linux",
+        "machine": "x86_64",
+        "release": "7.0.0-1020-azure"
+      },
+      "runtime": "nix (Nix) 2.36.0",
+      "plugins_sha256": {
+        "eager": "b6ad472f4d4b4e81902e8150238461051dcdc51509bcb5fc5df47463b6224edd",
+        "lazy": "58abf59697d58f8d24ea5528f888d027da56a569e7a22ee019c4e5d9d6c3c36b"
+      },
+      "derivation": {
+        "path": "/nix/store/448kb49i8v7h3insshp7l8f2lxmlflh7-strata-lazy-input-oracle.drv",
+        "references": [
+          "/nix/store/z2dwzyn5dfnjl1c9iih9l7pq9440fn5z-source"
+        ],
+        "sha256": "60179afa1be5b5e2f472f4bb2f5f73ec27c47ea224abec7681f7245afbd43f3c"
+      },
+      "samples": [
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.22894661699996277,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.040301622000015414,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "cold",
+          "wall_seconds": 0.23265717300000688,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "warm",
+          "wall_seconds": 0.05103044399999135,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.23223449100004245,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.051482791000012185,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "cold",
+          "wall_seconds": 0.2314069529999756,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "warm",
+          "wall_seconds": 0.038395731999969485,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.22345777700002145,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.04035851600002616,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "cold",
+          "wall_seconds": 0.22280046599996695,
+          "requests": 6,
+          "response_body_bytes": 16958163,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "warm",
+          "wall_seconds": 0.055557993000036276,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.039479550999999447,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.041426152999974875,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "offline",
+          "wall_seconds": 0.05487789600005044,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 0,
+          "phase": "materialize",
+          "wall_seconds": 0.1178475119999689,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.05355391700004475,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.1197936529999879,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "offline",
+          "wall_seconds": 0.04418161300003476,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 1,
+          "phase": "materialize",
+          "wall_seconds": 0.04362522200000285,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.04192060500002981,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1048,
+            "allocated_bytes": 16871424
+          }
+        },
+        {
+          "route": "eager",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.04181722900000295,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1053,
+            "allocated_bytes": 16891904
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "offline",
+          "wall_seconds": 0.05616709599996739,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 16977920
+          }
+        },
+        {
+          "route": "lazy",
+          "trial": 2,
+          "phase": "materialize",
+          "wall_seconds": 0.11933338800002957,
+          "requests": 0,
+          "response_body_bytes": 0,
+          "root_materialized": true,
+          "store": {
+            "entries": 1054,
+            "allocated_bytes": 33865728
+          }
+        }
+      ]
+    }
+  ]
+}

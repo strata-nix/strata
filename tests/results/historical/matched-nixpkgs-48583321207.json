@@ -1,0 +1,4371 @@
+{
+  "workflow_run": 48583321207,
+  "commit": "8a7e06b6904570e258cdb8979cb226e1d622d1f2",
+  "results": [
+    {
+      "receipt_sha256": "eb8068af8ed8ec98b5e8c2a1cf2b03d9e5119422f335223f2edf3c935601fdba",
+      "variant": "upstream",
+      "platform": {
+        "system": "Linux",
+        "machine": "x86_64",
+        "release": "7.0.0-1020-azure"
+      },
+      "hosted_run": {
+        "GITHUB_SHA": "8a7e06b6904570e258cdb8979cb226e1d622d1f2",
+        "GITHUB_RUN_ID": "48583321207",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RUNNER_OS": "Linux",
+        "RUNNER_ARCH": "X64"
+      },
+      "identities": {
+        "runtime": "nix (Nix) 2.36.0",
+        "paths": {
+          "runtime": "/nix/store/7cqzw173zdgg2rh61kdfpp5zbbsfnmn6-nix-2.36.0",
+          "strata": "/nix/store/prikqrkm4fxwl05f60avn0hay471q15n-strata-0.1.0",
+          "tools": "/nix/store/94d2g67b4s3kg3igida8svwawbj439d3-strata-portable-test-tools",
+          "eager": "/nix/store/1d8gpdb8lrmi7jlnzv9jda4fzlr1rvjm-strata-nix-upstream-0.1.0",
+          "lazy": "/nix/store/2na5hrzm24b5bpb8akrl07csr2q32mk7-strata-nix-upstream-lazy-nar-0.1.0",
+          "source": "/nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source"
+        },
+        "plugins": {
+          "eager": "b6ad472f4d4b4e81902e8150238461051dcdc51509bcb5fc5df47463b6224edd",
+          "lazy": "58abf59697d58f8d24ea5528f888d027da56a569e7a22ee019c4e5d9d6c3c36b"
+        },
+        "nix_sha256": "6c8a6d07052c94f38c9afdb857bf47f761c287d41d39991cf0947949da7504b4",
+        "strata_sha256": "6eb637ddd32dd254168f9f1ca963d339a1afe7c9c182be79ef123a208c801fbb",
+        "harness_sha256": "226290e521229fa0cfbff8465178e8148eb2ffe56e9fff25aa35ad66e7539dde",
+        "flake_lock_sha256": "492b3fcee478ec31e3de16b29943293a84d2907a24fea7ef69813ca331eccdd9",
+        "helper_sha256": {
+          "lazy_nar.py": "021bfc0f13d542c16c77b0f75a70ce2ba53604fca01b7f209d75c7bf78c79df7",
+          "benchmark.py": "c1964414f6bae7d97e2c2c0b557493ff1d7b2ba9e5f913e5c5f480020823e5f7"
+        }
+      },
+      "source": {
+        "locked": {
+          "lastModified": 1796541329,
+          "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+          "type": "github"
+        },
+        "canonical_path": "/nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source",
+        "expected_value": {
+          "nixpkgsVersion": "27.05pre-git",
+          "package": "hello-2.12.3",
+          "system": "x86_64-linux"
+        },
+        "reference": "oci+http://127.0.0.1:42425/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f?narHash=sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA%3D"
+      },
+      "git": {
+        "url": "git://127.0.0.1:35723/nixpkgs-fixture.git",
+        "revision": "f13cc2263db2091fb4650f8029eb334455cbde33",
+        "executable": "/usr/bin/git",
+        "version": "git version 2.56.1",
+        "sha256": "08ca4d2ee4d8915e86f1faaa52603752507c57af1d16d451dec9992bc9b6d801",
+        "transport": "loopback git protocol from prepared shallow repository",
+        "network_bytes": null,
+        "network_limit": "Git wire bytes unmetered; daemon connection counts recorded including protocol probes only outside timing",
+        "verified_narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+      },
+      "tarball": {
+        "sha256": "f046568ad6d6b7568724cdf66bb28f19730208cec3d48c7211c518b6add62e80",
+        "size": 55139184,
+        "transport": "loopback HTTP, gzip tar archive of verified source with one root directory"
+      },
+      "routes": {
+        "native-tarball": {
+          "input": {
+            "type": "tarball",
+            "url": "http://127.0.0.1:40339/nixpkgs.tar.gz",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": null,
+          "timed_narHash_check": true,
+          "lazy_locks": null
+        },
+        "native-git": {
+          "input": {
+            "type": "git",
+            "url": "git://127.0.0.1:35723/nixpkgs-fixture.git",
+            "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+            "ref": "fixture",
+            "shallow": true,
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": null,
+          "timed_narHash_check": true,
+          "lazy_locks": null
+        },
+        "oci-eager": {
+          "input": {
+            "type": "oci",
+            "url": "oci+http://127.0.0.1:42425/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": "/home/runner/work/_temp/lazy-nar-deps/plugin-upstream/lib/strata/libstrata-nix.so",
+          "timed_narHash_check": true,
+          "lazy_locks": null
+        },
+        "oci-lazy": {
+          "input": {
+            "type": "oci",
+            "url": "oci+http://127.0.0.1:42425/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": "/home/runner/work/_temp/lazy-nar-deps/plugin-upstream-lazy-nar/lib/strata/libstrata-nix.so",
+          "timed_narHash_check": true,
+          "lazy_locks": null
+        }
+      },
+      "trial_order": [
+        [
+          "native-tarball",
+          "native-git",
+          "oci-eager",
+          "oci-lazy"
+        ],
+        [
+          "native-git",
+          "oci-eager",
+          "oci-lazy",
+          "native-tarball"
+        ],
+        [
+          "oci-eager",
+          "oci-lazy",
+          "native-tarball",
+          "native-git"
+        ],
+        [
+          "oci-lazy",
+          "native-tarball",
+          "native-git",
+          "oci-eager"
+        ]
+      ],
+      "measurements": [
+        {
+          "trial": 0,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 14.102291809999997,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 73986048
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.1436352080000347,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 73986048
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 4.1785541259999945,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.1452268059999824,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 7.129706591999991,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 3,
+                "upstream_connection": 4,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 3,
+                "upstream_connection": 4,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 5,
+                "upstream_connection": 6,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523493376
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 0.14656245899999476,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523493376
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 1.6876345680000213,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 9,
+                "upstream_connection": 10,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 9,
+                "upstream_connection": 10,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 11,
+                "upstream_connection": 12,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.4735143620000031,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 4.144361668999977,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.145247902000051,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 4.699491754000007,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 15,
+                "upstream_connection": 16,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 15,
+                "upstream_connection": 16,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 17,
+                "upstream_connection": 18,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 0.1468001959999583,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 1.631637382000008,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 21,
+                "upstream_connection": 22,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 21,
+                "upstream_connection": 22,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 23,
+                "upstream_connection": 24,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.46141875100005336,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 12.855502359000013,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 73871360
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.14488422900001297,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 73871360
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 4.7913849829999435,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 27,
+                "upstream_connection": 28,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 27,
+                "upstream_connection": 28,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 29,
+                "upstream_connection": 30,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 0.14356703599992215,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 1.5656348400000297,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 33,
+                "upstream_connection": 34,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 33,
+                "upstream_connection": 34,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 35,
+                "upstream_connection": 36,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.4595020279999744,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 12.869045135000079,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 74080256
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.14749081700006172,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 74080256
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 4.0303390909999735,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.14531225799998992,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 1.5480094710000003,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 39,
+                "upstream_connection": 40,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 39,
+                "upstream_connection": 40,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 41,
+                "upstream_connection": 42,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.4632753949999824,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 12.675215923999986,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 74055680
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.14999277799995525,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 27,
+            "allocated_bytes": 74055680
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 4.064783788,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.1465053329999364,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 26,
+            "allocated_bytes": 72605696
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 4.529027121000013,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 45,
+                "upstream_connection": 46,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 45,
+                "upstream_connection": 46,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 47,
+                "upstream_connection": 48,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 0.13808293900001445,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 3,
+            "allocated_bytes": 20480
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": false,
+            "lazy_locks": null
+          }
+        }
+      ],
+      "summary": [
+        {
+          "route": "native-tarball",
+          "phase": "cold",
+          "samples": 4,
+          "median_wall_seconds": 12.862273747000046,
+          "median_requests": 1.0,
+          "median_response_body_bytes": 55139184.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 74020864.0,
+          "median_fetch_cache_entries": 27.0,
+          "median_store_allocated_bytes": 4096.0,
+          "median_store_entries": 1.0
+        },
+        {
+          "route": "native-tarball",
+          "phase": "warm",
+          "samples": 4,
+          "median_wall_seconds": 0.14618752300003734,
+          "median_requests": 0.0,
+          "median_response_body_bytes": 0.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 74020864.0,
+          "median_fetch_cache_entries": 27.0,
+          "median_store_allocated_bytes": 4096.0,
+          "median_store_entries": 1.0
+        },
+        {
+          "route": "native-git",
+          "phase": "cold",
+          "samples": 4,
+          "median_wall_seconds": 4.104572728499988,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 1.0,
+          "median_fetch_cache_allocated_bytes": 72605696.0,
+          "median_fetch_cache_entries": 26.0,
+          "median_store_allocated_bytes": 4096.0,
+          "median_store_entries": 1.0
+        },
+        {
+          "route": "native-git",
+          "phase": "warm",
+          "samples": 4,
+          "median_wall_seconds": 0.14528008000002046,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 0.0,
+          "median_fetch_cache_allocated_bytes": 72605696.0,
+          "median_fetch_cache_entries": 26.0,
+          "median_store_allocated_bytes": 4096.0,
+          "median_store_entries": 1.0
+        },
+        {
+          "route": "oci-eager",
+          "phase": "cold",
+          "samples": 4,
+          "median_wall_seconds": 4.7454383684999755,
+          "median_requests": 6.0,
+          "median_response_body_bytes": 52080340.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 20480.0,
+          "median_fetch_cache_entries": 3.0,
+          "median_store_allocated_bytes": 523489280.0,
+          "median_store_entries": 95627.0
+        },
+        {
+          "route": "oci-eager",
+          "phase": "warm",
+          "samples": 4,
+          "median_wall_seconds": 0.14506474749995846,
+          "median_requests": 0.0,
+          "median_response_body_bytes": 0.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 20480.0,
+          "median_fetch_cache_entries": 3.0,
+          "median_store_allocated_bytes": 523489280.0,
+          "median_store_entries": 95627.0
+        },
+        {
+          "route": "oci-lazy",
+          "phase": "cold",
+          "samples": 4,
+          "median_wall_seconds": 1.598636111000019,
+          "median_requests": 6.0,
+          "median_response_body_bytes": 52080340.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 20480.0,
+          "median_fetch_cache_entries": 3.0,
+          "median_store_allocated_bytes": 222179328.0,
+          "median_store_entries": 2.0
+        },
+        {
+          "route": "oci-lazy",
+          "phase": "warm",
+          "samples": 4,
+          "median_wall_seconds": 0.46234707300001787,
+          "median_requests": 0.0,
+          "median_response_body_bytes": 0.0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 20480.0,
+          "median_fetch_cache_entries": 3.0,
+          "median_store_allocated_bytes": 222179328.0,
+          "median_store_entries": 2.0
+        }
+      ],
+      "limits": "Pure scalar hello.name, platform and lib.version evaluation of the exact locked nixpkgs tree in isolated rooted stores; loopback zstd OCI, gzip tarball and shallow Git protocol have different encoding and fetch semantics; Git wire bytes unmetered; cold means empty client cache/store, warm reuses both in a new process; OS/server cache not flushed; no package builds or WAN measurements."
+    },
+    {
+      "receipt_sha256": "db5c17d865d553eef3f430c859ddcd1adc023c96a41388e8eb2ada12a21150a8",
+      "variant": "determinate",
+      "platform": {
+        "system": "Linux",
+        "machine": "x86_64",
+        "release": "7.0.0-1020-azure"
+      },
+      "hosted_run": {
+        "GITHUB_SHA": "8a7e06b6904570e258cdb8979cb226e1d622d1f2",
+        "GITHUB_RUN_ID": "48583321207",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RUNNER_OS": "Linux",
+        "RUNNER_ARCH": "X64"
+      },
+      "identities": {
+        "runtime": "nix (Determinate Nix 3.24.5) 2.35.6",
+        "paths": {
+          "runtime": "/nix/store/yya336z6j2ncmz3bcf1qdvb91s1xadn1-determinate-nix-3.24.5",
+          "strata": "/nix/store/prikqrkm4fxwl05f60avn0hay471q15n-strata-0.1.0",
+          "tools": "/nix/store/94d2g67b4s3kg3igida8svwawbj439d3-strata-portable-test-tools",
+          "eager": "/nix/store/d2hd6x1nr1r3fkz4128ma7yp9qpi48x3-strata-nix-determinate-0.1.0",
+          "lazy": "/nix/store/q9lk24y032aii0a8bw4kd2bkx4sg9fvh-strata-nix-determinate-lazy-nar-0.1.0",
+          "source": "/nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source"
+        },
+        "plugins": {
+          "eager": "842f667cf69ac793475f18cc765da888ccc8db2452a72ef4595143221192e844",
+          "lazy": "6f867e49abbf3e2e44636a6630d90bc406f4a8fe05a7bb765b5e21fef1ab2a41"
+        },
+        "nix_sha256": "80a3dff29cbf0a87e7cbcbeabe68f0060b1e544a88ee502227ec83a02950db4d",
+        "strata_sha256": "6eb637ddd32dd254168f9f1ca963d339a1afe7c9c182be79ef123a208c801fbb",
+        "harness_sha256": "226290e521229fa0cfbff8465178e8148eb2ffe56e9fff25aa35ad66e7539dde",
+        "flake_lock_sha256": "492b3fcee478ec31e3de16b29943293a84d2907a24fea7ef69813ca331eccdd9",
+        "helper_sha256": {
+          "lazy_nar.py": "021bfc0f13d542c16c77b0f75a70ce2ba53604fca01b7f209d75c7bf78c79df7",
+          "benchmark.py": "c1964414f6bae7d97e2c2c0b557493ff1d7b2ba9e5f913e5c5f480020823e5f7"
+        }
+      },
+      "source": {
+        "locked": {
+          "lastModified": 1796541329,
+          "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "owner": "NixOS",
+          "repo": "nixpkgs",
+          "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+          "type": "github"
+        },
+        "canonical_path": "/nix/store/5nkhmqz763hkvibmrjbwfapcvva1zmcx-source",
+        "expected_value": {
+          "nixpkgsVersion": "27.05pre-git",
+          "package": "hello-2.12.3",
+          "system": "x86_64-linux"
+        },
+        "reference": "oci+http://127.0.0.1:38907/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f?narHash=sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA%3D"
+      },
+      "git": {
+        "url": "git://127.0.0.1:48273/nixpkgs-fixture.git",
+        "revision": "f13cc2263db2091fb4650f8029eb334455cbde33",
+        "executable": "/usr/bin/git",
+        "version": "git version 2.56.1",
+        "sha256": "08ca4d2ee4d8915e86f1faaa52603752507c57af1d16d451dec9992bc9b6d801",
+        "transport": "loopback git protocol from prepared shallow repository",
+        "network_bytes": null,
+        "network_limit": "Git wire bytes unmetered; daemon connection counts recorded including protocol probes only outside timing",
+        "verified_narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+      },
+      "tarball": {
+        "sha256": "f046568ad6d6b7568724cdf66bb28f19730208cec3d48c7211c518b6add62e80",
+        "size": 55139184,
+        "transport": "loopback HTTP, gzip tar archive of verified source with one root directory"
+      },
+      "routes": {
+        "native-tarball": {
+          "input": {
+            "type": "tarball",
+            "url": "http://127.0.0.1:44755/nixpkgs.tar.gz",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": null,
+          "timed_narHash_check": true,
+          "lazy_locks": false
+        },
+        "native-git": {
+          "input": {
+            "type": "git",
+            "url": "git://127.0.0.1:48273/nixpkgs-fixture.git",
+            "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+            "ref": "fixture",
+            "shallow": true,
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": null,
+          "timed_narHash_check": true,
+          "lazy_locks": false
+        },
+        "oci-eager": {
+          "input": {
+            "type": "oci",
+            "url": "oci+http://127.0.0.1:38907/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": "/home/runner/work/_temp/lazy-nar-deps/plugin-determinate/lib/strata/libstrata-nix.so",
+          "timed_narHash_check": true,
+          "lazy_locks": false
+        },
+        "oci-lazy": {
+          "input": {
+            "type": "oci",
+            "url": "oci+http://127.0.0.1:38907/nixpkgs@sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+            "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
+          },
+          "plugin": "/home/runner/work/_temp/lazy-nar-deps/plugin-determinate-lazy-nar/lib/strata/libstrata-nix.so",
+          "timed_narHash_check": true,
+          "lazy_locks": false
+        },
+        "native-git-lazy": {
+          "input": {
+            "type": "git",
+            "url": "git://127.0.0.1:48273/nixpkgs-fixture.git",
+            "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+            "ref": "fixture",
+            "shallow": true
+          },
+          "plugin": null,
+          "timed_narHash_check": false,
+          "lazy_locks": true
+        }
+      },
+      "trial_order": [
+        [
+          "native-tarball",
+          "native-git",
+          "oci-eager",
+          "oci-lazy",
+          "native-git-lazy"
+        ],
+        [
+          "native-git",
+          "oci-eager",
+          "oci-lazy",
+          "native-git-lazy",
+          "native-tarball"
+        ],
+        [
+          "oci-eager",
+          "oci-lazy",
+          "native-git-lazy",
+          "native-tarball",
+          "native-git"
+        ],
+        [
+          "oci-lazy",
+          "native-git-lazy",
+          "native-tarball",
+          "native-git",
+          "oci-eager"
+        ],
+        [
+          "native-git-lazy",
+          "native-tarball",
+          "native-git",
+          "oci-eager",
+          "oci-lazy"
+        ]
+      ],
+      "measurements": [
+        {
+          "trial": 0,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 4.107826938999551,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 190881792
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.31813166699976136,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 92299264
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 3.9049712679998265,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.1700103759999365,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 6.232220540000071,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 1,
+                "upstream_connection": 2,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 3,
+                "upstream_connection": 4,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 3,
+                "upstream_connection": 4,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 5,
+                "upstream_connection": 6,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 1.6607661359998929,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.0058436840004106,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 7,
+                "upstream_connection": 8,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 9,
+                "upstream_connection": 10,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 9,
+                "upstream_connection": 10,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 11,
+                "upstream_connection": 12,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 86016
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.6274595069999123,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 102400
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.479792331000226,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 0,
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.17971639900042646,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 3.916001450999829,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.16908294399991064,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 6.213940265000019,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 13,
+                "upstream_connection": 14,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 15,
+                "upstream_connection": 16,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 15,
+                "upstream_connection": 16,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 17,
+                "upstream_connection": 18,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 1.7402617500001725,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.030990802999895,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 19,
+                "upstream_connection": 20,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 21,
+                "upstream_connection": 22,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 21,
+                "upstream_connection": 22,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 23,
+                "upstream_connection": 24,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 86016
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.6109450560002188,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 102400
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.3993331389997365,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.16984350599977915,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 4.195943888999864,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 190816256
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 1,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.33176052199996775,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 92291072
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 6.295409426999868,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 25,
+                "upstream_connection": 26,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 27,
+                "upstream_connection": 28,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 27,
+                "upstream_connection": 28,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 29,
+                "upstream_connection": 30,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 1.6701128509998853,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.0369593180002994,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 31,
+                "upstream_connection": 32,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 33,
+                "upstream_connection": 34,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 33,
+                "upstream_connection": 34,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 35,
+                "upstream_connection": 36,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 86016
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.6129543140000351,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 102400
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.4118627390002985,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.1733894839999266,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 4.184559737999734,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 190795776
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.3249542090002251,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 92278784
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 3.9579177260002325,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 2,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.18570276099990224,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.0260934030002318,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 37,
+                "upstream_connection": 38,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 39,
+                "upstream_connection": 40,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 39,
+                "upstream_connection": 40,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 41,
+                "upstream_connection": 42,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 86016
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.6245394440002201,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 102400
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.4227534579999883,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.18090334099997563,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 4.1960769290003554,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 190763008
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.33096038999974553,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 92225536
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 3.9305191509997712,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.18566342399981295,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 6.120399494999674,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 43,
+                "upstream_connection": 44,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 45,
+                "upstream_connection": 46,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 45,
+                "upstream_connection": 46,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 47,
+                "upstream_connection": 48,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 3,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 1.6836959500001285,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.4282200369998463,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.18681444399999236,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72654848
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": true
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-tarball",
+          "phase": "cold",
+          "wall_seconds": 4.154627601999891,
+          "network": {
+            "requests": 1,
+            "response_body_bytes": 55139184,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/nixpkgs.tar.gz",
+                "status": 200,
+                "response_body_bytes": 55139184,
+                "downstream_connection": null,
+                "upstream_connection": null,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 190656512
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-tarball",
+          "phase": "warm",
+          "wall_seconds": 0.3245538299997861,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 9,
+            "allocated_bytes": 92241920
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-git",
+          "phase": "cold",
+          "wall_seconds": 3.9179760810002335,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 1
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "native-git",
+          "phase": "warm",
+          "wall_seconds": 0.16924201900019398,
+          "network": {
+            "requests": null,
+            "response_body_bytes": null,
+            "git_connections": 0
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 1,
+            "allocated_bytes": 4096
+          },
+          "fetch_cache": {
+            "entries": 29,
+            "allocated_bytes": 72663040
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "oci-eager",
+          "phase": "cold",
+          "wall_seconds": 6.345697012000073,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 49,
+                "upstream_connection": 50,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 49,
+                "upstream_connection": 50,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 49,
+                "upstream_connection": 50,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 51,
+                "upstream_connection": 52,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 51,
+                "upstream_connection": 52,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 53,
+                "upstream_connection": 54,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "oci-eager",
+          "phase": "warm",
+          "wall_seconds": 1.5847016220000114,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": true,
+          "store": {
+            "entries": 95627,
+            "allocated_bytes": 523489280
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 77824
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "oci-lazy",
+          "phase": "cold",
+          "wall_seconds": 2.043219623999903,
+          "network": {
+            "requests": 6,
+            "response_body_bytes": 52080340,
+            "downstream_connections": 3,
+            "upstream_connections": 3,
+            "events": [
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 55,
+                "upstream_connection": 56,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/manifests/sha256:0a6a7ac93925d0be68d02095cb8479f525466f1b5f08886d0ad6085fb3fb879f",
+                "status": 200,
+                "response_body_bytes": 444,
+                "downstream_connection": 55,
+                "upstream_connection": 56,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 55,
+                "upstream_connection": 56,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:8563718a065d2cd57e9eff2f2fd81a319b0bd2e5f2d664cce3fa67d4620e9b55",
+                "status": 200,
+                "response_body_bytes": 97,
+                "downstream_connection": 57,
+                "upstream_connection": 58,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/",
+                "status": 200,
+                "response_body_bytes": 2,
+                "downstream_connection": 57,
+                "upstream_connection": 58,
+                "proxy_error": null
+              },
+              {
+                "method": "GET",
+                "path": "/v2/nixpkgs/blobs/sha256:f41702ff4bcd373f297a153acb5b94c897b5498a454bddd4dd94fbb531b27243",
+                "status": 200,
+                "response_body_bytes": 52079793,
+                "downstream_connection": 59,
+                "upstream_connection": 60,
+                "proxy_error": null
+              }
+            ]
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 86016
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        },
+        {
+          "trial": 4,
+          "route": "oci-lazy",
+          "phase": "warm",
+          "wall_seconds": 0.6227298500002689,
+          "network": {
+            "requests": 0,
+            "response_body_bytes": 0,
+            "downstream_connections": 0,
+            "upstream_connections": 0,
+            "events": []
+          },
+          "output": {
+            "nixpkgsVersion": "27.05pre-git",
+            "package": "hello-2.12.3",
+            "system": "x86_64-linux"
+          },
+          "root_materialized": false,
+          "store": {
+            "entries": 2,
+            "allocated_bytes": 222179328
+          },
+          "fetch_cache": {
+            "entries": 6,
+            "allocated_bytes": 102400
+          },
+          "verified_narHash_after_timing": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+          "settings": {
+            "pure_eval": true,
+            "substituters": [],
+            "lazy_trees": true,
+            "lazy_locks": false
+          }
+        }
+      ],
+      "summary": [
+        {
+          "route": "native-tarball",
+          "phase": "cold",
+          "samples": 5,
+          "median_wall_seconds": 4.184559737999734,
+          "median_requests": 1,
+          "median_response_body_bytes": 55139184,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 190795776,
+          "median_fetch_cache_entries": 9,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        },
+        {
+          "route": "native-tarball",
+          "phase": "warm",
+          "samples": 5,
+          "median_wall_seconds": 0.3249542090002251,
+          "median_requests": 0,
+          "median_response_body_bytes": 0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 92278784,
+          "median_fetch_cache_entries": 9,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        },
+        {
+          "route": "native-git",
+          "phase": "cold",
+          "samples": 5,
+          "median_wall_seconds": 3.9179760810002335,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 1,
+          "median_fetch_cache_allocated_bytes": 72663040,
+          "median_fetch_cache_entries": 29,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        },
+        {
+          "route": "native-git",
+          "phase": "warm",
+          "samples": 5,
+          "median_wall_seconds": 0.1700103759999365,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 0,
+          "median_fetch_cache_allocated_bytes": 72663040,
+          "median_fetch_cache_entries": 29,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        },
+        {
+          "route": "oci-eager",
+          "phase": "cold",
+          "samples": 5,
+          "median_wall_seconds": 6.232220540000071,
+          "median_requests": 6,
+          "median_response_body_bytes": 52080340,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 77824,
+          "median_fetch_cache_entries": 6,
+          "median_store_allocated_bytes": 523489280,
+          "median_store_entries": 95627
+        },
+        {
+          "route": "oci-eager",
+          "phase": "warm",
+          "samples": 5,
+          "median_wall_seconds": 1.6701128509998853,
+          "median_requests": 0,
+          "median_response_body_bytes": 0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 77824,
+          "median_fetch_cache_entries": 6,
+          "median_store_allocated_bytes": 523489280,
+          "median_store_entries": 95627
+        },
+        {
+          "route": "oci-lazy",
+          "phase": "cold",
+          "samples": 5,
+          "median_wall_seconds": 2.030990802999895,
+          "median_requests": 6,
+          "median_response_body_bytes": 52080340,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 86016,
+          "median_fetch_cache_entries": 6,
+          "median_store_allocated_bytes": 222179328,
+          "median_store_entries": 2
+        },
+        {
+          "route": "oci-lazy",
+          "phase": "warm",
+          "samples": 5,
+          "median_wall_seconds": 0.6227298500002689,
+          "median_requests": 0,
+          "median_response_body_bytes": 0,
+          "median_git_connections": null,
+          "median_fetch_cache_allocated_bytes": 102400,
+          "median_fetch_cache_entries": 6,
+          "median_store_allocated_bytes": 222179328,
+          "median_store_entries": 2
+        },
+        {
+          "route": "native-git-lazy",
+          "phase": "cold",
+          "samples": 5,
+          "median_wall_seconds": 2.4227534579999883,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 1,
+          "median_fetch_cache_allocated_bytes": 72654848,
+          "median_fetch_cache_entries": 29,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        },
+        {
+          "route": "native-git-lazy",
+          "phase": "warm",
+          "samples": 5,
+          "median_wall_seconds": 0.17971639900042646,
+          "median_requests": null,
+          "median_response_body_bytes": null,
+          "median_git_connections": 0,
+          "median_fetch_cache_allocated_bytes": 72654848,
+          "median_fetch_cache_entries": 29,
+          "median_store_allocated_bytes": 4096,
+          "median_store_entries": 1
+        }
+      ],
+      "limits": "Pure scalar hello.name, platform and lib.version evaluation of the exact locked nixpkgs tree in isolated rooted stores; loopback zstd OCI, gzip tarball and shallow Git protocol have different encoding and fetch semantics; Git wire bytes unmetered; cold means empty client cache/store, warm reuses both in a new process; OS/server cache not flushed; no package builds or WAN measurements."
+    }
+  ]
+}

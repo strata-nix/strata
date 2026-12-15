@@ -1,0 +1,484 @@
+use super::*;
+
+type Sink = extern "C" fn(*mut c_void, *const u8, usize) -> c_int;
+unsafe fn input<'a>(p: *const c_char) -> Result<&'a str> {
+    ensure!(!p.is_null(), "null input");
+    Ok(unsafe { CStr::from_ptr(p) }.to_str()?)
+}
+unsafe fn set_string(p: *mut *mut c_char, s: String) {
+    if !p.is_null() {
+        unsafe {
+            *p = CString::new(s.replace('\0', " ")).unwrap().into_raw();
+        }
+    }
+}
+pub(super) fn transfer(content: CacheContent, mut sink: impl FnMut(&[u8]) -> i32) -> Result<()> {
+    let mut file = match content {
+        CacheContent::Metadata(bytes) => {
+            for chunk in bytes.chunks(65536) {
+                ensure!(sink(chunk) == 0, "Nix sink rejected bytes");
+            }
+            return Ok(());
+        }
+        CacheContent::File(file) => file,
+    };
+    let mut b = [0; 65536];
+    loop {
+        let n = file.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(sink(&b[..n]) == 0, "Nix sink rejected bytes");
+    }
+    Ok(())
+}
+
+pub(super) fn ffi(error: *mut *mut c_char, f: impl FnOnce() -> Result<()>) -> c_int {
+    if !error.is_null() {
+        unsafe {
+            *error = std::ptr::null_mut();
+        }
+    }
+    let status = bridge::call(f);
+    if status.code != 0 {
+        unsafe { set_string(error, status.message) };
+    }
+    status.code
+}
+/// Native settings borrowed for one synchronous FFI call.
+#[repr(C)]
+pub struct StrataTransportSettings {
+    pub netrc_file: *const c_char,
+    pub ca_file: *const c_char,
+    pub connect_timeout: u64,
+    pub stalled_download_timeout: u64,
+}
+unsafe fn transport_settings(value: *const StrataTransportSettings) -> Result<TransportSettings> {
+    let value = unsafe { value.as_ref() }.context("null transport settings")?;
+    let netrc_file = unsafe { input(value.netrc_file)? };
+    let ca_file = unsafe { input(value.ca_file)? };
+    Ok(TransportSettings {
+        netrc_file: crate::shared_path(netrc_file),
+        credential_helpers: Default::default(),
+        ca_file: crate::shared_path(ca_file),
+        connect_timeout: value.connect_timeout,
+        stalled_download_timeout: value.stalled_download_timeout,
+    })
+}
+/// Returns the owned, verified NAR file without copying its bytes.
+/// # Safety
+/// Pointers must be valid C strings/output pointers for the duration of this call.
+/// On success the caller owns the returned descriptor and must close it exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_source_get_fd(
+    reference: *const c_char,
+    settings: *const StrataTransportSettings,
+    fd: *mut c_int,
+    resolved: *mut *mut c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    if !fd.is_null() {
+        unsafe {
+            *fd = -1;
+        }
+    }
+    if !resolved.is_null() {
+        unsafe {
+            *resolved = std::ptr::null_mut();
+        }
+    }
+    ffi(error, || {
+        ensure!(
+            !fd.is_null() && !resolved.is_null(),
+            "missing source output"
+        );
+        let request = SourceRequest::parse(unsafe { input(reference)? }, None)?;
+        let settings = unsafe { transport_settings(settings)? };
+        let session = CacheReadSession::default();
+        let (file, id) = session.run_sync(None, session.recovery.run(request.read(&settings)))?;
+        // read returns the private tempfile at offset zero, only after
+        // every existing transport, decoded identity and size check succeeds.
+        unsafe {
+            set_string(resolved, id);
+            *fd = file.into_raw_fd();
+        }
+        Ok(())
+    })
+}
+
+// The native writer's own cached URL encodes the digest in Nix32 but leaves
+// the encoded size in FileSize. Registry URLs already bind both values.
+pub(super) fn stream_descriptor(key: &str, file_size: u64) -> Result<NarDescriptor> {
+    let mut d = parse_any_nar_key(key)?.0;
+    if d.size == -1 && file_size != 0 {
+        d.size = file_size.try_into()?;
+    }
+    ensure!(
+        file_size == 0 || file_size == d.size as u64,
+        "NAR URL and FileSize disagree"
+    );
+    Ok(d)
+}
+
+// Nix sinks can suspend and unwind their caller. Return from Rust before
+// invoking one, and own all producer inputs until completion or cancellation.
+pub struct NarStream {
+    runtime: Arc<tokio::runtime::Runtime>,
+    reader: tokio::io::DuplexStream,
+    pub(super) producer: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl NarStream {
+    pub(super) fn spawn(
+        session: &CacheReadSession,
+        reader: tokio::io::DuplexStream,
+        pull: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<Self> {
+        session.ensure_read_driver()?;
+        let runtime = session.runtime()?;
+        let producer = runtime.spawn(pull);
+        Ok(Self {
+            runtime,
+            reader,
+            producer: Some(producer),
+        })
+    }
+
+    pub(super) fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        use tokio::io::AsyncReadExt;
+        // Nix calls this synchronously, including during metadata delivery
+        // outside block_on. Runtime::block_on can drive the shared scheduler
+        // itself when that callback is occupying the driver thread.
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "synchronous NAR read inside Tokio"
+        );
+        let count = self.runtime.block_on(self.reader.read(buf))?;
+        if count == 0 {
+            // Pipe EOF alone says nothing about the final digest or size.
+            let producer = self
+                .producer
+                .take()
+                .context("NAR stream already finished")?;
+            self.runtime
+                .block_on(producer)
+                .context("NAR producer failed")??;
+        }
+        Ok(count)
+    }
+}
+
+impl Drop for NarStream {
+    fn drop(&mut self) {
+        if let Some(producer) = self.producer.take() {
+            // Abandonment must also stop a pull stalled before its next write.
+            producer.abort();
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = self.runtime.block_on(producer);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Pointers must be valid C strings/output pointers for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_get(
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    sink: Option<Sink>,
+    ctx: *mut c_void,
+    error: *mut *mut c_char,
+) -> c_int {
+    ffi(error, || {
+        let sink = sink.context("null sink")?;
+        let key = unsafe { input(key)? };
+        let request = CacheRead::parse(unsafe { input(repository)? }, key)?;
+        let settings = unsafe { transport_settings(settings)? };
+        let content = runtime()?.block_on(request.read(&settings))?;
+        transfer(content, |data| sink(ctx, data.as_ptr(), data.len()))
+    })
+}
+type ReadSource = extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> c_int;
+#[cfg(test)]
+pub(super) fn read_source(
+    source: Option<ReadSource>,
+    ctx: *mut c_void,
+    size_hint: usize,
+    metadata: bool,
+) -> Result<(File, FileIdentity)> {
+    let source = source.context("null source")?;
+    UploadSize::new(size_hint, metadata)?
+        .read_file(|data, count| source(ctx, data.as_mut_ptr(), data.len(), count))
+}
+
+#[cfg(test)]
+pub(super) fn read_metadata_upload(
+    source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    size_hint: usize,
+) -> Result<Vec<u8>> {
+    UploadSize::new(size_hint, true)?.read_metadata(source)
+}
+
+pub(super) struct UploadSize {
+    hint: u64,
+    limit: Option<u64>,
+}
+
+impl UploadSize {
+    pub(super) fn new(size_hint: usize, metadata: bool) -> Result<Self> {
+        let hint = size_hint as u64;
+        if metadata {
+            ensure_metadata_length(hint)?;
+        } else {
+            i64::try_from(hint).context("native publication size exceeds OCI descriptor range")?;
+        }
+        let limit = if hint == 0 {
+            metadata.then_some(MAX_METADATA_BYTES)
+        } else {
+            Some(hint)
+        };
+        Ok(Self { hint, limit })
+    }
+
+    pub(super) fn read_file(
+        self,
+        source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    ) -> Result<(File, FileIdentity)> {
+        let mut writer = oci_transport::IdentityWriter::new(tempfile::tempfile()?);
+        read_upload_to(source, self, &mut writer)?;
+        Ok(writer.finish())
+    }
+
+    pub(super) fn read_metadata(
+        self,
+        source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        read_upload_to(source, self, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn read_upload_to(
+    mut source: impl FnMut(&mut [u8], &mut usize) -> i32,
+    UploadSize { hint, limit }: UploadSize,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let mut total = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let mut n = 0;
+        let capacity = limit.map_or(buffer.len(), |limit| {
+            ((limit - total).saturating_add(1)).min(buffer.len() as u64) as usize
+        });
+        ensure!(
+            source(&mut buffer[..capacity], &mut n) == 0,
+            "Nix source rejected read"
+        );
+        ensure!(n <= capacity, "Nix source returned invalid length");
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            limit.is_none_or(|limit| n as u64 <= limit - total),
+            "native publication exceeds expected size or metadata limit"
+        );
+        writer.write_all(&buffer[..n])?;
+        total += n as u64;
+    }
+    if hint != 0 {
+        ensure!(total == hint, "native publication size mismatch");
+    }
+    Ok(())
+}
+/// # Safety
+/// Inputs and callback pointers must remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_put(
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    source: Option<ReadSource>,
+    ctx: *mut c_void,
+    size_hint: usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    ffi(error, || {
+        let key = unsafe { input(key)? };
+        let key = WriteKey::parse(key)?;
+        let repository = CacheDestination::parse(unsafe { input(repository)? })?;
+        let source = source.context("null source")?;
+        let metadata = key.metadata();
+        let size = UploadSize::new(size_hint, metadata)?;
+        let settings = unsafe { transport_settings(settings)? };
+        let read =
+            |data: &mut [u8], count: &mut usize| source(ctx, data.as_mut_ptr(), data.len(), count);
+        if metadata {
+            let bytes = size.read_metadata(read)?;
+            let session = CacheReadSession::default();
+            return session.run_sync(
+                None,
+                session.recovery.options.scope(cache::cache_put_bytes(
+                    repository, &settings, key, bytes, None,
+                )),
+            );
+        }
+        let (bytes, encoded) = size.read_file(read)?;
+        let session = CacheReadSession::default();
+        session.run_sync(
+            None,
+            session.recovery.scope(cache_put_file(
+                repository,
+                &settings,
+                key,
+                bytes,
+                Some(encoded),
+                None,
+            )),
+        )
+    })
+}
+
+/// # Safety
+/// Input/output pointers must remain valid for the synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_cache_has(
+    repository: *const c_char,
+    settings: *const StrataTransportSettings,
+    key: *const c_char,
+    error: *mut *mut c_char,
+) -> c_int {
+    let mut exists = false;
+    let result = ffi(error, || {
+        let repository = unsafe { input(repository)? };
+        let key = unsafe { input(key)? };
+        let request = CacheRead::parse(repository, key)?;
+        let settings = unsafe { transport_settings(settings)? };
+        exists = runtime()?.block_on(request.exists(&settings, None))?;
+        Ok(())
+    });
+    if result == 0 && !exists { 1 } else { result }
+}
+/// # Safety
+/// The pointer must be null or a string returned by Strata, freed exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strata_free(p: *mut c_char) {
+    if !p.is_null() {
+        drop(unsafe { CString::from_raw(p) });
+    }
+}
+
+#[cfg(test)]
+mod upload_regression {
+    use super::*;
+
+    #[test]
+    fn upload_hints_reject_before_settings_or_input() {
+        extern "C" fn count_read(ctx: *mut c_void, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+            unsafe { *ctx.cast::<bool>() = true };
+            -1
+        }
+        let invalid = StrataTransportSettings {
+            netrc_file: c"/ordinary/invalid-\xff".as_ptr(),
+            ca_file: c"".as_ptr(),
+            connect_timeout: 1,
+            stalled_download_timeout: 1,
+        };
+        for (key, size, expected) in [
+            (
+                c"00000000000000000000000000000000.narinfo",
+                MAX_METADATA_BYTES as usize + 1,
+                "16 MiB",
+            ),
+            #[cfg(target_pointer_width = "64")]
+            (
+                c"log/00000000000000000000000000000000-fixture",
+                i64::MAX as usize + 1,
+                "OCI descriptor",
+            ),
+        ] {
+            let mut called = false;
+            let mut error = std::ptr::null_mut();
+            unsafe {
+                let status = strata_cache_put(
+                    c"oci://example.invalid/cache".as_ptr(),
+                    &invalid,
+                    key.as_ptr(),
+                    Some(count_read),
+                    std::ptr::from_mut(&mut called).cast(),
+                    size,
+                    &mut error,
+                );
+                assert_eq!(status, -1);
+                assert!(!error.is_null());
+                let message = CStr::from_ptr(error).to_string_lossy().into_owned();
+                strata_free(error);
+                assert!(message.contains(expected), "{message}");
+            }
+            assert!(!called);
+        }
+    }
+
+    #[test]
+    fn upload_copy_reports_exact_identity_across_partial_reads() {
+        let payload = b"encoded NAR fixture with deliberately short reads";
+        let mut offset = 0;
+        let (mut file, identity) = UploadSize::new(payload.len(), false)
+            .unwrap()
+            .read_file(|buffer, count| {
+                let len = buffer.len().min(3).min(payload.len() - offset);
+                buffer[..len].copy_from_slice(&payload[offset..offset + len]);
+                offset += len;
+                *count = len;
+                0
+            })
+            .unwrap();
+        assert_eq!(identity, file_identity(&mut file).unwrap());
+        assert_eq!(identity.size, payload.len() as u64);
+        assert_eq!(file.stream_position().unwrap(), 0);
+    }
+
+    #[test]
+    fn bounded_metadata_upload_keeps_bytes_and_checks_limits() {
+        let payload = b"small realisation payload";
+        let mut offset = 0;
+        let bytes = read_metadata_upload(
+            |buffer, count| {
+                let n = buffer.len().min(2).min(payload.len() - offset);
+                buffer[..n].copy_from_slice(&payload[offset..offset + n]);
+                offset += n;
+                *count = n;
+                0
+            },
+            payload.len(),
+        )
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(bytes.len(), payload.len());
+
+        let mut calls = 0;
+        assert!(
+            read_metadata_upload(
+                |_, _| {
+                    calls += 1;
+                    0
+                },
+                MAX_METADATA_BYTES as usize + 1,
+            )
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert!(
+            read_metadata_upload(
+                |_, count| {
+                    *count = 0;
+                    0
+                },
+                1,
+            )
+            .is_err()
+        );
+    }
+}

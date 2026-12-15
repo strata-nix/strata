@@ -1,0 +1,52 @@
+name: Historical spool comparison (manual)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hosted-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        variant: [upstream, determinate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check keepalive meter framing and connection receipts
+        run: python3 -B tests/benchmark_meter_test.py
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            build-dir = /nix/var/nix/strata-hosted-nix-build
+      - name: Restore read-only Nix build cache
+        uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        continue-on-error: true
+        with:
+          version: v3.1.0
+          upstream-cache-filter: true
+          read-only: true
+      - name: Prepare traversable hosted Nix build directory
+        run: sudo install -d -m 0755 /nix/var/nix/strata-hosted-nix-build
+      - name: Enable hosted test namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Reproduce historical spool comparison within resource limits
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: python3 tests/hosted_benchmark.py "${{ matrix.variant }}"
+      - name: Retain bounded benchmark receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hosted-benchmark-${{ matrix.variant }}
+          path: ${{ runner.temp }}/strata-hosted-results-${{ matrix.variant }}/
+          if-no-files-found: warn
+          retention-days: 7
