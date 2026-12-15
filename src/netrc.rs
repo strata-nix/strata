@@ -192,15 +192,25 @@ impl Document {
     }
 }
 
+fn validate_basic_username(username: &str) -> Result<()> {
+    ensure!(
+        !username.contains([':', '\0']),
+        "registry username must not contain a colon or NUL byte"
+    );
+    Ok(())
+}
+
 fn parse(text: &str, authority: &str) -> Result<RegistryAuth> {
     let document = Document::parse(text)?;
-    Ok(match document.selected(hostname(authority)) {
-        Some(entry) => RegistryAuth::Basic(
-            document.tokens[entry.login].value.clone(),
-            document.tokens[entry.password].value.clone(),
-        ),
-        None => RegistryAuth::Anonymous,
-    })
+    let Some(entry) = document.selected(hostname(authority)) else {
+        return Ok(RegistryAuth::Anonymous);
+    };
+    let username = &document.tokens[entry.login].value;
+    validate_basic_username(username)?;
+    Ok(RegistryAuth::Basic(
+        username.clone(),
+        document.tokens[entry.password].value.clone(),
+    ))
 }
 
 fn read_configured(path: &Path) -> Result<Option<String>> {
@@ -534,11 +544,7 @@ impl NetrcEdit<'_> {
     /// Check that a login name can be stored and used for HTTP Basic authentication.
     pub fn validate_username(username: &str) -> Result<()> {
         ensure!(!username.is_empty(), "username is required");
-        ensure!(
-            !username.contains([':', '\0']),
-            "registry username must not contain a colon or NUL byte"
-        );
-        Ok(())
+        validate_basic_username(username)
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<()> {
@@ -657,6 +663,33 @@ mod tests {
     }
     fn nonroot() -> bool {
         rustix::process::geteuid().as_raw() != 0
+    }
+
+    #[test]
+    fn only_the_selected_login_must_be_representable_as_basic_auth() {
+        let (_dir, file) = fixture();
+        std::fs::write(
+            &file,
+            "machine other.example login \"other:name\" password unrelated\n\
+             machine registry.example login user password a:b:c\n\
+             machine empty.example login \"\" password password\n",
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        assert!(status("other.example", &file).unwrap());
+        assert!(registry_auth("other.example:5443", path).is_err());
+        assert_eq!(
+            registry_auth("empty.example", path).unwrap(),
+            RegistryAuth::Basic(String::new(), "password".into())
+        );
+        assert_eq!(
+            registry_auth("registry.example", path).unwrap(),
+            RegistryAuth::Basic("user".into(), "a:b:c".into())
+        );
+        assert_eq!(
+            registry_auth("missing.example", path).unwrap(),
+            RegistryAuth::Anonymous
+        );
     }
 
     #[test]
