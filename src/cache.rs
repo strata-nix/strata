@@ -1061,10 +1061,10 @@ impl<'a> CacheRead<'a> {
         settings: &TransportSettings,
         pool: Option<&ReadPool>,
     ) -> Result<bool> {
-        let result = match self.key {
+        match self.key {
             ReadKey::Nar(descriptor) => {
                 let r = self.repository.open(settings, pool).await?;
-                r.available(&descriptor).await
+                return r.available(&descriptor).await;
             }
             ReadKey::SideFile(key, kind) => {
                 cache_objects::exists_verified(self.repository, settings, key, kind, pool)
@@ -1074,11 +1074,8 @@ impl<'a> CacheRead<'a> {
             ReadKey::Narinfo(hash) => read_narinfo(self.repository, settings, hash, pool)
                 .await
                 .map(|_| true),
-        };
-        match result {
-            Err(error) if is_missing(&error) => Ok(false),
-            result => result,
         }
+        .or_else(missing_as_false)
     }
 
     pub(super) async fn read_with_pool(
@@ -2474,6 +2471,7 @@ mod tempfile_followup_tests {
             ("GET", 200, encoded.clone()),
             ("HEAD", 200, encoded),
             ("HEAD", 404, vec![]),
+            ("HEAD", 410, vec![]),
         ]);
         let uploads = UploadProofs::default();
         runtime().unwrap().block_on(async {
@@ -2496,13 +2494,15 @@ mod tempfile_followup_tests {
             let (a, b) = tokio::try_join!(read(), read()).unwrap();
             assert_eq!(nar_key(&a), nar_key(&descriptor));
             assert_eq!(nar_key(&b), nar_key(&descriptor));
-            assert!(
-                read()
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("must be uploaded")
-            );
+            for _ in 0..2 {
+                assert!(
+                    read()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("must be uploaded")
+                );
+            }
         });
         server.join().unwrap();
     }

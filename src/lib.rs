@@ -444,6 +444,7 @@ impl Registry {
                 .descriptor_exists(&self.reference, descriptor)
         })
         .await
+        .or_else(missing_as_false)
     }
     async fn upload_blob(&self, file: File, descriptor: &OciDescriptor) -> Result<()> {
         interrupt::check()?;
@@ -512,6 +513,16 @@ impl std::fmt::Display for ExistingCacheArtifact {
     }
 }
 impl std::error::Error for ExistingCacheArtifact {}
+
+// The client returns false for HEAD 404 but reports 410 as an error.
+fn missing_as_false(error: anyhow::Error) -> Result<bool> {
+    if is_missing(&error) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
 fn is_missing(error: &anyhow::Error) -> bool {
     if error.downcast_ref::<ExistingCacheArtifact>().is_some() {
         return false;

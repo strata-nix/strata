@@ -467,6 +467,99 @@ fn direct_nar_reads_answer_the_blob_challenge_without_discovery() {
 }
 
 #[test]
+fn cache_put_uploads_a_missing_nar_once_without_discovery() {
+    use std::io::{BufRead, BufReader};
+
+    let rt = runtime().unwrap();
+    let encoded = zstd::stream::encode_all(nar::regular_file().as_slice(), 3).unwrap();
+    let key = format!("nar/{}.nar.zst", nix_base32(&Sha256::digest(&encoded)));
+    let settings = TransportSettings::default();
+    for status in [404, 410] {
+        let (repo, server) = registry_responses(vec![("HEAD", status, vec![])]);
+        assert!(!rt.block_on(cache_has(&repo, &settings, &key)).unwrap());
+        server.join().unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let repo = format!("oci+http://{}/cache", listener.local_addr().unwrap());
+        let expected = encoded.clone();
+        let server = std::thread::spawn(move || {
+            let id = digest(&expected);
+            let blob = format!("/v2/cache/blobs/{id}");
+            let upload = "/v2/cache/blobs/uploads/fixture";
+            for (request, reply) in [
+                (format!("HEAD {blob}"), format!("{status} Missing")),
+                (
+                    "POST /v2/cache/blobs/uploads/".into(),
+                    format!("202 Accepted\r\nLocation: {upload}"),
+                ),
+                (
+                    format!("PUT {upload}?digest={}", id.replace(':', "%3A")),
+                    format!("201 Created\r\nLocation: {blob}"),
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut lines = reader.by_ref().lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("{request} HTTP/1.1")
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                if request.starts_with("PUT ") {
+                    let mut body = vec![0; expected.len()];
+                    reader.read_exact(&mut body).unwrap();
+                    assert_eq!(body, expected);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let file = spool(&mut encoded.as_slice()).unwrap();
+        rt.block_on(cache_put(&repo, &settings, &key, file, encoded.len()))
+            .unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn cache_put_requires_confirmed_absence_before_upload() {
+    use oci_client::errors::OciDistributionError as Error;
+
+    let rt = runtime().unwrap();
+    let encoded = zstd::stream::encode_all(nar::regular_file().as_slice(), 3).unwrap();
+    let key = format!("nar/{}.nar.zst", nix_base32(&Sha256::digest(&encoded)));
+    let settings = TransportSettings::default();
+    let put = |status, body| {
+        let (repo, server) = registry_responses(vec![("HEAD", status, body)]);
+        let file = spool(&mut encoded.as_slice()).unwrap();
+        let result = rt.block_on(cache_put(&repo, &settings, &key, file, encoded.len()));
+        server.join().unwrap();
+        result.map_err(|e| e.downcast::<Error>().unwrap())
+    };
+    put(200, encoded.clone()).unwrap();
+    // A successful HEAD with a contradictory Content-Length is inconclusive.
+    assert!(matches!(
+        put(200, vec![]),
+        Err(Error::SpecViolationError(_))
+    ));
+    assert!(matches!(
+        put(401, vec![]),
+        Err(Error::UnauthorizedError { .. })
+    ));
+    assert!(matches!(
+        put(403, vec![]),
+        Err(Error::ServerError { code: 403, .. })
+    ));
+}
+
+#[test]
 fn registry_missing_envelopes_are_cache_misses() {
     use oci_client::errors::OciDistributionError;
     for status in [404, 410] {
@@ -489,6 +582,7 @@ fn registry_missing_envelopes_are_cache_misses() {
             vec!["UNAUTHORIZED"],
             vec!["DENIED"],
             vec!["MANIFEST_UNKNOWN", "DENIED"],
+            vec!["BLOB_UNKNOWN", "UNRECOGNIZED"],
             vec![],
         ] {
             let envelope=serde_json::from_value(serde_json::json!({"errors":codes.into_iter().map(|code|serde_json::json!({"code":code})).collect::<Vec<_>>()})).unwrap();

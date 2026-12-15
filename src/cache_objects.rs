@@ -419,16 +419,20 @@ mod tests {
         let (repo, server) = crate::tests::registry_responses(vec![
             ("GET", 200, manifest.clone()),
             ("HEAD", 200, b"{}".to_vec()),
-            ("GET", 200, manifest),
+            ("GET", 200, manifest.clone()),
             ("HEAD", 404, vec![]),
+            ("GET", 200, manifest),
+            ("HEAD", 410, vec![]),
         ]);
         let pool = ReadPool::default();
         crate::runtime().unwrap().block_on(async {
             let settings = TransportSettings::default();
             let exists = || crate::cache_has_read(&repo, &settings, key, Some(&pool));
             assert!(exists().await.unwrap());
-            let error = exists().await.unwrap_err();
-            assert!(error.is::<ExistingCacheArtifact>());
+            for _ in 0..2 {
+                let error = exists().await.unwrap_err();
+                assert!(error.is::<ExistingCacheArtifact>());
+            }
         });
         server.join().unwrap();
     }
